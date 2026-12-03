@@ -208,8 +208,43 @@ describe("planModelLoad", () => {
     expect(mixed.kind).toBe("guard");
     if (mixed.kind === "guard") {
       expect(mixed.reason).toBe("both");
-      expect(mixed.messages.map((entry) => entry.id)).toEqual(["image", "both", "audio", "both"]);
+      expect(mixed.messages.map((entry) => entry.id)).toEqual(["image", "both", "audio"]);
     }
+  });
+
+  it("ignores extracted video audio sidecars for audio guards on vision-only models", () => {
+    const videoWithExtractedAudio: ChatMessage = {
+      id: "vid-1",
+      chatId: "chat-1",
+      role: "user",
+      content: "watch this",
+      rawContent: "watch this",
+      position: 0,
+      createdAt: 0,
+      attachments: [
+        {
+          id: "v1",
+          messageId: "vid-1",
+          mimeType: "video/mp4",
+          filePath: "attachments/chat-1/vid-1/clip.mp4",
+          fileName: "clip.mp4",
+          createdAt: 0,
+        },
+        {
+          id: "a1",
+          messageId: "vid-1",
+          mimeType: "audio/wav",
+          filePath: "attachments/chat-1/vid-1/clip.extracted-audio.wav",
+          fileName: "clip.extracted-audio.wav",
+          createdAt: 0,
+        },
+      ],
+    };
+    const visionOnlyModel = model({
+      metadata: ggufDisplayMetadata({ hasVisionEncoder: true, hasAudioEncoder: false }),
+    });
+    const plan = planModelLoad(visionOnlyModel, preset(), [videoWithExtractedAudio]);
+    expect(plan.kind).toBe("load");
   });
 
   it("skips a guard for a modality the model can accept", () => {

@@ -517,4 +517,43 @@ describe("llamaServer", () => {
       .delete()
       .catch(() => undefined);
   }, 20000);
+
+  it("resolves health probes immediately once the status line arrives on keep-alive sockets", async () => {
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        open() {},
+        data(socket) {
+          // Intentionally keep the socket open after writing HTTP/1.1 200 OK.
+          socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+        },
+      },
+    });
+    try {
+      const started = Date.now();
+      const healthy = await probeHealthEndpoint(server.port);
+      expect(healthy).toBe(true);
+      expect(Date.now() - started).toBeLessThan(500);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  it("bounds buffer growth in consumeLogs for newline-free streams", async () => {
+    clearBootLogs();
+    try {
+      const hugeChunk = "x".repeat(70_000);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(hugeChunk));
+          controller.close();
+        },
+      });
+      await consumeLogs(stream, "info");
+      expect(getBootLogTotal()).toBeGreaterThanOrEqual(2);
+    } finally {
+      clearBootLogs();
+    }
+  });
 });

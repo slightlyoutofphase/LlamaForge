@@ -4,6 +4,7 @@
  */
 
 import { resolveSpecDraftModelPath } from "../shared/defaults";
+import { isExtractedVideoAudioAttachment } from "../shared/extractedAudio";
 import type { ChatMessage, LoadModelRequest, LoadPreset, ModelEntry } from "../shared/types";
 
 /**
@@ -68,14 +69,17 @@ export function planModelLoad(
     ),
   );
   const audioMsgs = messages.filter((message) =>
-    message.attachments?.some((attachment) => attachment.mimeType.startsWith("audio/")),
+    message.attachments?.some(
+      (attachment) =>
+        !isExtractedVideoAudioAttachment(attachment) && attachment.mimeType.startsWith("audio/"),
+    ),
   );
 
   if (!hasVision && visionMsgs.length > 0 && !hasAudio && audioMsgs.length > 0) {
     return {
       kind: "guard",
       reason: "both",
-      messages: [...visionMsgs, ...audioMsgs],
+      messages: Array.from(new Set([...visionMsgs, ...audioMsgs])),
       request,
     };
   }

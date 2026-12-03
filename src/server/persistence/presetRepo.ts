@@ -9,6 +9,7 @@ import {
   seededLoadContextSize,
 } from "../../shared/defaults";
 import { applyImageTokenBatchFloor } from "../../shared/imageTokens";
+import { LOAD_PRESET_BOUNDS } from "../../shared/presetBounds";
 import {
   allocateUniqueName,
   assignUniquePresetNames,
@@ -330,38 +331,37 @@ function normalizeLoadPresetConfig(
     "specDraftModelPath",
     readStringField(rawConfig["specDraftModelPath"], "specDraftModelPath", strict),
   );
-  assign(
-    "specDraftNMax",
-    readNumberField(rawConfig["specDraftNMax"], "specDraftNMax", {
-      integer: true,
-      min: 1,
-      max: 1024,
-      strict,
-    }),
-  );
-  assign(
-    "specDraftNMin",
-    readNumberField(rawConfig["specDraftNMin"], "specDraftNMin", {
-      integer: true,
-      min: 0,
-      max: 1024,
-      strict,
-    }),
-  );
+  const specDraftNMax = readNumberField(rawConfig["specDraftNMax"], "specDraftNMax", {
+    ...LOAD_PRESET_BOUNDS.specDraftNMax,
+    strict,
+  });
+  const specDraftNMin = readNumberField(rawConfig["specDraftNMin"], "specDraftNMin", {
+    ...LOAD_PRESET_BOUNDS.specDraftNMin,
+    strict,
+  });
+  if (
+    strict &&
+    specDraftNMin !== undefined &&
+    specDraftNMax !== undefined &&
+    specDraftNMin > specDraftNMax
+  ) {
+    throw new PresetValidationError(
+      'Load preset config field "specDraftNMin" must be <= "specDraftNMax".',
+    );
+  }
+  assign("specDraftNMax", specDraftNMax);
+  assign("specDraftNMin", specDraftNMin);
   assign(
     "specDraftPMin",
     readNumberField(rawConfig["specDraftPMin"], "specDraftPMin", {
-      min: 0,
-      max: 1,
+      ...LOAD_PRESET_BOUNDS.specDraftPMin,
       strict,
     }),
   );
   assign(
     "contextSize",
     readNumberField(rawConfig["contextSize"], "contextSize", {
-      integer: true,
-      min: 1,
-      max: 16_777_216,
+      ...LOAD_PRESET_BOUNDS.contextSize,
       strict,
     }),
   );
@@ -369,40 +369,35 @@ function normalizeLoadPresetConfig(
   assign(
     "gpuLayers",
     readNumberField(rawConfig["gpuLayers"], "gpuLayers", {
-      integer: true,
-      min: -1,
-      max: 10_000,
+      ...LOAD_PRESET_BOUNDS.gpuLayers,
       strict,
     }),
   );
   assign(
     "threads",
-    readNumberField(rawConfig["threads"], "threads", { integer: true, min: -1, max: 512, strict }),
+    readNumberField(rawConfig["threads"], "threads", {
+      ...LOAD_PRESET_BOUNDS.threads,
+      strict,
+    }),
   );
   assign(
     "batchSize",
     readNumberField(rawConfig["batchSize"], "batchSize", {
-      integer: true,
-      min: 1,
-      max: 1_048_576,
+      ...LOAD_PRESET_BOUNDS.batchSize,
       strict,
     }),
   );
   assign(
     "microBatchSize",
     readNumberField(rawConfig["microBatchSize"], "microBatchSize", {
-      integer: true,
-      min: 1,
-      max: 1_048_576,
+      ...LOAD_PRESET_BOUNDS.microBatchSize,
       strict,
     }),
   );
   assign(
     "threadsBatch",
     readNumberField(rawConfig["threadsBatch"], "threadsBatch", {
-      integer: true,
-      min: -1,
-      max: 512,
+      ...LOAD_PRESET_BOUNDS.threadsBatch,
       strict,
     }),
   );
@@ -417,11 +412,17 @@ function normalizeLoadPresetConfig(
   );
   assign(
     "ropeFreqBase",
-    readNumberField(rawConfig["ropeFreqBase"], "ropeFreqBase", { min: 0, max: 10_000_000, strict }),
+    readNumberField(rawConfig["ropeFreqBase"], "ropeFreqBase", {
+      ...LOAD_PRESET_BOUNDS.ropeFreqBase,
+      strict,
+    }),
   );
   assign(
     "ropeFreqScale",
-    readNumberField(rawConfig["ropeFreqScale"], "ropeFreqScale", { min: 0, max: 1000, strict }),
+    readNumberField(rawConfig["ropeFreqScale"], "ropeFreqScale", {
+      ...LOAD_PRESET_BOUNDS.ropeFreqScale,
+      strict,
+    }),
   );
   assign(
     "kvCacheTypeK",
@@ -451,24 +452,23 @@ function normalizeLoadPresetConfig(
   assign(
     "cacheReuse",
     readNumberField(rawConfig["cacheReuse"], "cacheReuse", {
-      integer: true,
-      min: 0,
-      max: 1_048_576,
+      ...LOAD_PRESET_BOUNDS.cacheReuse,
       strict,
     }),
   );
   assign(
     "contextCheckpoints",
     readNumberField(rawConfig["contextCheckpoints"], "contextCheckpoints", {
-      integer: true,
-      min: 0,
-      max: 4096,
+      ...LOAD_PRESET_BOUNDS.contextCheckpoints,
       strict,
     }),
   );
   assign(
     "mainGpu",
-    readNumberField(rawConfig["mainGpu"], "mainGpu", { integer: true, min: 0, max: 256, strict }),
+    readNumberField(rawConfig["mainGpu"], "mainGpu", {
+      ...LOAD_PRESET_BOUNDS.mainGpu,
+      strict,
+    }),
   );
   assign("tensorSplit", readTensorSplit(rawConfig["tensorSplit"], strict));
   assign(
@@ -482,14 +482,15 @@ function normalizeLoadPresetConfig(
   );
   assign(
     "logLevel",
-    readNumberField(rawConfig["logLevel"], "logLevel", { integer: true, min: 0, max: 10, strict }),
+    readNumberField(rawConfig["logLevel"], "logLevel", {
+      ...LOAD_PRESET_BOUNDS.logLevel,
+      strict,
+    }),
   );
   assign(
     "seedOverride",
     readNumberField(rawConfig["seedOverride"], "seedOverride", {
-      integer: true,
-      min: -1,
-      max: 2_147_483_647,
+      ...LOAD_PRESET_BOUNDS.seedOverride,
       strict,
     }),
   );
@@ -500,26 +501,21 @@ function normalizeLoadPresetConfig(
   assign(
     "imageMaxTokens",
     readNumberField(rawConfig["imageMaxTokens"], "imageMaxTokens", {
-      integer: true,
-      min: 1,
-      max: 1_048_576,
+      ...LOAD_PRESET_BOUNDS.imageMaxTokens,
       strict,
     }),
   );
   assign(
     "imageMinTokens",
     readNumberField(rawConfig["imageMinTokens"], "imageMinTokens", {
-      integer: true,
-      min: 1,
-      max: 1_048_576,
+      ...LOAD_PRESET_BOUNDS.imageMinTokens,
       strict,
     }),
   );
   assign(
     "videoFps",
     readNumberField(rawConfig["videoFps"], "videoFps", {
-      min: 0.1,
-      max: 30,
+      ...LOAD_PRESET_BOUNDS.videoFps,
       strict,
     }),
   );
@@ -832,25 +828,33 @@ export async function createLoadPreset(preset: LoadPreset): Promise<void> {
   if (!updatedAt) updatedAt = createdAt;
   name = allocateUniqueName(name, listPresetNames("load_presets"));
 
+  const storedModelPath = modelPath || config.modelPath || "";
   const configJson = serializeLoadPresetPayload({
-    config,
+    config: { ...config, modelPath: storedModelPath },
     ...(chatTemplateOverride !== undefined ? { chatTemplateOverride } : {}),
     ...(preserveThinking !== undefined ? { preserveThinking } : {}),
     ...(thinkingTagOverride !== undefined ? { thinkingTagOverride } : {}),
   });
-  db.prepare(
-    `INSERT INTO load_presets (id, name, model_path, is_default, is_readonly, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    id,
-    name,
-    modelPath || config.modelPath || null,
-    isDefault ? 1 : 0,
-    isReadonly ? 1 : 0,
-    configJson,
-    createdAt,
-    updatedAt,
-  );
-  if (isDefault) await collapseDuplicateDefaults("load");
+  const insertLoad = db.transaction(() => {
+    if (isDefault) {
+      db.prepare("UPDATE load_presets SET is_default = 0, updated_at = ? WHERE is_default = 1").run(
+        updatedAt,
+      );
+    }
+    db.prepare(
+      `INSERT INTO load_presets (id, name, model_path, is_default, is_readonly, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      name,
+      storedModelPath,
+      isDefault ? 1 : 0,
+      isReadonly ? 1 : 0,
+      configJson,
+      createdAt,
+      updatedAt,
+    );
+  });
+  insertLoad();
 }
 
 export type PresetMutationResult = "updated" | "deleted" | "not_found" | "protected";
@@ -884,8 +888,29 @@ export async function updateLoadPreset(
         ? undefined
         : updates.chatTemplateOverride;
 
+  const thinkingOverrideProvided = Object.hasOwn(updates, "thinkingTagOverride");
+  let nextThinkingTagOverride = currentConfig.thinkingTagOverride;
+  if (thinkingOverrideProvided && updates.thinkingTagOverride !== undefined) {
+    if (updates.thinkingTagOverride === null) {
+      nextThinkingTagOverride = undefined;
+    } else if (isThinkingTagOverride(updates.thinkingTagOverride)) {
+      nextThinkingTagOverride = updates.thinkingTagOverride;
+    } else {
+      throw new PresetValidationError(
+        'Load preset field "thinkingTagOverride" must be a valid { openTag, closeTag } object or null.',
+      );
+    }
+  }
+
+  const newModelPath = updates.modelPath ?? updates.config?.modelPath ?? existing.model_path ?? "";
+  const mergedConfig: ModelLoadConfig = {
+    ...currentConfig.config,
+    ...(updates.config ?? {}),
+    modelPath: newModelPath,
+  };
+
   const newConfigJson = serializeLoadPresetPayload({
-    config: updates.config ?? currentConfig.config,
+    config: mergedConfig,
     ...(nextOverride !== undefined ? { chatTemplateOverride: nextOverride } : {}),
     ...((updates.preserveThinking !== undefined
       ? updates.preserveThinking
@@ -897,15 +922,8 @@ export async function updateLoadPreset(
               : currentConfig.preserveThinking,
         }
       : {}),
-    ...((updates.thinkingTagOverride !== undefined
-      ? updates.thinkingTagOverride
-      : currentConfig.thinkingTagOverride) !== undefined
-      ? {
-          thinkingTagOverride:
-            updates.thinkingTagOverride !== undefined
-              ? updates.thinkingTagOverride
-              : currentConfig.thinkingTagOverride,
-        }
+    ...(nextThinkingTagOverride !== undefined
+      ? { thinkingTagOverride: nextThinkingTagOverride }
       : {}),
   });
 
@@ -917,10 +935,9 @@ export async function updateLoadPreset(
     existing.name,
     takenLoadNames,
   );
-  const newModelPath = updates.modelPath ?? updates.config?.modelPath ?? existing.model_path;
   db.prepare(
     "UPDATE load_presets SET name = ?, model_path = ?, config_json = ?, updated_at = ? WHERE id = ?",
-  ).run(newName, newModelPath ?? null, newConfigJson, Date.now(), id);
+  ).run(newName, newModelPath, newConfigJson, Date.now(), id);
   return "updated";
 }
 
@@ -961,10 +978,17 @@ export async function createInferencePreset(preset: InferencePreset): Promise<vo
   }
 
   const configJson = JSON.stringify(config);
-  db.prepare(
-    `INSERT INTO inference_presets (id, name, source_model_path, is_default, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, name, sourceModelPath || null, isDefault ? 1 : 0, configJson, createdAt, updatedAt);
-  if (isDefault) await collapseDuplicateDefaults("inference");
+  const insertInference = db.transaction(() => {
+    if (isDefault) {
+      db.prepare(
+        "UPDATE inference_presets SET is_default = 0, updated_at = ? WHERE is_default = 1",
+      ).run(updatedAt);
+    }
+    db.prepare(
+      `INSERT INTO inference_presets (id, name, source_model_path, is_default, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(id, name, sourceModelPath || null, isDefault ? 1 : 0, configJson, createdAt, updatedAt);
+  });
+  insertInference();
 }
 
 /**

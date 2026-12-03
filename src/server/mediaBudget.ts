@@ -61,6 +61,8 @@ export interface MediaBudgetFactors {
   hasVisionEncoder: boolean;
   /** Whether the loaded model accepts audio input. */
   hasAudioEncoder: boolean;
+  /** Whether extracted video soundtracks are enabled for this request. Defaults to `true`. */
+  includeVideoAudio?: boolean | undefined;
 }
 
 /** Default vision patch when the projector metadata does not name one. */
@@ -238,7 +240,9 @@ export function videoEncoderTokens(
   soundtrackSeconds: number,
   factors: MediaBudgetFactors,
 ): number {
-  const frames = Math.max(0, Math.round(Math.max(0, durationSeconds) * factors.videoFps));
+  const safeDuration =
+    Number.isFinite(durationSeconds) && durationSeconds > 0 ? durationSeconds : 0;
+  const frames = safeDuration > 0 ? Math.max(1, Math.round(safeDuration * factors.videoFps)) : 0;
   const temporalMerge = Math.max(1, Math.floor(factors.temporalMerge));
   const groups =
     temporalMerge <= 1 ? frames : Math.floor((frames + temporalMerge - 1) / temporalMerge);
@@ -255,7 +259,7 @@ export function videoEncoderTokens(
  *
  * A later send reuses the integer only when this key still matches.
  *
- * @param factors - Projector identity, sampling values, and temporal merge.
+ * @param factors - Projector identity, sampling values, encoder rates, and architecture.
  * @returns Stable key text.
  */
 export function virBudgetCacheKey(factors: MediaBudgetFactors): string {
@@ -266,6 +270,11 @@ export function virBudgetCacheKey(factors: MediaBudgetFactors): string {
     String(factors.imageMaxTokens),
     String(factors.videoFps),
     String(factors.temporalMerge),
+    (factors.architecture ?? "").toLowerCase(),
+    String(factors.patchSize),
+    String(factors.mergeSize),
+    String(factors.audioSampleRate),
+    String(factors.audioHopLength),
   ].join("\0");
 }
 
@@ -379,7 +388,11 @@ export async function readMmprojBudgetRates(mmprojPath: string): Promise<{
 export async function budgetFactorsForLoadedModel(
   config: ModelLoadConfig | null | undefined,
   architecture: string | undefined,
-  capabilities: { hasVisionEncoder?: boolean | undefined; hasAudioEncoder?: boolean | undefined },
+  capabilities: {
+    hasVisionEncoder?: boolean | undefined;
+    hasAudioEncoder?: boolean | undefined;
+    includeVideoAudio?: boolean | undefined;
+  },
 ): Promise<MediaBudgetFactors> {
   const mmprojPath = config?.mmProjPath ?? "";
   let mmprojMtime = 0;
@@ -417,6 +430,7 @@ export async function budgetFactorsForLoadedModel(
     architecture,
     hasVisionEncoder: capabilities.hasVisionEncoder !== false,
     hasAudioEncoder: capabilities.hasAudioEncoder !== false,
+    includeVideoAudio: capabilities.includeVideoAudio,
   };
 }
 
@@ -428,6 +442,9 @@ export async function budgetFactorsForLoadedModel(
  * @returns `true` when the attachment contributes a `virBudget`.
  */
 function attachmentWillBeSent(attachment: Attachment, factors: MediaBudgetFactors): boolean {
+  if (isExtractedVideoAudioAttachment(attachment)) {
+    return factors.hasAudioEncoder && factors.includeVideoAudio !== false;
+  }
   if (attachment.mimeType.startsWith("image/")) return factors.hasVisionEncoder;
   if (attachment.mimeType.startsWith("video/")) return factors.hasVisionEncoder;
   if (attachment.mimeType.startsWith("audio/")) return factors.hasAudioEncoder;
@@ -452,21 +469,26 @@ export function readRasterSize(bytes: Uint8Array): { width: number; height: numb
   if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let offset = 2;
-    while (offset + 8 < bytes.length) {
+    while (offset + 2 <= bytes.length) {
       if (bytes[offset] !== 0xff) break;
-      const marker = bytes[offset + 1] ?? 0;
-      if (marker === 0xd8 || marker === 0xd9) {
-        offset += 2;
+      while (offset < bytes.length && bytes[offset] === 0xff) offset += 1;
+      if (offset >= bytes.length) break;
+      const marker = bytes[offset] ?? 0;
+      offset += 1;
+      if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
+        if (marker === 0xd9) break;
         continue;
       }
-      const length = view.getUint16(offset + 2);
+      if (marker === 0xda) break;
+      if (offset + 2 > bytes.length) break;
+      const length = view.getUint16(offset);
       if (length < 2) break;
       const isStartOfFrame =
         marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
-      if (isStartOfFrame && offset + 9 < bytes.length) {
-        return { height: view.getUint16(offset + 5), width: view.getUint16(offset + 7) };
+      if (isStartOfFrame && offset + 7 <= bytes.length) {
+        return { height: view.getUint16(offset + 3), width: view.getUint16(offset + 5) };
       }
-      offset += 2 + length;
+      offset += length;
     }
   }
   if (
@@ -518,20 +540,36 @@ export function readWavDurationSeconds(bytes: Uint8Array): number | null {
   let channels = 0;
   let bitsPerSample = 0;
   let dataBytes = 0;
+  let hasFmt = false;
+  let hasData = false;
   while (offset + 8 <= bytes.length) {
     const id = String.fromCharCode(...bytes.subarray(offset, offset + 4));
     const size = view.getUint32(offset + 4, true);
-    if (id === "fmt " && offset + 16 <= bytes.length) {
+    if (id === "fmt ") {
+      if (size < 16 || offset + 24 > bytes.length) return null;
+      const audioFormat = view.getUint16(offset + 8, true);
+      if (audioFormat !== 1 && audioFormat !== 3) return null;
       channels = view.getUint16(offset + 10, true);
       sampleRate = view.getUint32(offset + 12, true);
       bitsPerSample = view.getUint16(offset + 22, true);
+      hasFmt = true;
     } else if (id === "data") {
       dataBytes = size;
-      break;
+      hasData = true;
     }
+    if (hasFmt && hasData) break;
     offset += 8 + size + (size % 2);
   }
-  if (sampleRate <= 0 || channels <= 0 || bitsPerSample <= 0 || dataBytes <= 0) return null;
+  if (
+    !hasFmt ||
+    !hasData ||
+    sampleRate <= 0 ||
+    channels <= 0 ||
+    bitsPerSample <= 0 ||
+    dataBytes <= 0
+  ) {
+    return null;
+  }
   const bytesPerSecond = sampleRate * channels * (bitsPerSample / 8);
   if (bytesPerSecond <= 0) return null;
   return dataBytes / bytesPerSecond;
@@ -551,6 +589,9 @@ interface ProbeMediaInfo {
   audioDurationSeconds: number;
 }
 
+/** Maximum wall-clock duration allowed for an ffprobe inspection. */
+const PROBE_MEDIA_TIMEOUT_MS = 15_000;
+
 /**
  * Runs ffprobe for duration, pixel size, and audio-stream duration.
  *
@@ -563,26 +604,64 @@ async function probeMedia(absolutePath: string): Promise<ProbeMediaInfo> {
   if (!ffmpeg) {
     throw new MediaBudgetError(`ffmpeg is required to measure ${path.basename(absolutePath)}.`);
   }
-  const proc = spawn({
-    cmd: [
-      ffprobeCommandFromFfmpeg(ffmpeg),
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-show_entries",
-      "format=duration:stream=codec_type,width,height,duration",
-      "-of",
-      "json",
-      absolutePath,
-    ],
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
+  let proc: ReturnType<typeof spawn>;
+  try {
+    proc = spawn({
+      cmd: [
+        ffprobeCommandFromFfmpeg(ffmpeg),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type,width,height,duration",
+        "-of",
+        "json",
+        absolutePath,
+      ],
+      stdout: "pipe",
+      stderr: "pipe",
+      windowsHide: true,
+    });
+  } catch (err: unknown) {
+    throw new MediaBudgetError(
+      `Failed to launch ffprobe for ${path.basename(absolutePath)}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  let timedOut = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill();
+    } catch {
+      // Already exited.
+    }
+    killTimer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }, 1000);
+  }, PROBE_MEDIA_TIMEOUT_MS);
+  let stdout: string;
+  let stderr: string;
+  let exitCode: number;
+  try {
+    [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout as ReadableStream).text(),
+      new Response(proc.stderr as ReadableStream).text(),
+      proc.exited,
+    ]);
+  } finally {
+    clearTimeout(timeout);
+    if (killTimer) clearTimeout(killTimer);
+  }
+  if (timedOut) {
+    throw new MediaBudgetError(
+      `ffprobe timed out after ${PROBE_MEDIA_TIMEOUT_MS}ms for ${path.basename(absolutePath)}.`,
+    );
+  }
   if (exitCode !== 0) {
     throw new MediaBudgetError(
       `ffprobe failed for ${path.basename(absolutePath)}: ${stderr.trim() || `exit ${exitCode}`}`,
@@ -712,9 +791,7 @@ export async function assignOutgoingVirBudgets(
   for (const message of messages) {
     for (const attachment of message.attachments ?? []) {
       if (!attachmentWillBeSent(attachment, factors)) {
-        continue;
-      }
-      if (isExtractedVideoAudioAttachment(attachment) && !factors.hasAudioEncoder) {
+        attachment.virBudget = 0;
         continue;
       }
       const cached = readCachedVirBudget(attachment.id, cacheKey);

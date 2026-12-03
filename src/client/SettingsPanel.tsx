@@ -59,6 +59,8 @@ export function SettingsPanel() {
   const updateMut = useUpdateSettings();
 
   const [localState, setLocalState] = useState<Partial<AppSettings>>({});
+  const localStateRef = useRef<Partial<AppSettings>>(localState);
+  localStateRef.current = localState;
   const lastPersistedStateRef = useRef<Partial<AppSettings> | null>(null);
   const hasHydratedRef = useRef(false);
   const saveTimeoutRef = useRef<number | null>(null);
@@ -71,6 +73,29 @@ export function SettingsPanel() {
     lastPersistedStateRef.current = settings;
     hasHydratedRef.current = true;
   }, [settings]);
+
+  /**
+   * Immediately flushes any pending debounced autosave diff against the latest persisted state.
+   *
+   * @returns No return value.
+   */
+  const flushPendingAutosave = () => {
+    if (saveTimeoutRef.current !== null) {
+      window.clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+    if (!hasHydratedRef.current || !lastPersistedStateRef.current) return;
+    const updates = changedAutosaveSettings(lastPersistedStateRef.current, localStateRef.current);
+    if (Object.keys(updates).length === 0) return;
+    persistSettingsRef.current(updates, {
+      onSuccess: () => {
+        lastPersistedStateRef.current = {
+          ...(lastPersistedStateRef.current ?? {}),
+          ...updates,
+        };
+      },
+    });
+  };
 
   /**
    * Writes a committed numeric setting into the panel state that autosave watches.
@@ -93,15 +118,15 @@ export function SettingsPanel() {
     }
 
     const pendingState = localState;
-    const previousState = lastPersistedStateRef.current;
-    const updates = changedAutosaveSettings(previousState, pendingState);
+    const updates = changedAutosaveSettings(lastPersistedStateRef.current, pendingState);
     if (Object.keys(updates).length === 0) return;
 
     const timeoutId = window.setTimeout(() => {
+      saveTimeoutRef.current = null;
       persistSettingsRef.current(updates, {
         onSuccess: () => {
           lastPersistedStateRef.current = {
-            ...previousState,
+            ...(lastPersistedStateRef.current ?? {}),
             ...updates,
           };
         },
@@ -109,8 +134,21 @@ export function SettingsPanel() {
     }, 250);
     saveTimeoutRef.current = timeoutId;
 
-    return () => window.clearTimeout(timeoutId);
+    return () => {
+      window.clearTimeout(timeoutId);
+      if (saveTimeoutRef.current === timeoutId) {
+        saveTimeoutRef.current = null;
+      }
+    };
   }, [localState]);
+
+  // Flush any buffered autosave edits if the user closes the settings panel within 250ms.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: flushPendingAutosave reads refs and must run only on unmount
+  useEffect(() => {
+    return () => {
+      flushPendingAutosave();
+    };
+  }, []);
 
   /**
    * Writes the models directory when it changed, then runs the follow-up scan.
@@ -129,7 +167,10 @@ export function SettingsPanel() {
       { modelsPath },
       {
         onSuccess: () => {
-          lastPersistedStateRef.current = { ...previous, modelsPath };
+          lastPersistedStateRef.current = {
+            ...(lastPersistedStateRef.current ?? previous),
+            modelsPath,
+          };
           afterSave();
         },
       },
@@ -152,6 +193,7 @@ export function SettingsPanel() {
         <h2 className="font-semibold text-lg flex items-center gap-2">Settings</h2>
         <button
           type="button"
+          aria-label="Close settings"
           onClick={() => setRightPanelView(null)}
           className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors">
           <X size={18} />
@@ -198,10 +240,7 @@ export function SettingsPanel() {
             <button
               type="button"
               onClick={() => {
-                if (saveTimeoutRef.current !== null) {
-                  window.clearTimeout(saveTimeoutRef.current);
-                  saveTimeoutRef.current = null;
-                }
+                flushPendingAutosave();
                 saveModelsPath(() => {
                   void useAppStore.getState().rescanModels();
                 });
@@ -405,6 +444,7 @@ export function SettingsPanel() {
                 <button
                   key={color}
                   type="button"
+                  aria-label={`Select accent color ${color}`}
                   onClick={() => setLocalState((prev) => ({ ...prev, accentColor: color }))}
                   className={`w-6 h-6 rounded-full border-2 transition-transform hover:scale-110 ${localState.accentColor === color ? "border-white scale-110 shadow-sm" : "border-transparent"}`}
                   style={{ backgroundColor: color }}
@@ -413,6 +453,7 @@ export function SettingsPanel() {
               <div className="relative w-6 h-6 rounded-full overflow-hidden border border-[var(--color-border)]">
                 <input
                   type="color"
+                  aria-label="Custom accent color"
                   value={
                     localState.accentColor && /^#[0-9A-Fa-f]{6}$/.test(localState.accentColor)
                       ? localState.accentColor

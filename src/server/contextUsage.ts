@@ -5,7 +5,9 @@
 
 import type { ChatContextUsage, MessageMetrics } from "../shared/types";
 import { getServerStatus } from "./llamaServer";
-import { getChatForPrompt } from "./persistence/chatRepo";
+import { getDb } from "./persistence/db";
+
+const MAX_OCCUPANCY_CACHE_ENTRIES = 500;
 
 /** Last completion occupancy, kept after unload so the meter does not rebuild a prompt. */
 const lastOccupancyByChat = new Map<string, number>();
@@ -14,7 +16,7 @@ const lastOccupancyByChat = new Map<string, number>();
 let contextUsageCache: { key: string; usage: ChatContextUsage } | null = null;
 
 /**
- * Remembers `cache_n + prompt_n + predicted_n` for a chat.
+ * Remembers `cache_n + prompt_n + predicted_n` for a chat using LRU eviction.
  *
  * @param chatId - Chat that just finished a completion.
  * @param usedTokens - Occupancy from that completion's timings.
@@ -22,8 +24,26 @@ let contextUsageCache: { key: string; usage: ChatContextUsage } | null = null;
  */
 export function recordChatOccupancy(chatId: string, usedTokens: number): void {
   if (!Number.isFinite(usedTokens) || usedTokens < 0) return;
+  lastOccupancyByChat.delete(chatId);
   lastOccupancyByChat.set(chatId, Math.floor(usedTokens));
+  if (lastOccupancyByChat.size > MAX_OCCUPANCY_CACHE_ENTRIES) {
+    const oldest = lastOccupancyByChat.keys().next().value;
+    if (oldest !== undefined) lastOccupancyByChat.delete(oldest);
+  }
   if (contextUsageCache?.key.startsWith(`${chatId}\0`)) contextUsageCache = null;
+}
+
+/**
+ * Invalidates cached occupancy and context-usage entries for a chat after edits or deletions.
+ *
+ * @param chatId - Chat whose cached occupancy is now stale.
+ * @returns No return value.
+ */
+export function invalidateChatContextUsage(chatId: string): void {
+  lastOccupancyByChat.delete(chatId);
+  if (contextUsageCache?.key.startsWith(`${chatId}\0`)) {
+    contextUsageCache = null;
+  }
 }
 
 /**
@@ -68,32 +88,49 @@ function occupancyFromMetrics(metrics: MessageMetrics | undefined): number | nul
  * @returns Context usage, or `null` when the chat does not exist.
  */
 export async function getChatContextUsage(chatId: string): Promise<ChatContextUsage | null> {
-  const chat = await getChatForPrompt(chatId);
-  if (!chat) return null;
+  const db = getDb();
+  const chatRow = db
+    .query<{ updated_at: number }, [string]>("SELECT updated_at FROM chats WHERE id = ?")
+    .get(chatId);
+  if (!chatRow) return null;
+
+  const summary = db
+    .query<{ total: number; lastId: string | null }, [string, string]>(
+      "SELECT COUNT(*) as total, (SELECT id FROM messages WHERE chat_id = ? ORDER BY position DESC LIMIT 1) as lastId FROM messages WHERE chat_id = ?",
+    )
+    .get(chatId, chatId);
 
   const server = getServerStatus();
   const contextSize =
     server.status === "running" && server.config?.contextSize ? server.config.contextSize : null;
-  const transcript = chat.messages ?? [];
+  const cachedOccupancy = lastOccupancyByChat.get(chatId);
   const cacheKey = [
     chatId,
-    String(transcript.length),
-    transcript.at(-1)?.id ?? "",
-    String(chat.updatedAt),
+    String(summary?.total ?? 0),
+    summary?.lastId ?? "",
+    String(chatRow.updated_at),
     String(contextSize),
-    String(lastOccupancyByChat.get(chatId) ?? ""),
+    String(cachedOccupancy ?? ""),
   ].join("\0");
   if (contextUsageCache?.key === cacheKey) return contextUsageCache.usage;
 
-  let usedTokens = lastOccupancyByChat.get(chatId);
+  let usedTokens = cachedOccupancy;
   if (usedTokens === undefined) {
-    for (let index = transcript.length - 1; index >= 0; index--) {
-      const message = transcript[index];
-      if (message?.role !== "assistant") continue;
-      const fromMetrics = occupancyFromMetrics(message.metrics);
-      if (fromMetrics !== null) {
-        usedTokens = fromMetrics;
-        break;
+    const metricRows = db
+      .query<{ metrics_json: string }, [string]>(
+        "SELECT metrics_json FROM messages WHERE chat_id = ? AND role = 'assistant' AND metrics_json IS NOT NULL ORDER BY position DESC",
+      )
+      .all(chatId);
+    for (const row of metricRows) {
+      try {
+        const parsed = JSON.parse(row.metrics_json) as MessageMetrics;
+        const fromMetrics = occupancyFromMetrics(parsed);
+        if (fromMetrics !== null) {
+          usedTokens = fromMetrics;
+          break;
+        }
+      } catch {
+        // Ignore malformed metrics_json and continue scanning older assistant rows.
       }
     }
   }

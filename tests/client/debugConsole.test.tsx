@@ -94,4 +94,37 @@ describe("debugConsole", () => {
     });
     expect(assignments).toEqual([1000]);
   });
+
+  it("clamps scrollTop when filtering shrinks a scrolled-up log list", async () => {
+    useUiStore.setState({ isConsoleVisible: true });
+    useAppStore.setState({
+      logs: [
+        ...Array.from({ length: 199 }, (_, index) => `[info] filler-${index}`),
+        "[error] needle-failure",
+      ],
+    });
+
+    render(<ConsoleLog />);
+
+    const viewport = document.querySelector(".overflow-y-auto");
+    if (!(viewport instanceof HTMLDivElement)) throw new Error("expected the log viewport");
+    let scrollTop = 3000;
+    Object.defineProperty(viewport, "scrollHeight", { configurable: true, get: () => 4000 });
+    Object.defineProperty(viewport, "clientHeight", { configurable: true, get: () => 320 });
+    Object.defineProperty(viewport, "scrollTop", {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => {
+        scrollTop = value;
+      },
+    });
+    fireEvent.scroll(viewport);
+
+    fireEvent.change(screen.getByPlaceholderText("Search logs..."), {
+      target: { value: "needle-failure" },
+    });
+
+    expect(screen.getByText("[error] needle-failure")).toBeDefined();
+    expect(scrollTop).toBe(0);
+  });
 });

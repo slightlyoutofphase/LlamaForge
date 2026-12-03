@@ -474,4 +474,60 @@ describe("modelScanner", () => {
 
     await fs.rm(root, { recursive: true, force: true });
   });
+
+  it("preserves uppercase .GGUF extension casing when summing split shards", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "llamaforge-upper-shard-"));
+    const shard1 = path.join(root, "Model-00001-of-00002.GGUF");
+    const shard2 = path.join(root, "Model-00002-of-00002.GGUF");
+    await Bun.write(shard1, "12345");
+    await Bun.write(shard2, "6789012");
+
+    const entries = await scanModels(root);
+    expect(entries).toHaveLength(1);
+    const firstEntry = entries[0];
+    expect(firstEntry?.modelName).toBe("Model-00001-of-00002");
+    if (!firstEntry) throw new Error("expected first entry");
+    const populated = await populateMetadata(firstEntry);
+    expect(populated.metadata?.fileSizeBytes).toBe(12);
+
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it("skips excluded directories even when reached via a symlink", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "llamaforge-symlink-excluded-"));
+    const targetNodeModules = path.join(root, "outside", "node_modules");
+    await fs.mkdir(targetNodeModules, { recursive: true });
+    await Bun.write(path.join(targetNodeModules, "ignored.gguf"), "mock");
+    const scanRoot = path.join(root, "models");
+    await fs.mkdir(scanRoot, { recursive: true });
+    const linkToExcluded = path.join(scanRoot, "linked-deps");
+    try {
+      await fs.symlink(targetNodeModules, linkToExcluded, "dir");
+    } catch {
+      await fs.rm(root, { recursive: true, force: true });
+      return;
+    }
+
+    const entries = await scanModels(scanRoot);
+    expect(entries).toHaveLength(0);
+
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it("does not pair a sole mmproj or draft with unrelated models in a shared directory", async () => {
+    const sharedRoot = path.join(tmpDir, "SharedFolder", "FlatModels");
+    await fs.mkdir(sharedRoot, { recursive: true });
+    await Bun.write(path.join(sharedRoot, "llama-3-8b-q4.gguf"), "mock");
+    await Bun.write(path.join(sharedRoot, "qwen-vl-7b-q4.gguf"), "mock");
+    await Bun.write(path.join(sharedRoot, "mmproj-qwen-vl-7b-f16.gguf"), "mock");
+    await Bun.write(path.join(sharedRoot, "qwen-vl-7b-draft-q4.gguf"), "mock");
+
+    const entries = await scanModels(path.join(tmpDir, "SharedFolder"));
+    const llama = entries.find((e) => e.primaryPath.includes("llama-3-8b"));
+    const qwen = entries.find((e) => e.primaryPath.includes("qwen-vl-7b"));
+    expect(llama?.mmProjPath).toBeUndefined();
+    expect(llama?.draftModelPath).toBeUndefined();
+    expect(qwen?.mmProjPath).toContain("mmproj-qwen-vl-7b-f16.gguf");
+    expect(qwen?.draftModelPath).toContain("qwen-vl-7b-draft-q4.gguf");
+  });
 });

@@ -179,10 +179,63 @@ describe("tools", () => {
     expect(recovered.result).toBe(2);
   }, 30_000);
 
-  it("executes the in-repo echo_text user tool", async () => {
-    const result = await executeTool("echo_text", JSON.stringify({ text: "hello from bun" }));
-    const parsed = JSON.parse(result);
-    expect(parsed.result).toBe("hello from bun");
+  it("blocks config mutation, nested evaluate/symbolic helpers, and ragged array bypasses in calculate", async () => {
+    for (const expr of [
+      'config({ number: "BigNumber", precision: 100000 })',
+      'evaluate("2+2")',
+      'parse("2+2")',
+      'compile("2+2")',
+      'simplify("x + x")',
+      'derivative("x^2", "x")',
+      'rationalize("x^2 + 2*x + 1")',
+    ]) {
+      const parsed = JSON.parse(
+        await executeTool("calculate", JSON.stringify({ expression: expr })),
+      );
+      expect(parsed.error).toContain("disabled");
+    }
+
+    const subsetResize = JSON.parse(
+      await executeTool(
+        "calculate",
+        JSON.stringify({ expression: "subset([1], index(20000), 1)" }),
+      ),
+    );
+    expect(subsetResize.error).toContain("10,000");
+
+    const cartesian = JSON.parse(
+      await executeTool(
+        "calculate",
+        JSON.stringify({ expression: "setCartesian(range(0, 200), range(0, 200))" }),
+      ),
+    );
+    expect(cartesian.error).toContain("10,000");
+
+    // Empty reverse range should succeed with empty result rather than tripping size limits.
+    const emptyRange = JSON.parse(
+      await executeTool("calculate", JSON.stringify({ expression: "range(100000, 0, 1)" })),
+    );
+    expect(emptyRange.error).toBeUndefined();
+    expect(emptyRange.result).toBe("[]");
+
+    // Query-string module URLs still resolve to .ts worker.
+    const withQuery = resolveCalculateWorkerUrl(
+      "file:///repo/src/server/builtinTools/calculate.ts?mtime=123",
+    );
+    expect(withQuery.pathname.replaceAll("\\", "/")).toEndWith("/builtinTools/calculateWorker.ts");
+  }, 30_000);
+
+  it("executes the in-repo echo_text user tool when explicitly configured", async () => {
+    const pathMod = await import("node:path");
+    const { __setUserToolDirectories } = await import("../../src/server/toolRegistry");
+    __setUserToolDirectories([pathMod.resolve(process.cwd(), "tools")]);
+    try {
+      const result = await executeTool("echo_text", JSON.stringify({ text: "hello from bun" }));
+      const parsed = JSON.parse(result);
+      expect(parsed.result).toBe("hello from bun");
+    } finally {
+      __setUserToolDirectories(null);
+    }
   });
 
   it("returns a tool error for unknown tool names", async () => {
@@ -192,9 +245,16 @@ describe("tools", () => {
   });
 
   it("surfaces thrown errors from user tools as JSON instead of rejecting", async () => {
-    const result = await executeTool("echo_text", JSON.stringify({ text: 12 }));
-    const parsed = JSON.parse(result);
-    expect(parsed.error).toContain("string text");
+    const pathMod = await import("node:path");
+    const { __setUserToolDirectories } = await import("../../src/server/toolRegistry");
+    __setUserToolDirectories([pathMod.resolve(process.cwd(), "tools")]);
+    try {
+      const result = await executeTool("echo_text", JSON.stringify({ text: 12 }));
+      const parsed = JSON.parse(result);
+      expect(parsed.error).toContain("string text");
+    } finally {
+      __setUserToolDirectories(null);
+    }
   });
 
   const {
@@ -272,5 +332,26 @@ describe("tools", () => {
     const result = await approvalPromise;
     expect(result.approved).toBe(false);
     expect(result.reason).toBe("unloaded");
+  });
+
+  it("scopes generation-level approval cancellation and settles duplicate toolCallIds cleanly", async () => {
+    const gen1 = waitForToolApproval("chat-scoped", "tc-gen1", "gen-1");
+    const gen2 = waitForToolApproval("chat-scoped", "tc-gen2", "gen-2");
+
+    // Old generation's finally cleanup must not cancel the new generation's approval on the same chat.
+    cancelPendingApprovals("chat-scoped", "cancelled", "gen-1");
+    expect((await gen1).reason).toBe("cancelled");
+
+    // Empty-string chatId must not bypass ownership check.
+    expect(resolveToolApproval("tc-gen2", true, undefined, "")).toBe("chat_mismatch");
+    expect(resolveToolApproval("tc-gen2", true, undefined, "chat-scoped")).toBe("resolved");
+    expect((await gen2).approved).toBe(true);
+
+    // Re-registering the same toolCallId settles the previous waiter instead of hanging it.
+    const dup1 = waitForToolApproval("chat-dup", "tc-dup", "gen-a");
+    const dup2 = waitForToolApproval("chat-dup", "tc-dup", "gen-b");
+    expect((await dup1).reason).toBe("cancelled");
+    expect(resolveToolApproval("tc-dup", true, undefined, "chat-dup")).toBe("resolved");
+    expect((await dup2).approved).toBe(true);
   });
 });

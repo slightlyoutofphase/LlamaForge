@@ -65,19 +65,59 @@ export function isProtectedVideoAudioSidecar(
   return index.get(dirPrefix)?.has(stem) ?? false;
 }
 
+/** Ref-counted chat IDs currently undergoing attachment writes (e.g., chat import). */
+const protectedChatOperations = new Map<string, number>();
+
+/** Default grace period in non-test environments so recently written files are not raced. */
+const DEFAULT_CLEANUP_MIN_AGE_MS = 60_000;
+
+/**
+ * Registers a chat ID as actively writing attachments so concurrent orphan cleanup
+ * skips its folder until the returned release callback runs.
+ *
+ * @param chatId - Chat identifier to protect during import or upload.
+ * @returns Release callback that decrements the protection counter.
+ */
+export function protectChatFromCleanup(chatId: string): () => void {
+  protectedChatOperations.set(chatId, (protectedChatOperations.get(chatId) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const remaining = (protectedChatOperations.get(chatId) ?? 1) - 1;
+    if (remaining <= 0) {
+      protectedChatOperations.delete(chatId);
+    } else {
+      protectedChatOperations.set(chatId, remaining);
+    }
+  };
+}
+
+/**
+ * Options for {@link cleanupOrphanedAttachments}.
+ */
+export interface CleanupOrphanedAttachmentsOptions {
+  /** Minimum file age in milliseconds before an unreferenced file may be deleted. */
+  minAgeMs?: number;
+}
+
 /**
  * Scans the attachments directory and deletes any files that are not referenced in the SQLite database.
  * Also removes empty chat-specific attachment directories.
  *
+ * @param options - Optional cleanup parameters such as a minimum file-age grace period.
  * @returns A promise that resolves when the scan and cleanup are complete.
  * @example
  * ```typescript
  * await cleanupOrphanedAttachments();
  * ```
  */
-export async function cleanupOrphanedAttachments() {
+export async function cleanupOrphanedAttachments(options: CleanupOrphanedAttachmentsOptions = {}) {
   const rootDir = path.join(getAppDataDir(), "attachments");
   const db = getDb();
+  const minAgeMs =
+    options.minAgeMs ?? (Bun.env.NODE_ENV === "test" ? 0 : DEFAULT_CLEANUP_MIN_AGE_MS);
+  const cutoffMs = Date.now() - Math.max(0, minAgeMs);
 
   try {
     const chatDirs = await fs.readdir(rootDir, { withFileTypes: true });
@@ -91,13 +131,12 @@ export async function cleanupOrphanedAttachments() {
     const referencedSet = new Set(referencedFiles);
     const stemIndex = buildReferencedStemIndex(referencedSet);
 
-    // M7 fix: skip cleanup for chats with active generations to prevent race conditions
+    // M7 fix: skip cleanup for chats with active generations or in-flight imports
     const activeChatIds = getActiveGenerationChatIds();
     await Promise.all(
       chatDirs.map(async (chatDir) => {
         if (!chatDir.isDirectory()) return;
-        // M7 fix: skip chats with active generations
-        if (activeChatIds.has(chatDir.name)) return;
+        if (activeChatIds.has(chatDir.name) || protectedChatOperations.has(chatDir.name)) return;
         const chatDirPath = path.join(rootDir, chatDir.name);
 
         const messageDirs = await fs.readdir(chatDirPath, { withFileTypes: true }).catch(() => []);
@@ -110,14 +149,22 @@ export async function cleanupOrphanedAttachments() {
             await Promise.all(
               files.map(async (file) => {
                 if (!file.isFile()) return;
+                if (protectedChatOperations.has(chatDir.name)) return;
 
                 const relPath = ["attachments", chatDir.name, msgDir.name, file.name].join("/");
                 if (
                   !referencedSet.has(relPath) &&
                   !isProtectedVideoAudioSidecar(relPath, referencedSet, stemIndex)
                 ) {
+                  const fullPath = path.join(msgDirPath, file.name);
+                  if (minAgeMs > 0) {
+                    const stat = await fs.stat(fullPath).catch(() => null);
+                    if (stat && stat.mtimeMs > cutoffMs) {
+                      return;
+                    }
+                  }
                   logInfo(`Cleaning up orphaned attachment: ${relPath}`);
-                  await Bun.file(path.join(msgDirPath, file.name))
+                  await Bun.file(fullPath)
                     .delete()
                     .catch((e) => logError(`Failed to unlink orphaned file ${relPath}:`, e));
                 }

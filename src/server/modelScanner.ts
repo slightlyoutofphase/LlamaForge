@@ -216,14 +216,21 @@ function ambiguousMmproj(primaryPath: string, matches: string[]): undefined {
 /**
  * Picks a unique mmproj among candidates using the project-plan rules, then token keys.
  *
- * Plan order: mmproj stem starts with the primary stem; otherwise the sole file in the
- * candidate set. Token-key equality is only used to disambiguate multiple leftovers.
+ * Plan order: mmproj stem starts with the primary stem; otherwise the sole file in a
+ * dedicated single-model folder (`sameDirPrimaryCount <= 1`). In shared folders with
+ * multiple primary models, single-candidate fallback is skipped so unrelated models do
+ * not inherit another model's projector.
  *
  * @param primaryPath - Absolute path to the primary model file.
  * @param candidates - mmproj paths already scoped (same directory, or global).
+ * @param sameDirPrimaryCount - Number of primary models residing in `primaryPath`'s directory.
  * @returns The matching mmproj path, or `undefined` when no unique match exists.
  */
-function pickUniqueMmproj(primaryPath: string, candidates: string[]): string | undefined {
+function pickUniqueMmproj(
+  primaryPath: string,
+  candidates: string[],
+  sameDirPrimaryCount: number,
+): string | undefined {
   if (candidates.length === 0) {
     return undefined;
   }
@@ -239,13 +246,13 @@ function pickUniqueMmproj(primaryPath: string, candidates: string[]): string | u
     return ambiguousMmproj(primaryPath, stemMatches);
   }
 
-  if (candidates.length === 1) {
+  if (candidates.length === 1 && sameDirPrimaryCount <= 1) {
     return candidates[0];
   }
 
   const primaryKey = buildCompanionKey(primaryPath);
   if (!primaryKey) {
-    return ambiguousMmproj(primaryPath, candidates);
+    return candidates.length > 1 ? ambiguousMmproj(primaryPath, candidates) : undefined;
   }
 
   const keyMatches = candidates.filter((candidate) => buildCompanionKey(candidate) === primaryKey);
@@ -254,6 +261,19 @@ function pickUniqueMmproj(primaryPath: string, candidates: string[]): string | u
   }
   if (keyMatches.length > 1) {
     return ambiguousMmproj(primaryPath, keyMatches);
+  }
+
+  if (sameDirPrimaryCount > 1) {
+    const alignedMatches = candidates.filter((candidate) =>
+      companionKeysAlign(primaryKey, buildCompanionKey(candidate)),
+    );
+    if (alignedMatches.length === 1) {
+      return alignedMatches[0];
+    }
+    if (alignedMatches.length > 1) {
+      return ambiguousMmproj(primaryPath, alignedMatches);
+    }
+    return undefined;
   }
 
   return ambiguousMmproj(primaryPath, candidates);
@@ -267,13 +287,18 @@ function pickUniqueMmproj(primaryPath: string, candidates: string[]): string | u
  *
  * @param primaryPath - Absolute path to the primary model file.
  * @param mmprojFiles - Candidate multimodal projection files discovered during the scan.
+ * @param sameDirPrimaryCount - Number of primary models in the same directory.
  * @returns The matching mmproj file path, or `undefined` when no unique match exists.
  */
-function findMatchingMmproj(primaryPath: string, mmprojFiles: string[]): string | undefined {
+function findMatchingMmproj(
+  primaryPath: string,
+  mmprojFiles: string[],
+  sameDirPrimaryCount: number,
+): string | undefined {
   const sameDir = mmprojFiles.filter(
     (candidate) => path.dirname(candidate) === path.dirname(primaryPath),
   );
-  const sameDirMatch = pickUniqueMmproj(primaryPath, sameDir);
+  const sameDirMatch = pickUniqueMmproj(primaryPath, sameDir, sameDirPrimaryCount);
   if (sameDirMatch || sameDir.length > 0) {
     return sameDirMatch;
   }
@@ -300,21 +325,27 @@ function findMatchingMmproj(primaryPath: string, mmprojFiles: string[]): string 
  * Finds the best draft model companion for a primary GGUF model.
  * Only considers draft models in the same directory as the primary model.
  *
- * A unique same-directory draft is always paired (publisher folder layout), matching
- * mmproj discovery. Token-set alignment is only used to disambiguate multiple drafts.
+ * A unique same-directory draft is paired unconditionally in a dedicated model folder
+ * (`sameDirPrimaryCount <= 1`). In shared folders with multiple primary models,
+ * token-set alignment is required so unrelated models do not receive another model's draft.
  *
  * @param primaryPath - Absolute path to the primary GGUF model file.
  * @param draftModels - Candidate draft model paths discovered during the scan.
+ * @param sameDirPrimaryCount - Number of primary models in the same directory.
  * @returns The matching draft model file path, or `undefined` when no unique match exists.
  */
-function findMatchingDraftModel(primaryPath: string, draftModels: string[]): string | undefined {
+function findMatchingDraftModel(
+  primaryPath: string,
+  draftModels: string[],
+  sameDirPrimaryCount: number,
+): string | undefined {
   const sameDirMatches = draftModels.filter(
     (candidate) => path.dirname(candidate) === path.dirname(primaryPath),
   );
   if (sameDirMatches.length === 0) {
     return undefined;
   }
-  if (sameDirMatches.length === 1) {
+  if (sameDirMatches.length === 1 && sameDirPrimaryCount <= 1) {
     return sameDirMatches[0];
   }
 
@@ -326,6 +357,9 @@ function findMatchingDraftModel(primaryPath: string, draftModels: string[]): str
     : [];
   if (aligned.length === 1) {
     return aligned[0];
+  }
+  if (aligned.length === 0 && sameDirPrimaryCount > 1) {
+    return undefined;
   }
 
   logWarn(
@@ -410,6 +444,7 @@ interface GgufShardName {
   count: number;
   indexWidth: number;
   countWidth: number;
+  extension: string;
 }
 
 /**
@@ -419,8 +454,8 @@ interface GgufShardName {
  * @returns Shard identity, or `null` when the file is not a split shard.
  */
 function parseGgufShardName(filePath: string): GgufShardName | null {
-  const match = /^(.*)-(\d+)-of-(\d+)\.gguf$/i.exec(path.basename(filePath));
-  if (!match?.[1] || !match[2] || !match[3]) return null;
+  const match = /^(.*)-(\d+)-of-(\d+)(\.gguf)$/i.exec(path.basename(filePath));
+  if (!match?.[1] || !match[2] || !match[3] || !match[4]) return null;
   const index = Number(match[2]);
   const count = Number(match[3]);
   if (
@@ -439,6 +474,7 @@ function parseGgufShardName(filePath: string): GgufShardName | null {
     count,
     indexWidth: match[2].length,
     countWidth: match[3].length,
+    extension: match[4],
   };
 }
 
@@ -457,7 +493,7 @@ async function summedGgufSize(filePath: string, ownSize: number): Promise<number
   if (shard?.index !== 1) return ownSize;
   let total = 0;
   for (let index = 1; index <= shard.count; index++) {
-    const name = `${shard.stem}-${String(index).padStart(shard.indexWidth, "0")}-of-${String(shard.count).padStart(shard.countWidth, "0")}.gguf`;
+    const name = `${shard.stem}-${String(index).padStart(shard.indexWidth, "0")}-of-${String(shard.count).padStart(shard.countWidth, "0")}${shard.extension}`;
     try {
       total += (await fs.stat(path.join(shard.directory, name))).size;
     } catch (err: unknown) {
@@ -530,6 +566,7 @@ async function walkDir(
       if (entry.isDirectory() && EXCLUDED_DIRS.has(entry.name)) continue;
       const res = path.resolve(dir, entry.name);
       if (entry.isSymbolicLink()) {
+        if (EXCLUDED_DIRS.has(entry.name)) continue;
         let linked: Awaited<ReturnType<typeof fs.stat>> | undefined;
         try {
           linked = await fs.stat(res);
@@ -539,6 +576,13 @@ async function walkDir(
           continue;
         }
         if (linked.isDirectory()) {
+          let linkedReal = res;
+          try {
+            linkedReal = await fs.realpath(res);
+          } catch {
+            // Fall back to unresolved symlink path.
+          }
+          if (EXCLUDED_DIRS.has(path.basename(linkedReal))) continue;
           files.push(...(await walkDir(res, depth + 1, state, options)));
         } else if (linked.isFile() && entry.name.toLowerCase().endsWith(".gguf")) {
           files.push(res);
@@ -646,13 +690,18 @@ export async function scanModels(
     }
 
     const mainModels = primaryGgufs.filter((f) => !draftModelPaths.has(f));
+    const primaryCountByDir = new Map<string, number>();
+    for (const modelPath of mainModels) {
+      const dir = path.dirname(modelPath);
+      primaryCountByDir.set(dir, (primaryCountByDir.get(dir) ?? 0) + 1);
+    }
 
     for (const primaryPath of mainModels) {
       const relPath = path.relative(rootPath, primaryPath);
       const pathParts = relPath.split(path.sep);
 
       let publisher = "Unknown";
-      let modelName = path.basename(primaryPath, ".gguf");
+      let modelName = path.basename(primaryPath).replace(/\.gguf$/i, "");
 
       if (pathParts.length >= 3) {
         // format: publisher/model/file.gguf
@@ -663,8 +712,13 @@ export async function scanModels(
         modelName = pathParts[0] || modelName;
       }
 
-      const mmProjPath = findMatchingMmproj(primaryPath, mmprojFiles);
-      const draftModelPath = findMatchingDraftModel(primaryPath, [...draftModelPaths]);
+      const sameDirPrimaryCount = primaryCountByDir.get(path.dirname(primaryPath)) ?? 1;
+      const mmProjPath = findMatchingMmproj(primaryPath, mmprojFiles, sameDirPrimaryCount);
+      const draftModelPath = findMatchingDraftModel(
+        primaryPath,
+        [...draftModelPaths],
+        sameDirPrimaryCount,
+      );
       const draftSpecType = draftModelPath ? draftSpecs.get(draftModelPath) : undefined;
 
       try {

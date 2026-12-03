@@ -19,8 +19,10 @@ import type {
   GgufDisplayMetadata,
   MessageMetrics,
 } from "../../shared/types";
+import { invalidateChatContextUsage } from "../contextUsage";
 import { logError, logWarn } from "../logger";
 import { videoAudioSidecarCopyPlan } from "../videoAudio";
+import { protectChatFromCleanup } from "./cleanup";
 import { getAppDataDir, getDb, resolveAppDataPath } from "./db";
 
 type ChatMessageRow = Omit<ChatMessage, "metrics"> & {
@@ -535,37 +537,40 @@ export async function getChat(
 
   if (chat.messages.length > 0) {
     const messageIds = chat.messages.map((m) => m.id);
-    const placeholders = messageIds.map(() => "?").join(",");
-    const attStmt = db.query<
-      {
-        id: string;
-        messageId: string;
-        mimeType: string;
-        filePath: string;
-        fileName: string;
-        virBudget: number | null;
-        createdAt: number;
-        textTruncated: number;
-      },
-      string[]
-    >(
-      `SELECT id, message_id as messageId, mime_type as mimeType, file_path as filePath, file_name as fileName, vir_budget as virBudget, created_at as createdAt, text_truncated as textTruncated FROM attachments WHERE message_id IN (${placeholders})`,
-    );
-    const allAttachments = attStmt.all(...messageIds);
     const attMap = new Map<string, Attachment[]>();
-    for (const att of allAttachments) {
-      const arr = attMap.get(att.messageId) || [];
-      arr.push({
-        id: att.id,
-        messageId: att.messageId,
-        mimeType: att.mimeType,
-        filePath: att.filePath,
-        fileName: att.fileName,
-        virBudget: att.virBudget ?? undefined,
-        createdAt: att.createdAt,
-        ...(att.textTruncated ? { textTruncated: true } : {}),
-      });
-      attMap.set(att.messageId, arr);
+    const CHUNK_SIZE = 500;
+    for (let offset = 0; offset < messageIds.length; offset += CHUNK_SIZE) {
+      const chunk = messageIds.slice(offset, offset + CHUNK_SIZE);
+      const placeholders = chunk.map(() => "?").join(",");
+      const attStmt = db.query<
+        {
+          id: string;
+          messageId: string;
+          mimeType: string;
+          filePath: string;
+          fileName: string;
+          virBudget: number | null;
+          createdAt: number;
+          textTruncated: number;
+        },
+        string[]
+      >(
+        `SELECT id, message_id as messageId, mime_type as mimeType, file_path as filePath, file_name as fileName, vir_budget as virBudget, created_at as createdAt, text_truncated as textTruncated FROM attachments WHERE message_id IN (${placeholders})`,
+      );
+      for (const att of attStmt.all(...chunk)) {
+        const arr = attMap.get(att.messageId) || [];
+        arr.push({
+          id: att.id,
+          messageId: att.messageId,
+          mimeType: att.mimeType,
+          filePath: att.filePath,
+          fileName: att.fileName,
+          virBudget: att.virBudget ?? undefined,
+          createdAt: att.createdAt,
+          ...(att.textTruncated ? { textTruncated: true } : {}),
+        });
+        attMap.set(att.messageId, arr);
+      }
     }
     for (const msg of chat.messages) {
       msg.attachments = attMap.get(msg.id) || [];
@@ -605,17 +610,6 @@ export async function getChatForPrompt(id: string): Promise<ChatSession | null> 
     .map(hydrateChatMessage);
   chat.messages = messages;
 
-  const attached = db
-    .query<{ messageId: string }, [string]>(
-      "SELECT DISTINCT message_id as messageId FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
-    )
-    .all(id);
-  if (attached.length === 0) {
-    for (const message of messages) message.attachments = [];
-    return chat;
-  }
-
-  const placeholders = attached.map(() => "?").join(",");
   const attachmentRows = db
     .query<
       {
@@ -628,11 +622,15 @@ export async function getChatForPrompt(id: string): Promise<ChatSession | null> 
         createdAt: number;
         textTruncated: number;
       },
-      string[]
+      [string]
     >(
-      `SELECT id, message_id as messageId, mime_type as mimeType, file_path as filePath, file_name as fileName, vir_budget as virBudget, created_at as createdAt, text_truncated as textTruncated FROM attachments WHERE message_id IN (${placeholders})`,
+      "SELECT a.id, a.message_id as messageId, a.mime_type as mimeType, a.file_path as filePath, a.file_name as fileName, a.vir_budget as virBudget, a.created_at as createdAt, a.text_truncated as textTruncated FROM attachments a JOIN messages m ON a.message_id = m.id WHERE m.chat_id = ?",
     )
-    .all(...attached.map((row) => row.messageId));
+    .all(id);
+  if (attachmentRows.length === 0) {
+    for (const message of messages) message.attachments = [];
+    return chat;
+  }
   const attachmentsByMessage = new Map<string, Attachment[]>();
   for (const row of attachmentRows) {
     const list = attachmentsByMessage.get(row.messageId) ?? [];
@@ -714,6 +712,7 @@ export async function deleteChat(id: string): Promise<void> {
 
   db.prepare("UPDATE chats SET parent_id = NULL WHERE parent_id = ?").run(id);
   db.prepare("DELETE FROM chats WHERE id = ?").run(id);
+  invalidateChatContextUsage(id);
 
   // M11 fix: evict prompt cache stats for the deleted chat
   try {
@@ -815,9 +814,14 @@ export async function updateMessage(
         )
         .run(content, rawContent, thinkingContent || null, id);
   if (result.changes === 0) return false;
-  db.prepare(
-    "UPDATE chats SET updated_at = ? WHERE id = (SELECT chat_id FROM messages WHERE id = ?)",
-  ).run(Date.now(), id);
+  const ownerChatId =
+    chatId ??
+    db.query<{ chat_id: string }, [string]>("SELECT chat_id FROM messages WHERE id = ?").get(id)
+      ?.chat_id;
+  if (ownerChatId) {
+    db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(Date.now(), ownerChatId);
+    invalidateChatContextUsage(ownerChatId);
+  }
   return true;
 }
 
@@ -858,6 +862,8 @@ export async function deleteMessagesAfter(chatId: string, position: number): Pro
     .all(chatId, position);
 
   db.prepare("DELETE FROM messages WHERE chat_id = ? AND position > ?").run(chatId, position);
+  db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(Date.now(), chatId);
+  invalidateChatContextUsage(chatId);
 
   for (const row of attachRows) {
     try {
@@ -897,6 +903,8 @@ export async function deleteMessageAndSubsequent(
     .all(chatId, row.position);
 
   db.prepare("DELETE FROM messages WHERE chat_id = ? AND position >= ?").run(chatId, row.position);
+  db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(Date.now(), chatId);
+  invalidateChatContextUsage(chatId);
 
   for (const attach of attachRows) {
     try {
@@ -1000,12 +1008,14 @@ export async function setCachedGgufMetadata(
 ): Promise<void> {
   const mmprojPath = companion?.mmprojPath ?? "";
   const mmprojMtime = cacheMtime(companion?.mmprojMtime ?? 0);
-  getDb().prepare("DELETE FROM model_cache WHERE file_path = ?").run(filePath);
-  getDb()
-    .prepare(
-      "INSERT INTO model_cache (file_path, mtime, mmproj_path, mmproj_mtime, metadata_json) VALUES (?, ?, ?, ?, ?)",
-    )
-    .run(filePath, cacheMtime(mtime), mmprojPath, mmprojMtime, JSON.stringify(metadata));
+  const db = getDb();
+  const writeCache = db.transaction(() => {
+    db.prepare("DELETE FROM model_cache WHERE file_path = ?").run(filePath);
+    db.prepare(
+      "INSERT OR REPLACE INTO model_cache (file_path, mtime, mmproj_path, mmproj_mtime, metadata_json) VALUES (?, ?, ?, ?, ?)",
+    ).run(filePath, cacheMtime(mtime), mmprojPath, mmprojMtime, JSON.stringify(metadata));
+  });
+  writeCache();
 }
 
 /**
@@ -1183,24 +1193,41 @@ export async function openChatJsonExport(
   const token = '  "messages": []';
   const tokenAt = skeleton.lastIndexOf(token);
   const encoder = new TextEncoder();
+  let phase: "header" | "messages" | "done" = "header";
+  let messageIndex = 0;
+  let emittedMessages = 0;
   return new ReadableStream({
-    async start(controller) {
+    async pull(controller) {
+      if (phase === "done") {
+        controller.close();
+        return;
+      }
       if (tokenAt < 0) {
+        phase = "done";
         controller.enqueue(encoder.encode(JSON.stringify(chat, null, 2)));
         controller.close();
         return;
       }
-      controller.enqueue(encoder.encode(`${skeleton.slice(0, tokenAt)}  "messages": [`));
-      for (let index = 0; index < messages.length; index++) {
-        const message = messages[index];
+      if (phase === "header") {
+        phase = "messages";
+        controller.enqueue(encoder.encode(`${skeleton.slice(0, tokenAt)}  "messages": [`));
+        return;
+      }
+      while (messageIndex < messages.length) {
+        const message = messages[messageIndex];
+        messageIndex += 1;
         if (!message) continue;
         const exported = await messageForExport(message);
         const block = JSON.stringify(exported, null, 2)
           .split("\n")
           .map((line) => (line.length === 0 ? line : `    ${line}`))
           .join("\n");
-        controller.enqueue(encoder.encode(`${index === 0 ? "\n" : ",\n"}${block}`));
+        const prefix = emittedMessages === 0 ? "\n" : ",\n";
+        emittedMessages += 1;
+        controller.enqueue(encoder.encode(`${prefix}${block}`));
+        return;
       }
+      phase = "done";
       controller.enqueue(encoder.encode(`\n  ]${skeleton.slice(tokenAt + token.length)}`));
       controller.close();
     },
@@ -1233,51 +1260,44 @@ export function __setExportAttachmentReadObserver(
  * @returns A message object safe to JSON-encode and then discard.
  */
 async function messageForExport(message: ChatMessage): Promise<ChatMessage> {
-  const db = getDb();
-  const attachments = db
-    .query<
-      {
-        id: string;
-        message_id: string;
-        mime_type: string;
-        file_path: string;
-        file_name: string;
-        vir_budget: number | null;
-        created_at: number;
-        text_truncated: number;
-      },
-      [string]
-    >("SELECT * FROM attachments WHERE message_id = ?")
-    .all(message.id);
+  const attachments = message.attachments ?? [];
   if (attachments.length === 0) return message;
   const encoded = [];
   for (const att of attachments) {
-    const fp = resolveAttachmentPath(att.file_path);
+    const fp = resolveAttachmentPath(att.filePath);
+    if (!fp) continue;
     let base64Data = "";
-    if (fp) {
-      exportAttachmentReadObserver?.enter(fp);
-      try {
-        base64Data = bytesToBase64(await Bun.file(fp).bytes());
-      } catch (error) {
-        logWarn("[chatRepo] Missing attachment file during export", {
-          filePath: att.file_path,
-          messageId: message.id,
-          attachmentId: att.id,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      } finally {
-        exportAttachmentReadObserver?.leave(fp);
-      }
+    exportAttachmentReadObserver?.enter(fp);
+    try {
+      base64Data = bytesToBase64(await Bun.file(fp).bytes());
+    } catch (error) {
+      logWarn("[chatRepo] Missing attachment file during export, omitting from archive", {
+        filePath: att.filePath,
+        messageId: message.id,
+        attachmentId: att.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      continue;
+    } finally {
+      exportAttachmentReadObserver?.leave(fp);
+    }
+    if (!base64Data) {
+      logWarn("[chatRepo] Empty attachment file during export, omitting from archive", {
+        filePath: att.filePath,
+        messageId: message.id,
+        attachmentId: att.id,
+      });
+      continue;
     }
     encoded.push({
       id: att.id,
       messageId: message.id,
-      fileName: att.file_name,
-      mimeType: att.mime_type,
-      filePath: att.file_path,
-      createdAt: att.created_at,
-      virBudget: att.vir_budget ?? undefined,
-      ...(att.text_truncated ? { textTruncated: true as const } : {}),
+      fileName: att.fileName,
+      mimeType: att.mimeType,
+      filePath: att.filePath,
+      createdAt: att.createdAt,
+      virBudget: att.virBudget ?? undefined,
+      ...(att.textTruncated ? { textTruncated: true as const } : {}),
       base64Data,
     });
   }
@@ -1339,6 +1359,12 @@ export async function exportChat(chatId: string, format: "json" | "markdown"): P
  * @returns The ID of the newly created chat.
  */
 export async function importChat(jsonContent: string): Promise<string> {
+  const MAX_IMPORT_JSON_CHARS = 50 * 1024 * 1024;
+  const MAX_ATTACHMENT_SIZE_BYTES = 10 * 1024 * 1024;
+  if (jsonContent.length > MAX_IMPORT_JSON_CHARS) {
+    throw new Error("Import payload exceeds 50MB.");
+  }
+
   const db = getDb();
   let parsed: unknown;
   try {
@@ -1352,12 +1378,6 @@ export async function importChat(jsonContent: string): Promise<string> {
   }
 
   assertImportPayload(parsed);
-
-  const MAX_IMPORT_JSON_CHARS = 50 * 1024 * 1024;
-  const MAX_ATTACHMENT_SIZE_BYTES = 10 * 1024 * 1024;
-  if (jsonContent.length > MAX_IMPORT_JSON_CHARS) {
-    throw new Error("Import payload exceeds 50MB.");
-  }
 
   const newChatId = Bun.randomUUIDv7();
   const now = Date.now();
@@ -1373,8 +1393,19 @@ export async function importChat(jsonContent: string): Promise<string> {
     "INSERT INTO attachments (id, message_id, mime_type, file_path, file_name, vir_budget, created_at, text_truncated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
   );
 
-  // M3 fix: track attachment metadata alongside file writes so we can skip
-  // DB records for attachments whose files fail to write to disk.
+  // Pre-decode and validate all attachments BEFORE opening the SQLite write transaction.
+  const preparedMessages: {
+    newMsgId: string;
+    role: string;
+    content: string;
+    rawContent: string;
+    thinkingContent: string | null;
+    position: number;
+    createdAt: number;
+    toolCallId: string | null;
+    toolCallsJson: string | null;
+    metricsJson: string | null;
+  }[] = [];
   const fileWrites: {
     filePath: string;
     bytes: Uint8Array;
@@ -1387,6 +1418,72 @@ export async function importChat(jsonContent: string): Promise<string> {
     textTruncated: boolean;
   }[] = [];
 
+  if (Array.isArray(parsed.messages)) {
+    for (let i = 0; i < parsed.messages.length; i++) {
+      const msg = parsed.messages[i];
+      if (!msg) continue;
+      const newMsgId = Bun.randomUUIDv7();
+      preparedMessages.push({
+        newMsgId,
+        role: msg.role,
+        content: msg.content,
+        rawContent: msg.rawContent || msg.content,
+        thinkingContent: msg.thinkingContent || null,
+        position: i,
+        createdAt: msg.createdAt || now,
+        toolCallId: msg.toolCallId || null,
+        toolCallsJson: normalizeToolCallsJson(msg.toolCallsJson, "chat import") || null,
+        metricsJson: msg.metrics ? JSON.stringify(msg.metrics) : null,
+      });
+
+      if (Array.isArray(msg.attachments)) {
+        const importable = msg.attachments
+          .filter((att) => att.base64Data)
+          .map((att) => ({
+            id: att.id || Bun.randomUUIDv7(),
+            mimeType: att.mimeType,
+            filePath: att.filePath || att.fileName || "file",
+            fileName: att.fileName || "file",
+            base64Data: att.base64Data as string,
+            virBudget: att.virBudget,
+            textTruncated: att.textTruncated === true,
+          }));
+        const copiedNames = allocateCopiedAttachmentNames(importable);
+        for (const att of importable) {
+          const decoded = base64ToBytes(att.base64Data);
+          if (
+            decoded.byteLength > MAX_ATTACHMENT_SIZE_BYTES &&
+            !isExtractedVideoAudioAttachment(att)
+          ) {
+            throw new Error(
+              `Imported attachment ${att.fileName || "unnamed"} exceeds the 10MB limit.`,
+            );
+          }
+          const attId = Bun.randomUUIDv7();
+          const safeName =
+            copiedNames.get(att.id) ||
+            `${Bun.randomUUIDv7()}${path.extname(sanitizeFileName(att.fileName))}`;
+          const appData = resolveAppDataPath("attachments", newChatId, newMsgId);
+
+          const filePath = path.join(appData, safeName);
+          const relPath = path.relative(getAppDataDir(), filePath).split(path.sep).join("/");
+
+          fileWrites.push({
+            filePath,
+            bytes: decoded,
+            attId,
+            newMsgId,
+            mimeType: att.mimeType,
+            relPath,
+            fileName: att.fileName,
+            virBudget: att.virBudget || null,
+            textTruncated: att.textTruncated,
+          });
+        }
+      }
+    }
+  }
+
   const runTransaction = db.transaction(() => {
     insertChat.run(
       newChatId,
@@ -1398,100 +1495,54 @@ export async function importChat(jsonContent: string): Promise<string> {
       parsed.inferencePresetId || null,
     );
 
-    if (Array.isArray(parsed.messages)) {
-      for (let i = 0; i < parsed.messages.length; i++) {
-        const msg = parsed.messages[i];
-        if (!msg) continue;
-        const newMsgId = Bun.randomUUIDv7();
-        insertMsg.run(
-          newMsgId,
-          newChatId,
-          msg.role,
-          msg.content,
-          msg.rawContent || msg.content,
-          msg.thinkingContent || null,
-          i,
-          msg.createdAt || now,
-          msg.toolCallId || null,
-          normalizeToolCallsJson(msg.toolCallsJson, "chat import") || null,
-          msg.metrics ? JSON.stringify(msg.metrics) : null,
-        );
-
-        if (Array.isArray(msg.attachments)) {
-          const importable = msg.attachments
-            .filter((att) => att.base64Data)
-            .map((att) => ({
-              id: att.id || Bun.randomUUIDv7(),
-              mimeType: att.mimeType,
-              filePath: att.filePath || att.fileName || "file",
-              fileName: att.fileName || "file",
-              base64Data: att.base64Data as string,
-              virBudget: att.virBudget,
-              textTruncated: att.textTruncated === true,
-            }));
-          const copiedNames = allocateCopiedAttachmentNames(importable);
-          for (const att of importable) {
-            const decoded = base64ToBytes(att.base64Data);
-            if (
-              decoded.byteLength > MAX_ATTACHMENT_SIZE_BYTES &&
-              !isExtractedVideoAudioAttachment(att)
-            ) {
-              throw new Error(
-                `Imported attachment ${att.fileName || "unnamed"} exceeds the 10MB limit.`,
-              );
-            }
-            const attId = Bun.randomUUIDv7();
-            const safeName =
-              copiedNames.get(att.id) ||
-              `${Bun.randomUUIDv7()}${path.extname(sanitizeFileName(att.fileName))}`;
-            const appData = resolveAppDataPath("attachments", newChatId, newMsgId);
-
-            const filePath = path.join(appData, safeName);
-            const relPath = path.relative(getAppDataDir(), filePath).split(path.sep).join("/");
-
-            fileWrites.push({
-              filePath,
-              bytes: decoded,
-              attId,
-              newMsgId,
-              mimeType: att.mimeType,
-              relPath,
-              fileName: att.fileName,
-              virBudget: att.virBudget || null,
-              textTruncated: att.textTruncated,
-            });
-          }
-        }
-      }
+    for (const msg of preparedMessages) {
+      insertMsg.run(
+        msg.newMsgId,
+        newChatId,
+        msg.role,
+        msg.content,
+        msg.rawContent,
+        msg.thinkingContent,
+        msg.position,
+        msg.createdAt,
+        msg.toolCallId,
+        msg.toolCallsJson,
+        msg.metricsJson,
+      );
     }
   });
 
-  runTransaction();
+  const releaseCleanupGuard = protectChatFromCleanup(newChatId);
+  try {
+    runTransaction();
 
-  // M3 fix: Execute file writes outside transaction, then insert attachment records
-  // only for files that were successfully written. Log failures instead of swallowing.
-  for (const fw of fileWrites) {
-    try {
-      await fs.mkdir(path.dirname(fw.filePath), { recursive: true });
-      await Bun.write(fw.filePath, fw.bytes);
-      // File written successfully — now insert the DB record
-      insertAttachment.run(
-        fw.attId,
-        fw.newMsgId,
-        fw.mimeType,
-        fw.relPath,
-        fw.fileName,
-        fw.virBudget,
-        now,
-        fw.textTruncated ? 1 : 0,
-      );
-    } catch (err) {
-      logWarn("[chatRepo] Failed to write imported attachment file, skipping DB record", {
-        filePath: fw.filePath,
-        fileName: fw.fileName,
-        error: err instanceof Error ? err.message : String(err),
-      });
+    // M3 fix: Execute file writes outside transaction, then insert attachment records
+    // only for files that were successfully written. Log failures instead of swallowing.
+    for (const fw of fileWrites) {
+      try {
+        await fs.mkdir(path.dirname(fw.filePath), { recursive: true });
+        await Bun.write(fw.filePath, fw.bytes);
+        // File written successfully — now insert the DB record
+        insertAttachment.run(
+          fw.attId,
+          fw.newMsgId,
+          fw.mimeType,
+          fw.relPath,
+          fw.fileName,
+          fw.virBudget,
+          now,
+          fw.textTruncated ? 1 : 0,
+        );
+      } catch (err) {
+        logWarn("[chatRepo] Failed to write imported attachment file, skipping DB record", {
+          filePath: fw.filePath,
+          fileName: fw.fileName,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
+  } finally {
+    releaseCleanupGuard();
   }
 
   return newChatId;

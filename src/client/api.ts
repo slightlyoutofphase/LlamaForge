@@ -454,16 +454,19 @@ export async function rescanModels(): Promise<import("../shared/types").ModelEnt
  * Forces a hardware-aware optimization for a specific model path.
  *
  * @param modelPath - Absolute path to the .gguf model.
+ * @param signal - Optional abort signal to cancel an in-flight optimization request.
  * @returns A promise resolving to an optimized partial {@link ModelLoadConfig}.
  * @throws {Error} If the optimization request fails.
  */
 export async function optimizeHardware(
   modelPath: string,
+  signal?: AbortSignal,
 ): Promise<Partial<import("../shared/types").ModelLoadConfig>> {
   const res = await request("/api/hardware/optimize", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ modelPath }),
+    ...(signal ? { signal } : {}),
   });
   if (!res.ok) throw new Error("Hardware optimization failed");
   return res.json();

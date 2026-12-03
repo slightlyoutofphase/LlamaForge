@@ -266,15 +266,6 @@ export function ChatView() {
   const [showInfSwitch, setShowInfSwitch] = useState(false);
   const [showSysSwitch, setShowSysSwitch] = useState(false);
   const headerMenuRef = useRef<HTMLDivElement>(null);
-  const toolResultsByCallId = useMemo(() => {
-    const map = new Map<string, (typeof messages)[number]>();
-    for (const message of messages) {
-      if (message.role === "tool" && message.toolCallId) {
-        map.set(message.toolCallId, message);
-      }
-    }
-    return map;
-  }, [messages]);
   const pendingPrompt = useMemo(() => getPendingPromptMessage(messages), [messages]);
 
   // S10 fix: close dropdowns when clicking outside
@@ -348,6 +339,25 @@ export function ChatView() {
     }
     return parsed;
   }, [messages]);
+  const matchedToolCallIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const calls of parsedAssistantToolCalls.values()) {
+      if (!calls) continue;
+      for (const tc of calls) {
+        if (tc?.id) ids.add(tc.id);
+      }
+    }
+    return ids;
+  }, [parsedAssistantToolCalls]);
+  const orphanedToolMessages = useMemo(
+    () =>
+      messages.filter(
+        (message) =>
+          message.role === "tool" &&
+          (!message.toolCallId || !matchedToolCallIds.has(message.toolCallId)),
+      ),
+    [matchedToolCallIds, messages],
+  );
 
   useEffect(() => {
     // S12 fix: only load if we have a real target chat ID from the route.
@@ -386,7 +396,8 @@ export function ChatView() {
 
   useEffect(() => {
     if (!currentChatId || !activeInfPresetId || !hasChatMetadata) return;
-    if (persistedInferencePresetId === activeInfPresetId) return;
+    // Only auto-bind chats that have no persisted preset yet; never overwrite a chat's saved preset.
+    if (persistedInferencePresetId != null) return;
 
     const state = useAppStore.getState();
     if (state.currentChatId !== currentChatId) return;
@@ -418,6 +429,8 @@ export function ChatView() {
   };
 
   const lastScrollTimeRef = useRef<number>(0);
+  const autoScrollRafRef = useRef<number | null>(null);
+  const wasGeneratingForScrollRef = useRef<boolean>(isGenerating);
 
   useEffect(() => {
     if (!currentChatId) {
@@ -460,26 +473,41 @@ export function ChatView() {
     });
   };
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: Only scroll if isGenerating and isAutoScroll
   useEffect(() => {
-    let frameId: number;
-    const now = Date.now();
-    // Throttle scroll to max once every 100ms to prevent thrashing
-    if (isAutoScroll && isGenerating && now - lastScrollTimeRef.current > 100) {
-      lastScrollTimeRef.current = now;
-      frameId = requestAnimationFrame(() => {
-        bottomRef.current?.scrollIntoView({ behavior: "auto" });
-      });
+    if (!isAutoScroll && autoScrollRafRef.current !== null) {
+      cancelAnimationFrame(autoScrollRafRef.current);
+      autoScrollRafRef.current = null;
     }
+  }, [isAutoScroll]);
+
+  useEffect(() => {
     return () => {
-      if (frameId) cancelAnimationFrame(frameId);
+      if (autoScrollRafRef.current !== null) {
+        cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
     };
+  }, []);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Only scroll during generation or right as it finishes
+  useEffect(() => {
+    const justFinished = wasGeneratingForScrollRef.current && !isGenerating;
+    wasGeneratingForScrollRef.current = isGenerating;
+    if (!isAutoScroll) return;
+    const now = Date.now();
+    const shouldScrollNow = justFinished || (isGenerating && now - lastScrollTimeRef.current > 100);
+    if (!shouldScrollNow || autoScrollRafRef.current !== null) return;
+    lastScrollTimeRef.current = now;
+    autoScrollRafRef.current = requestAnimationFrame(() => {
+      autoScrollRafRef.current = null;
+      bottomRef.current?.scrollIntoView({ behavior: "auto" });
+    });
   }, [messages, isGenerating, isAutoScroll]);
 
   const handleEdit = useCallback(
     async (messageId: string, newContent: string) => {
-      const { currentChatId, messages, setError } = useAppStore.getState();
-      if (!currentChatId) {
+      const { currentChatId: targetChatId, messages, setError } = useAppStore.getState();
+      if (!targetChatId) {
         const error = new Error("No active chat available for editing.");
         setError(error.message);
         throw error;
@@ -501,10 +529,11 @@ export function ChatView() {
         if (msg.role === "user") {
           if (!regenerationRequiresBranch(messages, messageId)) {
             await updateMessageMutation.mutateAsync({
-              chatId: currentChatId,
+              chatId: targetChatId,
               messageId,
               content: newContent,
             });
+            if (useAppStore.getState().currentChatId !== targetChatId) return;
             const updated = messages.map((message) =>
               message.id === messageId
                 ? { ...message, content: newContent, rawContent: newContent }
@@ -522,14 +551,14 @@ export function ChatView() {
               isGenerating: true,
               generationStats: null,
             });
-            const res = await request(`/api/chats/${currentChatId}/regenerate`, {
+            const res = await request(`/api/chats/${targetChatId}/regenerate`, {
               method: "POST",
             });
             if (!res.ok) {
               throw new Error(await responseErrorMessage(res, "Regeneration failed"));
             }
           } else {
-            const res = await request(`/api/chats/${currentChatId}/branch-and-edit`, {
+            const res = await request(`/api/chats/${targetChatId}/branch-and-edit`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ messageId, newContent }),
@@ -545,15 +574,18 @@ export function ChatView() {
             if (!newChatId) throw new Error("Response missing chat id.");
 
             void queryClient.invalidateQueries({ queryKey: ["chats"] });
-            navigate({ to: "/chat/$chatId", params: { chatId: newChatId } });
+            if (useAppStore.getState().currentChatId === targetChatId) {
+              navigate({ to: "/chat/$chatId", params: { chatId: newChatId } });
+            }
           }
         } else {
           await updateMessageMutation.mutateAsync({
-            chatId: currentChatId,
+            chatId: targetChatId,
             messageId,
             content: newContent,
             ...(msg.thinkingContent !== undefined ? { thinkingContent: msg.thinkingContent } : {}),
           });
+          if (useAppStore.getState().currentChatId !== targetChatId) return;
           useAppStore.getState().patchMessage(messageId, {
             content: newContent,
             rawContent: newContent,
@@ -561,13 +593,13 @@ export function ChatView() {
         }
       } catch (e: unknown) {
         logError("Edit failed", e);
-        const { currentChatId: chatId, loadChat } = useAppStore.getState();
-        if (chatId) {
-          await loadChat(chatId);
+        const { currentChatId: activeChatId, loadChat } = useAppStore.getState();
+        if (activeChatId === targetChatId) {
+          await loadChat(targetChatId);
+          setError(e instanceof Error ? e.message : "Failed to edit message.", "Retry", () =>
+            handleEdit(messageId, newContent),
+          );
         }
-        setError(e instanceof Error ? e.message : "Failed to edit message.", "Retry", () =>
-          handleEdit(messageId, newContent),
-        );
         throw e;
       }
     },
@@ -576,8 +608,8 @@ export function ChatView() {
 
   const handleBranch = useCallback(
     async (id: string) => {
-      const { currentChatId, setError } = useAppStore.getState();
-      if (!currentChatId) {
+      const { currentChatId: targetChatId, setError } = useAppStore.getState();
+      if (!targetChatId) {
         setError("No active chat available for branching.");
         return;
       }
@@ -586,14 +618,18 @@ export function ChatView() {
         return;
       }
       try {
-        const newChat = await branchMutation.mutateAsync({ id: currentChatId, messageId: id });
+        const newChat = await branchMutation.mutateAsync({ id: targetChatId, messageId: id });
         if (!newChat?.id) throw new Error("Branch response missing new chat id.");
-        navigate({ to: "/chat/$chatId", params: { chatId: newChat.id } });
+        if (useAppStore.getState().currentChatId === targetChatId) {
+          navigate({ to: "/chat/$chatId", params: { chatId: newChat.id } });
+        }
       } catch (e: unknown) {
         logError("Branch failed", e);
-        setError(e instanceof Error ? e.message : "Failed to create branch.", "Retry", () =>
-          handleBranch(id),
-        );
+        if (useAppStore.getState().currentChatId === targetChatId) {
+          setError(e instanceof Error ? e.message : "Failed to create branch.", "Retry", () =>
+            handleBranch(id),
+          );
+        }
       }
     },
     [branchMutation, navigate],
@@ -601,8 +637,8 @@ export function ChatView() {
 
   const handleRegenerate = useCallback(
     async (id: string) => {
-      const { currentChatId, messages, setError } = useAppStore.getState();
-      if (!currentChatId) {
+      const { currentChatId: targetChatId, messages, setError } = useAppStore.getState();
+      if (!targetChatId) {
         setError("No active chat available for regeneration.");
         return;
       }
@@ -614,7 +650,7 @@ export function ChatView() {
 
       try {
         if (regenerationRequiresBranch(messages, id)) {
-          const res = await request(`/api/chats/${currentChatId}/branch-and-regenerate`, {
+          const res = await request(`/api/chats/${targetChatId}/branch-and-regenerate`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ messageId: id }),
@@ -627,7 +663,9 @@ export function ChatView() {
           if (!newChatId) throw new Error("Response missing chat id.");
 
           void queryClient.invalidateQueries({ queryKey: ["chats"] });
-          navigate({ to: "/chat/$chatId", params: { chatId: newChatId } });
+          if (useAppStore.getState().currentChatId === targetChatId) {
+            navigate({ to: "/chat/$chatId", params: { chatId: newChatId } });
+          }
         } else {
           const kept = messagesKeptForInPlaceRegenerate(messages, id);
           acceptInboundGeneration();
@@ -641,17 +679,17 @@ export function ChatView() {
             isGenerating: true,
             generationStats: null,
           });
-          await regenerateMutation.mutateAsync(currentChatId);
+          await regenerateMutation.mutateAsync(targetChatId);
         }
       } catch (e: unknown) {
         logError("Regeneration failed", e);
-        const { currentChatId: chatId, loadChat } = useAppStore.getState();
-        if (chatId) {
-          await loadChat(chatId);
+        const { currentChatId: activeChatId, loadChat } = useAppStore.getState();
+        if (activeChatId === targetChatId) {
+          await loadChat(targetChatId);
+          setError(e instanceof Error ? e.message : "Failed to regenerate chat.", "Retry", () =>
+            handleRegenerate(id),
+          );
         }
-        setError(e instanceof Error ? e.message : "Failed to regenerate chat.", "Retry", () =>
-          handleRegenerate(id),
-        );
       }
     },
     [navigate, queryClient, regenerateMutation],
@@ -659,8 +697,8 @@ export function ChatView() {
 
   const handleContinue = useCallback(
     async (id: string) => {
-      const { currentChatId, messages, setError } = useAppStore.getState();
-      if (!currentChatId) {
+      const { currentChatId: targetChatId, messages, setError } = useAppStore.getState();
+      if (!targetChatId) {
         setError("No active chat available for continuation.");
         return;
       }
@@ -672,7 +710,7 @@ export function ChatView() {
 
       try {
         if (msgIndex < messages.length - 1) {
-          const res = await request(`/api/chats/${currentChatId}/branch-and-continue`, {
+          const res = await request(`/api/chats/${targetChatId}/branch-and-continue`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ messageId: id }),
@@ -685,21 +723,23 @@ export function ChatView() {
           if (!newChatId) throw new Error("Response missing chat id.");
 
           void queryClient.invalidateQueries({ queryKey: ["chats"] });
-          navigate({ to: "/chat/$chatId", params: { chatId: newChatId } });
+          if (useAppStore.getState().currentChatId === targetChatId) {
+            navigate({ to: "/chat/$chatId", params: { chatId: newChatId } });
+          }
         } else {
           acceptInboundGeneration();
           useAppStore.setState({ isGenerating: true, generationStats: null });
-          await continueMutation.mutateAsync(currentChatId);
+          await continueMutation.mutateAsync(targetChatId);
         }
       } catch (e: unknown) {
         logError("Continue failed", e);
-        const { currentChatId: chatId, loadChat } = useAppStore.getState();
-        if (chatId) {
-          await loadChat(chatId);
+        const { currentChatId: activeChatId, loadChat } = useAppStore.getState();
+        if (activeChatId === targetChatId) {
+          await loadChat(targetChatId);
+          setError(e instanceof Error ? e.message : "Failed to continue chat.", "Retry", () =>
+            handleContinue(id),
+          );
         }
-        setError(e instanceof Error ? e.message : "Failed to continue chat.", "Retry", () =>
-          handleContinue(id),
-        );
       }
     },
     [continueMutation, navigate, queryClient],
@@ -707,14 +747,14 @@ export function ChatView() {
 
   const handleDelete = useCallback(async (id: string) => {
     const {
-      currentChatId,
+      currentChatId: targetChatId,
       messages,
       setError,
       loadChat,
       stopGeneration,
       discardPendingChatFrames,
     } = useAppStore.getState();
-    if (!currentChatId) {
+    if (!targetChatId) {
       setError("No active chat available for deletion.");
       return;
     }
@@ -725,15 +765,16 @@ export function ChatView() {
     if (!confirm("Delete this and all subsequent messages?")) return;
 
     stopGeneration();
-    discardPendingChatFrames(currentChatId);
+    discardPendingChatFrames(targetChatId);
     useAppStore.setState({ isSyncingHistory: true });
 
     try {
-      const res = await request(`/api/chats/${currentChatId}/messages/${id}`, {
+      const res = await request(`/api/chats/${targetChatId}/messages/${id}`, {
         method: "DELETE",
       });
+      if (useAppStore.getState().currentChatId !== targetChatId) return;
       if (res.status === 404) {
-        await loadChat(currentChatId);
+        await loadChat(targetChatId);
         return;
       }
       if (!res.ok) {
@@ -749,12 +790,16 @@ export function ChatView() {
           remaining.length,
         ),
       });
-      await loadChat(currentChatId);
+      await loadChat(targetChatId);
     } catch (e: unknown) {
-      await loadChat(currentChatId);
-      setError(e instanceof Error ? e.message : "Failed to delete message.");
+      if (useAppStore.getState().currentChatId === targetChatId) {
+        await loadChat(targetChatId);
+        setError(e instanceof Error ? e.message : "Failed to delete message.");
+      }
     } finally {
-      useAppStore.setState({ isSyncingHistory: false });
+      if (useAppStore.getState().currentChatId === targetChatId) {
+        useAppStore.setState({ isSyncingHistory: false });
+      }
     }
   }, []);
 
@@ -766,7 +811,8 @@ export function ChatView() {
    * @returns No return value.
    */
   const updatePreset = (type: "inference" | "system", presetId: string) => {
-    if (!currentChatId) {
+    const targetChatId = currentChatId;
+    if (!targetChatId) {
       setError("No active chat available for preset update.");
       return;
     }
@@ -778,10 +824,12 @@ export function ChatView() {
     const updates =
       type === "inference" ? { inferencePresetId: presetId } : { systemPresetId: presetId };
     updateMutation.mutate(
-      { id: currentChatId, updates },
+      { id: targetChatId, updates },
       {
         onSuccess: () => {
-          useAppStore.getState().patchCurrentChatMetadata(updates);
+          if (useAppStore.getState().currentChatId === targetChatId) {
+            useAppStore.getState().patchCurrentChatMetadata(updates);
+          }
         },
       },
     );
@@ -1039,34 +1087,26 @@ export function ChatView() {
                 </button>
               </div>
             )}
-            {/* S12 fix: render tool messages as inline result cards instead of filtering them out */}
+            {/* Matched tool results are rendered inside their assistant ToolCard; only orphaned tool rows use ToolResultInline. */}
             {messages
               .filter((msg) => msg.role !== "tool")
-              .map((msg, i, arr) => {
-                const parsedToolCalls =
-                  msg.role === "assistant" ? (parsedAssistantToolCalls.get(msg.id) ?? null) : null;
-                const toolResults =
-                  parsedToolCalls
-                    ?.map((tc) => toolResultsByCallId.get(tc.id))
-                    .filter((m): m is NonNullable<typeof m> => Boolean(m)) ?? [];
-                return (
-                  <div key={msg.id || i}>
-                    <MessageBubble
-                      bubbleStyle={bubbleStyle}
-                      message={msg}
-                      isStreaming={isGenerating && i === arr.length - 1 && msg.role === "assistant"}
-                      onEdit={handleEdit}
-                      onBranch={handleBranch}
-                      onRegenerate={handleRegenerate}
-                      onContinue={handleContinue}
-                      onDelete={handleDelete}
-                    />
-                    {toolResults.map((toolMsg) => (
-                      <ToolResultInline key={toolMsg.id} message={toolMsg} />
-                    ))}
-                  </div>
-                );
-              })}
+              .map((msg, i, arr) => (
+                <div key={msg.id || i}>
+                  <MessageBubble
+                    bubbleStyle={bubbleStyle}
+                    message={msg}
+                    isStreaming={isGenerating && i === arr.length - 1 && msg.role === "assistant"}
+                    onEdit={handleEdit}
+                    onBranch={handleBranch}
+                    onRegenerate={handleRegenerate}
+                    onContinue={handleContinue}
+                    onDelete={handleDelete}
+                  />
+                </div>
+              ))}
+            {orphanedToolMessages.map((toolMsg) => (
+              <ToolResultInline key={toolMsg.id} message={toolMsg} />
+            ))}
             {requestInFlight && pendingPrompt && (
               <div className="flex px-5 py-4 animate-pulse">
                 <div className="flex gap-1 text-[var(--color-accent)] opacity-70">

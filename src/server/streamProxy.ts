@@ -21,6 +21,7 @@ import {
   type GenerationAbortReason,
   type GenerationSession,
   getActiveGenerations,
+  registerGenerationSettlement,
 } from "./generationRegistry";
 import {
   getActiveThinkingTagOverride,
@@ -67,6 +68,8 @@ export { getActiveGenerationChatIds } from "./generationRegistry";
 
 const activeGenerations = getActiveGenerations();
 const MAX_TOOL_RECURSION_DEPTH = 5;
+/** Maximum buffered characters allowed for a single incomplete SSE line before aborting. */
+const MAX_SSE_BUFFER_CHARS = 16 * 1024 * 1024;
 const abortReasons = new Map<string, GenerationAbortReason>();
 
 const EMPTY_TIMINGS: LlamaTimings = {
@@ -332,7 +335,7 @@ function abortSession(id: string, session: GenerationSession, reason: Generation
   abortReasons.set(id, reason);
   session.abortReason = reason;
   session.controller.abort();
-  cancelPendingApprovals(session.chatId, approvalCancelReason(reason));
+  cancelPendingApprovals(session.chatId, approvalCancelReason(reason), id);
   activeGenerations.delete(id);
 }
 
@@ -777,6 +780,7 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
         ...(modelMeta?.hasAudioEncoder !== undefined
           ? { hasAudioEncoder: modelMeta.hasAudioEncoder }
           : {}),
+        includeVideoAudio: sendExtractedAudio,
       });
       await assignOutgoingVirBudgets(rawMessages, budgetFactors);
       const builtMessages = await buildApiMessages(rawMessages, apiMessageContext);
@@ -980,682 +984,756 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
         }, timeoutMs);
       };
 
-      fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(requestBody),
-        signal: abortController.signal,
-      })
-        .then(async (res) => {
-          logDebug("Model server response received", { status: res.status });
-          if (!res.ok) {
-            const errorBody = await res.text().catch(() => "");
-            const err = new Error(
-              `Model server request failed: ${res.status}${errorBody ? `: ${errorBody}` : ""}`,
-            );
-            logStreamProxyError("fetch-response", err, {
-              endpoint,
-              chatId,
-              assistantMessageId,
-              generationId,
-              responseStatus: res.status,
-              responseBody: errorBody,
-            });
-            throw err;
-          }
-          if (!res.body) {
-            const err = new Error("Model server returned an empty response stream.");
-            logStreamProxyError("fetch-empty-body", err, {
-              endpoint,
-              chatId,
-              assistantMessageId,
-              generationId,
-            });
-            throw err;
+      let res: Response;
+      try {
+        res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(requestBody),
+          signal: abortController.signal,
+        });
+      } catch (err: unknown) {
+        if (inactivityTimer) clearTimeout(inactivityTimer);
+        cancelPendingApprovals(chatId, "cancelled", generationId);
+        activeGenerations.delete(generationId);
+        const aborted =
+          abortController.signal.aborted || (err instanceof Error && err.name === "AbortError");
+        if (aborted) {
+          const reason = takeAbortReason(generationId);
+          cleanupEmptyAssistantMessage();
+          logWarn("[streamProxy] Generation aborted before the first token", {
+            chatId,
+            assistantMessageId,
+            generationId,
+            reason,
+          });
+          finishAbortedGeneration({
+            chatId,
+            messageId: assistantMessageId,
+            generationId,
+            reason,
+            promptTokens: promptTokensCount,
+            contextSize: ctxSize,
+          });
+          return;
+        }
+        abortReasons.delete(generationId);
+        const failureContext = getModelFailureContext();
+        logStreamProxyError("fetch-catch", err, {
+          endpoint,
+          chatId,
+          assistantMessageId,
+          generationId,
+          ...failureContext,
+        });
+        cleanupEmptyAssistantMessage();
+        broadcast({
+          type: "error",
+          chatId,
+          messageId: assistantMessageId,
+          generationId,
+          message: formatTransportErrorMessage(err, failureContext),
+        });
+        return;
+      }
+
+      logDebug("Model server response received", { status: res.status });
+      if (!res.ok) {
+        const errorBody = await res.text().catch(() => "");
+        const err = new Error(
+          `Model server request failed: ${res.status}${errorBody ? `: ${errorBody}` : ""}`,
+        );
+        logStreamProxyError("fetch-response", err, {
+          endpoint,
+          chatId,
+          assistantMessageId,
+          generationId,
+          responseStatus: res.status,
+          responseBody: errorBody,
+        });
+        if (inactivityTimer) clearTimeout(inactivityTimer);
+        cancelPendingApprovals(chatId, "cancelled", generationId);
+        activeGenerations.delete(generationId);
+        abortReasons.delete(generationId);
+        cleanupEmptyAssistantMessage();
+        const failureContext = getModelFailureContext();
+        broadcast({
+          type: "error",
+          chatId,
+          messageId: assistantMessageId,
+          generationId,
+          message: formatTransportErrorMessage(err, failureContext),
+        });
+        return;
+      }
+      if (!res.body) {
+        const err = new Error("Model server returned an empty response stream.");
+        logStreamProxyError("fetch-empty-body", err, {
+          endpoint,
+          chatId,
+          assistantMessageId,
+          generationId,
+        });
+        if (inactivityTimer) clearTimeout(inactivityTimer);
+        cancelPendingApprovals(chatId, "cancelled", generationId);
+        activeGenerations.delete(generationId);
+        abortReasons.delete(generationId);
+        cleanupEmptyAssistantMessage();
+        const failureContext = getModelFailureContext();
+        broadcast({
+          type: "error",
+          chatId,
+          messageId: assistantMessageId,
+          generationId,
+          message: formatTransportErrorMessage(err, failureContext),
+        });
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+
+      const reusedRaw = reuseAssistantRow ? lastMessage?.rawContent || "" : "";
+      const streamState: AssistantStreamState = {
+        fullRawContent: reusedRaw,
+        prevContent: reuseAssistantRow ? lastMessage?.content || "" : "",
+        prevThinking: reuseAssistantRow ? lastMessage?.thinkingContent || "" : "",
+        usedNativeReasoning: Boolean(
+          reuseAssistantRow &&
+          inferNativeReasoningReuse(
+            lastMessage?.thinkingContent,
+            reusedRaw,
+            thinkingConfig.openTag,
+            thinkingConfig.closeTag,
+            lastMessage?.metrics?.thinkingSource,
+          ),
+        ),
+      };
+
+      const accumulatedToolCalls: {
+        id: string;
+        type: "function";
+        function: { name: string; arguments: string };
+        index?: number;
+      }[] = [];
+      let lastFlushTime = Date.now();
+      let streamBuffer = "";
+      let thinkingStartedAt: number | null = null;
+      let thinkingEndedAt: number | null = null;
+      let reachedTerminalEvent = false;
+      let interruptedFinalized = false;
+
+      /**
+       * Saves whatever text has already arrived when llama-server drops the stream.
+       *
+       * A missing finish reason used to leave the UI in `generating` and discard
+       * the last unflushed tokens. This writes the partial reply, then tells the
+       * client the turn stopped with an error.
+       *
+       * @param message - Error text shown for the interrupted turn.
+       * @returns No return value.
+       */
+      const persistInterruptedGeneration = async (message: string): Promise<void> => {
+        if (reachedTerminalEvent || interruptedFinalized) return;
+        interruptedFinalized = true;
+        finalizeAssistantStreamState(streamState, thinkingConfig.openTag, thinkingConfig.closeTag);
+        if (thinkingStartedAt !== null && thinkingEndedAt === null) {
+          thinkingEndedAt = Date.now();
+        }
+        const thinkingDurationMs =
+          thinkingStartedAt !== null
+            ? Math.max(0, (thinkingEndedAt ?? Date.now()) - thinkingStartedAt)
+            : undefined;
+        const metrics = buildMessageMetrics(EMPTY_TIMINGS, promptTokensCount, {
+          stopReason: "error",
+          ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+          ...(streamState.prevThinking
+            ? {
+                thinkingSource: streamState.usedNativeReasoning
+                  ? ("native" as const)
+                  : ("tags" as const),
+              }
+            : {}),
+        });
+        try {
+          const db = await import("./persistence/db").then((m) => m.getDb());
+          db.prepare(
+            "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ?, metrics_json = ? WHERE id = ?",
+          ).run(
+            streamState.prevContent,
+            streamState.fullRawContent,
+            streamState.prevThinking || null,
+            JSON.stringify(metrics),
+            assistantMessageId,
+          );
+        } catch (persistErr) {
+          logStreamProxyError("interrupt-flush", persistErr, {
+            chatId,
+            assistantMessageId,
+            generationId,
+          });
+        }
+        cleanupEmptyAssistantMessage();
+        broadcast({
+          type: "error",
+          chatId,
+          messageId: assistantMessageId,
+          generationId,
+          message,
+        });
+        broadcast({
+          type: "stop",
+          chatId,
+          messageId: assistantMessageId,
+          generationId,
+          stopReason: "error",
+          timings: EMPTY_TIMINGS,
+          promptTokens: promptTokensCount,
+          contextSize: ctxSize,
+          fullContent: streamState.prevContent,
+          fullRawContent: streamState.fullRawContent,
+          fullThinking: streamState.prevThinking,
+          ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+        });
+      };
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (inactivityTimer) clearTimeout(inactivityTimer);
+
+          const chunk = value ? decoder.decode(value, { stream: true }) : "";
+          const flushed = done ? decoder.decode() : "";
+          streamBuffer += chunk + flushed;
+          if (streamBuffer.length > MAX_SSE_BUFFER_CHARS) {
+            throw new Error("Model server emitted an oversized SSE frame.");
           }
 
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
+          const lines = streamBuffer.split("\n");
+          if (!done) {
+            streamBuffer = lines.pop() || "";
+          } else {
+            streamBuffer = "";
+          }
 
-          const reusedRaw = reuseAssistantRow ? lastMessage?.rawContent || "" : "";
-          const streamState: AssistantStreamState = {
-            fullRawContent: reusedRaw,
-            prevContent: reuseAssistantRow ? lastMessage?.content || "" : "",
-            prevThinking: reuseAssistantRow ? lastMessage?.thinkingContent || "" : "",
-            usedNativeReasoning: Boolean(
-              reuseAssistantRow &&
-              inferNativeReasoningReuse(
-                lastMessage?.thinkingContent,
-                reusedRaw,
+          let shouldStop = false;
+
+          for (const rawLine of lines) {
+            const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+            if (!line.startsWith("data:")) continue;
+            const dataStr = line.startsWith("data: ") ? line.slice(6) : line.slice(5);
+            if (dataStr === "[DONE]") continue;
+
+            let parsed: {
+              choices?: {
+                delta?: {
+                  content?: string;
+                  reasoning_content?: string;
+                  tool_calls?: {
+                    index: number;
+                    id: string;
+                    function: { name?: string; arguments?: string };
+                  }[];
+                };
+                finish_reason?: string;
+              }[];
+              content?: string;
+              stop?: boolean;
+              timings?: import("../shared/types").LlamaTimings;
+              stopped_limit?: boolean;
+            };
+            try {
+              parsed = JSON.parse(dataStr);
+            } catch {
+              continue;
+            }
+
+            // Extract content delta from the OpenAI-style chat completions response
+            const tcDelta = parsed.choices?.[0]?.delta?.tool_calls;
+            if (tcDelta) {
+              for (const tc of tcDelta) {
+                const idx = tc.index ?? 0;
+                if (!accumulatedToolCalls[idx]) {
+                  accumulatedToolCalls[idx] = {
+                    id: tc.id,
+                    type: "function",
+                    function: { name: "", arguments: "" },
+                  };
+                }
+                if (tc.id) accumulatedToolCalls[idx].id = tc.id;
+                if (tc.function?.name) accumulatedToolCalls[idx].function.name += tc.function.name;
+                if (tc.function?.arguments)
+                  accumulatedToolCalls[idx].function.arguments += tc.function.arguments;
+              }
+            }
+            const contentPiece = parsed.choices?.[0]?.delta?.content || "";
+            const reasoningPiece = parsed.choices?.[0]?.delta?.reasoning_content || "";
+
+            if (contentPiece || reasoningPiece) {
+              const { contentDelta, thinkingDelta, isThinking } = applyAssistantStreamDelta(
+                streamState,
+                contentPiece,
+                reasoningPiece,
                 thinkingConfig.openTag,
                 thinkingConfig.closeTag,
-                lastMessage?.metrics?.thinkingSource,
-              ),
-            ),
-          };
-
-          const accumulatedToolCalls: {
-            id: string;
-            type: "function";
-            function: { name: string; arguments: string };
-            index?: number;
-          }[] = [];
-          let lastFlushTime = Date.now();
-          let streamBuffer = "";
-          let thinkingStartedAt: number | null = null;
-          let thinkingEndedAt: number | null = null;
-          let reachedTerminalEvent = false;
-          let interruptedFinalized = false;
-
-          /**
-           * Saves whatever text has already arrived when llama-server drops the stream.
-           *
-           * A missing finish reason used to leave the UI in `generating` and discard
-           * the last unflushed tokens. This writes the partial reply, then tells the
-           * client the turn stopped with an error.
-           *
-           * @param message - Error text shown for the interrupted turn.
-           * @returns No return value.
-           */
-          const persistInterruptedGeneration = async (message: string): Promise<void> => {
-            if (reachedTerminalEvent || interruptedFinalized) return;
-            interruptedFinalized = true;
-            finalizeAssistantStreamState(
-              streamState,
-              thinkingConfig.openTag,
-              thinkingConfig.closeTag,
-            );
-            if (thinkingStartedAt !== null && thinkingEndedAt === null) {
-              thinkingEndedAt = Date.now();
-            }
-            const thinkingDurationMs =
-              thinkingStartedAt !== null
-                ? Math.max(0, (thinkingEndedAt ?? Date.now()) - thinkingStartedAt)
-                : undefined;
-            const metrics = buildMessageMetrics(EMPTY_TIMINGS, promptTokensCount, {
-              stopReason: "error",
-              ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
-              ...(streamState.prevThinking
-                ? {
-                    thinkingSource: streamState.usedNativeReasoning
-                      ? ("native" as const)
-                      : ("tags" as const),
-                  }
-                : {}),
-            });
-            try {
-              const db = await import("./persistence/db").then((m) => m.getDb());
-              db.prepare(
-                "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ?, metrics_json = ? WHERE id = ?",
-              ).run(
-                streamState.prevContent,
-                streamState.fullRawContent,
-                streamState.prevThinking || null,
-                JSON.stringify(metrics),
-                assistantMessageId,
               );
-            } catch (persistErr) {
-              logStreamProxyError("interrupt-flush", persistErr, {
-                chatId,
-                assistantMessageId,
-                generationId,
-              });
-            }
-            cleanupEmptyAssistantMessage();
-            broadcast({
-              type: "error",
-              chatId,
-              messageId: assistantMessageId,
-              generationId,
-              message,
-            });
-            broadcast({
-              type: "stop",
-              chatId,
-              messageId: assistantMessageId,
-              generationId,
-              stopReason: "error",
-              timings: EMPTY_TIMINGS,
-              promptTokens: promptTokensCount,
-              contextSize: ctxSize,
-              fullContent: streamState.prevContent,
-              fullRawContent: streamState.fullRawContent,
-              fullThinking: streamState.prevThinking,
-              ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
-            });
-          };
 
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (inactivityTimer) clearTimeout(inactivityTimer);
-
-              const chunk = value ? decoder.decode(value, { stream: true }) : "";
-              streamBuffer += chunk;
-
-              const lines = streamBuffer.split("\n");
-              if (!done) {
-                streamBuffer = lines.pop() || "";
-              } else {
-                streamBuffer = "";
+              if (thinkingDelta && thinkingStartedAt === null) {
+                thinkingStartedAt = Date.now();
+              }
+              if (thinkingStartedAt !== null && !isThinking && thinkingEndedAt === null) {
+                thinkingEndedAt = Date.now();
               }
 
-              let shouldStop = false;
+              if (contentDelta || thinkingDelta) {
+                const thinkingDurationMs =
+                  thinkingStartedAt !== null && thinkingEndedAt !== null
+                    ? Math.max(0, thinkingEndedAt - thinkingStartedAt)
+                    : undefined;
+                const contentOffset = contentDelta
+                  ? Math.max(0, streamState.prevContent.length - contentDelta.length)
+                  : undefined;
+                const thinkingOffset = thinkingDelta
+                  ? Math.max(0, streamState.prevThinking.length - thinkingDelta.length)
+                  : undefined;
+                broadcast({
+                  type: "token",
+                  chatId,
+                  messageId: assistantMessageId,
+                  generationId,
+                  delta: contentDelta,
+                  thinkingDelta: thinkingDelta || undefined,
+                  ...(contentOffset !== undefined ? { contentOffset } : {}),
+                  ...(thinkingOffset !== undefined ? { thinkingOffset } : {}),
+                  promptTokens: promptTokensCount,
+                  contextSize: ctxSize,
+                  ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+                });
+              }
 
-              for (const line of lines) {
-                if (!line.startsWith("data: ")) continue;
-                const dataStr = line.slice(6);
-                if (dataStr === "[DONE]") continue;
-
-                let parsed: {
-                  choices?: {
-                    delta?: {
-                      content?: string;
-                      reasoning_content?: string;
-                      tool_calls?: {
-                        index: number;
-                        id: string;
-                        function: { name?: string; arguments?: string };
-                      }[];
-                    };
-                    finish_reason?: string;
-                  }[];
-                  content?: string;
-                  stop?: boolean;
-                  timings?: import("../shared/types").LlamaTimings;
-                  stopped_limit?: boolean;
-                };
-                try {
-                  parsed = JSON.parse(dataStr);
-                } catch {
-                  continue;
-                }
-
-                // Extract content delta from the OpenAI-style chat completions response
-                const tcDelta = parsed.choices?.[0]?.delta?.tool_calls;
-                if (tcDelta) {
-                  for (const tc of tcDelta) {
-                    const idx = tc.index ?? 0;
-                    if (!accumulatedToolCalls[idx]) {
-                      accumulatedToolCalls[idx] = {
-                        id: tc.id,
-                        type: "function",
-                        function: { name: "", arguments: "" },
-                      };
-                    }
-                    if (tc.id) accumulatedToolCalls[idx].id = tc.id;
-                    if (tc.function?.name)
-                      accumulatedToolCalls[idx].function.name += tc.function.name;
-                    if (tc.function?.arguments)
-                      accumulatedToolCalls[idx].function.arguments += tc.function.arguments;
-                  }
-                }
-                const contentPiece = parsed.choices?.[0]?.delta?.content || "";
-                const reasoningPiece = parsed.choices?.[0]?.delta?.reasoning_content || "";
-
-                if (contentPiece || reasoningPiece) {
-                  const { contentDelta, thinkingDelta, isThinking } = applyAssistantStreamDelta(
-                    streamState,
-                    contentPiece,
-                    reasoningPiece,
-                    thinkingConfig.openTag,
-                    thinkingConfig.closeTag,
+              if (Date.now() - lastFlushTime > 1000) {
+                lastFlushTime = Date.now();
+                const dbInstance = await import("./persistence/db").then((m) => m.getDb());
+                dbInstance
+                  .prepare(
+                    "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ? WHERE id = ?",
+                  )
+                  .run(
+                    streamState.prevContent,
+                    streamState.fullRawContent,
+                    streamState.prevThinking || null,
+                    assistantMessageId,
                   );
+              }
+            }
 
-                  if (thinkingDelta && thinkingStartedAt === null) {
-                    thinkingStartedAt = Date.now();
-                  }
-                  if (thinkingStartedAt !== null && !isThinking && thinkingEndedAt === null) {
-                    thinkingEndedAt = Date.now();
-                  }
+            if (useTools && parsed.choices?.[0]?.finish_reason === "tool_calls") {
+              finalizeAssistantStreamState(
+                streamState,
+                thinkingConfig.openTag,
+                thinkingConfig.closeTag,
+              );
+              const toolCalls = accumulatedToolCalls.filter(Boolean);
+              broadcast({
+                type: "tool_call",
+                chatId,
+                messageId: assistantMessageId,
+                generationId,
+                toolCalls,
+              });
 
-                  if (contentDelta || thinkingDelta) {
-                    const thinkingDurationMs =
-                      thinkingStartedAt !== null && thinkingEndedAt !== null
-                        ? Math.max(0, thinkingEndedAt - thinkingStartedAt)
-                        : undefined;
-                    broadcast({
-                      type: "token",
-                      chatId,
-                      messageId: assistantMessageId,
-                      generationId,
-                      delta: contentDelta,
-                      thinkingDelta: thinkingDelta || undefined,
-                      promptTokens: promptTokensCount,
-                      contextSize: ctxSize,
-                      ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
-                    });
-                  }
+              // C1 fix: The assistant row was already INSERTed at line ~407.
+              // Use UPDATE instead of a second INSERT to avoid PRIMARY KEY violation.
+              const dbToolUpdate = await import("./persistence/db").then((m) => m.getDb());
+              dbToolUpdate
+                .prepare(
+                  "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ?, tool_calls_json = ? WHERE id = ?",
+                )
+                .run(
+                  streamState.prevContent,
+                  streamState.fullRawContent,
+                  streamState.prevThinking || null,
+                  JSON.stringify(toolCalls),
+                  assistantMessageId,
+                );
 
-                  if (Date.now() - lastFlushTime > 1000) {
-                    lastFlushTime = Date.now();
-                    const dbInstance = await import("./persistence/db").then((m) => m.getDb());
-                    dbInstance
-                      .prepare(
-                        "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ? WHERE id = ?",
-                      )
-                      .run(
-                        streamState.prevContent,
-                        streamState.fullRawContent,
-                        streamState.prevThinking || null,
-                        assistantMessageId,
-                      );
-                  }
-                }
+              broadcast({
+                type: "tool_approval_state",
+                chatId,
+                messageId: assistantMessageId,
+                generationId,
+                pending: true,
+                toolCallId: toolCalls[0]?.id,
+                reason: "awaiting_user",
+              });
 
-                if (useTools && parsed.choices?.[0]?.finish_reason === "tool_calls") {
-                  finalizeAssistantStreamState(
-                    streamState,
-                    thinkingConfig.openTag,
-                    thinkingConfig.closeTag,
-                  );
-                  const toolCalls = accumulatedToolCalls.filter(Boolean);
-                  broadcast({
-                    type: "tool_call",
+              const toolTimings = parsed.timings || EMPTY_TIMINGS;
+              /**
+               * Records a tool message for this call and every later call that will not run.
+               *
+               * @param fromIndex - First tool call that still needs a result row.
+               * @param decisionReason - Why those calls are not being executed.
+               * @returns No return value.
+               */
+              const recordUnresolvedToolCalls = async (
+                fromIndex: number,
+                decisionReason: string | undefined,
+              ) => {
+                for (let index = fromIndex; index < toolCalls.length; index++) {
+                  const pending = toolCalls[index];
+                  if (!pending) continue;
+                  await recordToolResultMessage(
                     chatId,
-                    messageId: assistantMessageId,
-                    generationId,
-                    toolCalls,
-                  });
+                    pending.id,
+                    toolDecisionErrorContent(decisionReason),
+                  );
+                }
+              };
+              /**
+               * Ends this generation without starting the tool follow-up.
+               *
+               * @param stopReason - Stop reason broadcast to the client.
+               * @returns No return value.
+               */
+              const finishToolLoop = (stopReason: "error" | "cancelled") => {
+                reachedTerminalEvent = true;
+                shouldStop = true;
+                broadcast({
+                  type: "stop",
+                  chatId,
+                  messageId: assistantMessageId,
+                  generationId,
+                  stopReason,
+                  timings: toolTimings,
+                  fullContent: streamState.prevContent,
+                  fullRawContent: streamState.fullRawContent,
+                  fullThinking: streamState.prevThinking,
+                });
+              };
 
-                  // C1 fix: The assistant row was already INSERTed at line ~407.
-                  // Use UPDATE instead of a second INSERT to avoid PRIMARY KEY violation.
-                  const dbToolUpdate = await import("./persistence/db").then((m) => m.getDb());
-                  dbToolUpdate
-                    .prepare(
-                      "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ?, tool_calls_json = ? WHERE id = ?",
-                    )
-                    .run(
-                      streamState.prevContent,
-                      streamState.fullRawContent,
-                      streamState.prevThinking || null,
-                      JSON.stringify(toolCalls),
-                      assistantMessageId,
-                    );
+              for (let toolIndex = 0; toolIndex < toolCalls.length; toolIndex++) {
+                const tc = toolCalls[toolIndex];
+                if (!tc) continue;
+                if (abortController.signal.aborted) {
+                  await recordUnresolvedToolCalls(toolIndex, "cancelled");
+                  finishToolLoop("cancelled");
+                  break;
+                }
 
+                const { approved, editedArguments, reason } = await waitForToolApproval(
+                  chatId,
+                  tc.id,
+                  generationId,
+                );
+                if (!approved || abortController.signal.aborted) {
+                  const decisionReason = abortController.signal.aborted
+                    ? "cancelled"
+                    : (reason ?? "rejected");
                   broadcast({
                     type: "tool_approval_state",
                     chatId,
                     messageId: assistantMessageId,
                     generationId,
-                    pending: true,
-                    toolCallId: toolCalls[0]?.id,
-                    reason: "awaiting_user",
+                    pending: false,
+                    resumeGeneration: false,
+                    toolCallId: tc.id,
+                    reason: decisionReason,
                   });
-
-                  const toolTimings = parsed.timings || EMPTY_TIMINGS;
-                  /**
-                   * Records a tool message for this call and every later call that will not run.
-                   *
-                   * @param fromIndex - First tool call that still needs a result row.
-                   * @param decisionReason - Why those calls are not being executed.
-                   * @returns No return value.
-                   */
-                  const recordUnresolvedToolCalls = async (
-                    fromIndex: number,
-                    decisionReason: string | undefined,
-                  ) => {
-                    for (let index = fromIndex; index < toolCalls.length; index++) {
-                      const pending = toolCalls[index];
-                      if (!pending) continue;
-                      await recordToolResultMessage(
-                        chatId,
-                        pending.id,
-                        toolDecisionErrorContent(decisionReason),
-                      );
-                    }
-                  };
-                  /**
-                   * Ends this generation without starting the tool follow-up.
-                   *
-                   * @param stopReason - Stop reason broadcast to the client.
-                   * @returns No return value.
-                   */
-                  const finishToolLoop = (stopReason: "error" | "cancelled") => {
-                    reachedTerminalEvent = true;
-                    shouldStop = true;
+                  if (!abortController.signal.aborted) {
                     broadcast({
-                      type: "stop",
+                      type: "error",
                       chatId,
                       messageId: assistantMessageId,
                       generationId,
-                      stopReason,
-                      timings: toolTimings,
-                      fullContent: streamState.prevContent,
-                      fullRawContent: streamState.fullRawContent,
-                      fullThinking: streamState.prevThinking,
+                      message: getToolApprovalFailureMessage(reason),
                     });
-                  };
-
-                  for (let toolIndex = 0; toolIndex < toolCalls.length; toolIndex++) {
-                    const tc = toolCalls[toolIndex];
-                    if (!tc) continue;
-                    if (abortController.signal.aborted) {
-                      await recordUnresolvedToolCalls(toolIndex, "cancelled");
-                      finishToolLoop("cancelled");
-                      break;
-                    }
-
-                    const { approved, editedArguments, reason } = await waitForToolApproval(
-                      chatId,
-                      tc.id,
-                    );
-                    if (!approved || abortController.signal.aborted) {
-                      const decisionReason = abortController.signal.aborted
-                        ? "cancelled"
-                        : (reason ?? "rejected");
-                      broadcast({
-                        type: "tool_approval_state",
-                        chatId,
-                        messageId: assistantMessageId,
-                        generationId,
-                        pending: false,
-                        resumeGeneration: false,
-                        toolCallId: tc.id,
-                        reason: decisionReason,
-                      });
-                      if (!abortController.signal.aborted) {
-                        broadcast({
-                          type: "error",
-                          chatId,
-                          messageId: assistantMessageId,
-                          generationId,
-                          message: getToolApprovalFailureMessage(reason),
-                        });
-                      }
-                      await recordUnresolvedToolCalls(toolIndex, decisionReason);
-                      finishToolLoop(abortController.signal.aborted ? "cancelled" : "error");
-                      break;
-                    }
-
-                    if (toolIndex === toolCalls.length - 1) {
-                      broadcast({
-                        type: "tool_approval_state",
-                        chatId,
-                        messageId: assistantMessageId,
-                        generationId,
-                        pending: false,
-                        resumeGeneration: true,
-                        toolCallId: tc.id,
-                        reason: "approved",
-                      });
-                    }
-
-                    const toolResult = await executeToolRespectingAbort(
-                      tc.function.name,
-                      editedArguments ?? tc.function.arguments,
-                      abortController.signal,
-                    );
-                    if (toolResult === null) {
-                      await recordUnresolvedToolCalls(toolIndex, "cancelled");
-                      finishToolLoop("cancelled");
-                      break;
-                    }
-                    await recordToolResultMessage(chatId, tc.id, toolResult);
                   }
-
-                  if (!shouldStop && abortController.signal.aborted) {
-                    finishToolLoop("cancelled");
-                  }
-
-                  if (!shouldStop) {
-                    const timings = toolTimings;
-                    if (toolRecursionDepth >= MAX_TOOL_RECURSION_DEPTH) {
-                      const recursionMessage = `Tool recursion limit (${MAX_TOOL_RECURSION_DEPTH}) reached for chat ${chatId}.`;
-                      logWarn(recursionMessage);
-                      broadcast({
-                        type: "error",
-                        chatId,
-                        messageId: assistantMessageId,
-                        generationId,
-                        message: recursionMessage,
-                      });
-                      broadcast({
-                        type: "stop",
-                        chatId,
-                        messageId: assistantMessageId,
-                        generationId,
-                        stopReason: "error",
-                        timings,
-                        fullContent: streamState.prevContent,
-                        fullRawContent: streamState.fullRawContent,
-                        fullThinking: streamState.prevThinking,
-                      });
-                    } else {
-                      broadcast({
-                        type: "stop",
-                        chatId,
-                        messageId: assistantMessageId,
-                        generationId,
-                        stopReason: "tool_calls",
-                        timings,
-                        fullContent: streamState.prevContent,
-                        fullRawContent: streamState.fullRawContent,
-                        fullThinking: streamState.prevThinking,
-                      });
-
-                      const { proxyCompletion } = await import("./streamProxy");
-                      await proxyCompletion({
-                        chatId,
-                        content: "",
-                        attachments: [],
-                        isToolRecurse: true,
-                        toolRecursionDepth: toolRecursionDepth + 1,
-                      });
-                    }
-                  }
-
-                  shouldStop = true;
+                  await recordUnresolvedToolCalls(toolIndex, decisionReason);
+                  finishToolLoop(abortController.signal.aborted ? "cancelled" : "error");
                   break;
                 }
 
-                // Detect stop condition from the chat completions response
-                const finishReason = parsed.choices?.[0]?.finish_reason;
-                if (finishReason) {
-                  finalizeAssistantStreamState(
-                    streamState,
-                    thinkingConfig.openTag,
-                    thinkingConfig.closeTag,
-                  );
-                  const timings = parsed.timings || {
-                    tokens_cached: 0,
-                    tokens_evaluated: 0,
-                    predicted_ms: 0,
-                    predicted_n: 0,
-                    predicted_per_second: 0,
-                    predicted_per_token_ms: 0,
-                    prompt_ms: 0,
-                    prompt_n: 0,
-                    prompt_per_second: 0,
-                    prompt_per_token_ms: 0,
-                  };
-                  let stopReason: import("../shared/types").WsStopFrame["stopReason"] = "eos";
-                  if (finishReason === "length") stopReason = "max_tokens";
-                  if (finishReason === "tool_calls") stopReason = "tool_calls";
+                if (toolIndex === toolCalls.length - 1) {
+                  broadcast({
+                    type: "tool_approval_state",
+                    chatId,
+                    messageId: assistantMessageId,
+                    generationId,
+                    pending: false,
+                    resumeGeneration: true,
+                    toolCallId: tc.id,
+                    reason: "approved",
+                  });
+                }
 
-                  if (
-                    stopReason === "max_tokens" &&
-                    infPreset?.contextOverflowPolicy === "StopAtLimit"
-                  ) {
-                    const ctxSize = server.config?.contextSize || 4096;
-                    if (contextOccupancyTokens(timings) >= ctxSize - 16) {
-                      stopReason = "contextLengthReached";
-                    }
-                  }
+                const toolResult = await executeToolRespectingAbort(
+                  tc.function.name,
+                  editedArguments ?? tc.function.arguments,
+                  abortController.signal,
+                );
+                if (toolResult === null) {
+                  await recordUnresolvedToolCalls(toolIndex, "cancelled");
+                  finishToolLoop("cancelled");
+                  break;
+                }
+                await recordToolResultMessage(chatId, tc.id, toolResult);
+              }
 
-                  recordChatOccupancy(chatId, contextOccupancyTokens(timings));
-                  updatePromptCacheStats(chatId, timings);
-                  if (thinkingStartedAt !== null && thinkingEndedAt === null) {
-                    thinkingEndedAt = Date.now();
-                  }
-                  const thinkingDurationMs =
-                    thinkingStartedAt !== null
-                      ? Math.max(0, (thinkingEndedAt ?? Date.now()) - thinkingStartedAt)
-                      : streamState.prevThinking
-                        ? Math.max(0, timings.predicted_ms || 0)
-                        : undefined;
-                  const messageMetrics = buildMessageMetrics(timings, promptTokensCount, {
-                    thinkingDurationMs,
-                    stopReason,
-                    thinkingSource: streamState.prevThinking
-                      ? streamState.usedNativeReasoning
-                        ? "native"
-                        : "tags"
-                      : undefined,
+              if (!shouldStop && abortController.signal.aborted) {
+                finishToolLoop("cancelled");
+              }
+
+              if (!shouldStop) {
+                const timings = toolTimings;
+                if (toolRecursionDepth >= MAX_TOOL_RECURSION_DEPTH) {
+                  const recursionMessage = `Tool recursion limit (${MAX_TOOL_RECURSION_DEPTH}) reached for chat ${chatId}.`;
+                  logWarn(recursionMessage);
+                  reachedTerminalEvent = true;
+                  broadcast({
+                    type: "error",
+                    chatId,
+                    messageId: assistantMessageId,
+                    generationId,
+                    message: recursionMessage,
                   });
                   broadcast({
                     type: "stop",
                     chatId,
                     messageId: assistantMessageId,
                     generationId,
-                    stopReason,
+                    stopReason: "error",
                     timings,
-                    promptTokens: promptTokensCount,
-                    contextSize: ctxSize,
                     fullContent: streamState.prevContent,
                     fullRawContent: streamState.fullRawContent,
                     fullThinking: streamState.prevThinking,
-                    ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+                  });
+                } else {
+                  reachedTerminalEvent = true;
+                  broadcast({
+                    type: "stop",
+                    chatId,
+                    messageId: assistantMessageId,
+                    generationId,
+                    stopReason: "tool_calls",
+                    timings,
+                    fullContent: streamState.prevContent,
+                    fullRawContent: streamState.fullRawContent,
+                    fullThinking: streamState.prevThinking,
                   });
 
-                  // C8 fix: explicitly pass updatedAt instead of relying on implicit empty-object behavior
-                  await updateChat(chatId, { updatedAt: Date.now() });
-                  const dbFinal = await import("./persistence/db").then((m) => m.getDb());
-                  dbFinal
-                    .prepare(
-                      "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ?, metrics_json = ? WHERE id = ?",
-                    )
-                    .run(
-                      streamState.prevContent,
-                      streamState.fullRawContent,
-                      streamState.prevThinking || null,
-                      JSON.stringify(messageMetrics),
-                      assistantMessageId,
-                    );
-                  if (settings.autonameEnabled) void triggerAutoname(chatId);
-                  shouldStop = true;
-                  break;
+                  const { proxyCompletion } = await import("./streamProxy");
+                  await proxyCompletion({
+                    chatId,
+                    content: "",
+                    attachments: [],
+                    isToolRecurse: true,
+                    toolRecursionDepth: toolRecursionDepth + 1,
+                  });
                 }
               }
-              if (shouldStop) reachedTerminalEvent = true;
-              if (shouldStop || done) break;
-              resetInactivityTimer();
+
+              shouldStop = true;
+              break;
             }
-            if (!reachedTerminalEvent) {
-              await persistInterruptedGeneration("The model stream ended before it finished.");
-            }
-          } catch (err: unknown) {
-            const aborted =
-              abortController.signal.aborted || (err instanceof Error && err.name === "AbortError");
-            if (aborted) {
-              const reason = takeAbortReason(generationId);
+
+            // Detect stop condition from the chat completions response
+            const finishReason = parsed.choices?.[0]?.finish_reason;
+            if (finishReason) {
               finalizeAssistantStreamState(
                 streamState,
                 thinkingConfig.openTag,
                 thinkingConfig.closeTag,
               );
-              const stopReason = reason === "timeout" ? "error" : "cancelled";
+              const timings = parsed.timings || {
+                tokens_cached: 0,
+                tokens_evaluated: 0,
+                predicted_ms: 0,
+                predicted_n: 0,
+                predicted_per_second: 0,
+                predicted_per_token_ms: 0,
+                prompt_ms: 0,
+                prompt_n: 0,
+                prompt_per_second: 0,
+                prompt_per_token_ms: 0,
+              };
+              let stopReason: import("../shared/types").WsStopFrame["stopReason"] = "eos";
+              if (finishReason === "length") stopReason = "max_tokens";
+              if (finishReason === "tool_calls") stopReason = "tool_calls";
+
+              if (
+                stopReason === "max_tokens" &&
+                infPreset?.contextOverflowPolicy === "StopAtLimit"
+              ) {
+                const ctxSize = server.config?.contextSize || 4096;
+                if (contextOccupancyTokens(timings) >= ctxSize - 16) {
+                  stopReason = "contextLengthReached";
+                }
+              }
+
+              recordChatOccupancy(chatId, contextOccupancyTokens(timings));
+              updatePromptCacheStats(chatId, timings);
+              if (thinkingStartedAt !== null && thinkingEndedAt === null) {
+                thinkingEndedAt = Date.now();
+              }
               const thinkingDurationMs =
                 thinkingStartedAt !== null
                   ? Math.max(0, (thinkingEndedAt ?? Date.now()) - thinkingStartedAt)
-                  : undefined;
-              const metrics = buildMessageMetrics(EMPTY_TIMINGS, promptTokensCount, {
+                  : streamState.prevThinking
+                    ? Math.max(0, timings.predicted_ms || 0)
+                    : undefined;
+              const messageMetrics = buildMessageMetrics(timings, promptTokensCount, {
+                thinkingDurationMs,
                 stopReason,
-                ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+                thinkingSource: streamState.prevThinking
+                  ? streamState.usedNativeReasoning
+                    ? "native"
+                    : "tags"
+                  : undefined,
               });
-              const db = await import("./persistence/db").then((m) => m.getDb());
-              db.prepare(
-                "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ?, metrics_json = ? WHERE id = ?",
-              ).run(
-                streamState.prevContent,
-                streamState.fullRawContent,
-                streamState.prevThinking || null,
-                JSON.stringify(metrics),
-                assistantMessageId,
-              );
-              cleanupEmptyAssistantMessage();
-              logWarn("[streamProxy] Generation aborted by user or timeout", {
-                chatId,
-                assistantMessageId,
-                generationId,
-                reason,
-              });
-              finishAbortedGeneration({
+              reachedTerminalEvent = true;
+              broadcast({
+                type: "stop",
                 chatId,
                 messageId: assistantMessageId,
                 generationId,
-                reason,
+                stopReason,
+                timings,
+                promptTokens: promptTokensCount,
+                contextSize: ctxSize,
                 fullContent: streamState.prevContent,
                 fullRawContent: streamState.fullRawContent,
                 fullThinking: streamState.prevThinking,
-                promptTokens: promptTokensCount,
-                contextSize: ctxSize,
+                ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
               });
-            } else {
-              logStreamProxyError("stream-parse", err, {
-                chatId,
-                assistantMessageId,
-                generationId,
-              });
-              const message = err instanceof Error && err.message ? err.message : String(err);
-              await persistInterruptedGeneration(message);
+
+              try {
+                // C8 fix: explicitly pass updatedAt instead of relying on implicit empty-object behavior
+                await updateChat(chatId, { updatedAt: Date.now() });
+                const dbFinal = await import("./persistence/db").then((m) => m.getDb());
+                dbFinal
+                  .prepare(
+                    "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ?, metrics_json = ? WHERE id = ?",
+                  )
+                  .run(
+                    streamState.prevContent,
+                    streamState.fullRawContent,
+                    streamState.prevThinking || null,
+                    JSON.stringify(messageMetrics),
+                    assistantMessageId,
+                  );
+              } catch (persistErr: unknown) {
+                logStreamProxyError("final-persist", persistErr, {
+                  chatId,
+                  assistantMessageId,
+                  generationId,
+                });
+              }
+              if (settings.autonameEnabled) void triggerAutoname(chatId);
+              shouldStop = true;
+              break;
             }
-          } finally {
-            if (inactivityTimer) clearTimeout(inactivityTimer);
-            cancelPendingApprovals(chatId);
-            activeGenerations.delete(generationId);
           }
-        })
-        .catch(async (err: unknown) => {
-          if (inactivityTimer) clearTimeout(inactivityTimer);
-          cancelPendingApprovals(chatId);
-          activeGenerations.delete(generationId);
-          const aborted =
-            abortController.signal.aborted || (err instanceof Error && err.name === "AbortError");
-          if (aborted) {
-            const reason = takeAbortReason(generationId);
-            cleanupEmptyAssistantMessage();
-            logWarn("[streamProxy] Generation aborted before the first token", {
+          if (shouldStop) reachedTerminalEvent = true;
+          if (shouldStop || done) break;
+          resetInactivityTimer();
+        }
+        if (!reachedTerminalEvent) {
+          await persistInterruptedGeneration("The model stream ended before it finished.");
+        }
+      } catch (err: unknown) {
+        const aborted =
+          abortController.signal.aborted || (err instanceof Error && err.name === "AbortError");
+        if (aborted) {
+          const reason = takeAbortReason(generationId);
+          finalizeAssistantStreamState(
+            streamState,
+            thinkingConfig.openTag,
+            thinkingConfig.closeTag,
+          );
+          const stopReason = reason === "timeout" ? "error" : "cancelled";
+          const thinkingDurationMs =
+            thinkingStartedAt !== null
+              ? Math.max(0, (thinkingEndedAt ?? Date.now()) - thinkingStartedAt)
+              : undefined;
+          const metrics = buildMessageMetrics(EMPTY_TIMINGS, promptTokensCount, {
+            stopReason,
+            ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+          });
+          try {
+            const db = await import("./persistence/db").then((m) => m.getDb());
+            db.prepare(
+              "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ?, metrics_json = ? WHERE id = ?",
+            ).run(
+              streamState.prevContent,
+              streamState.fullRawContent,
+              streamState.prevThinking || null,
+              JSON.stringify(metrics),
+              assistantMessageId,
+            );
+          } catch (persistErr: unknown) {
+            logStreamProxyError("abort-persist", persistErr, {
               chatId,
               assistantMessageId,
               generationId,
-              reason,
             });
+          }
+          cleanupEmptyAssistantMessage();
+          logWarn("[streamProxy] Generation aborted by user or timeout", {
+            chatId,
+            assistantMessageId,
+            generationId,
+            reason,
+          });
+          if (!reachedTerminalEvent) {
             finishAbortedGeneration({
               chatId,
               messageId: assistantMessageId,
               generationId,
               reason,
+              fullContent: streamState.prevContent,
+              fullRawContent: streamState.fullRawContent,
+              fullThinking: streamState.prevThinking,
               promptTokens: promptTokensCount,
               contextSize: ctxSize,
             });
-            return;
           }
-          const failureContext = getModelFailureContext();
-          logStreamProxyError("fetch-catch", err, {
-            endpoint,
+        } else {
+          logStreamProxyError("stream-parse", err, {
             chatId,
             assistantMessageId,
             generationId,
-            ...failureContext,
           });
-          cleanupEmptyAssistantMessage();
-          broadcast({
-            type: "error",
+          const message = err instanceof Error && err.message ? err.message : String(err);
+          await persistInterruptedGeneration(message);
+        }
+      } finally {
+        if (inactivityTimer) clearTimeout(inactivityTimer);
+        await reader.cancel().catch(() => {});
+        cancelPendingApprovals(chatId, "cancelled", generationId);
+        activeGenerations.delete(generationId);
+        abortReasons.delete(generationId);
+      }
+    };
+
+    const runPromise = Promise.resolve()
+      .then(() => runInference())
+      .catch((err: unknown) => {
+        cancelPendingApprovals(chatId, "cancelled", generationId);
+        activeGenerations.delete(generationId);
+        cleanupEmptyAssistantMessage();
+        const aborted =
+          abortController.signal.aborted || (err instanceof Error && err.name === "AbortError");
+        if (aborted) {
+          finishAbortedGeneration({
             chatId,
             messageId: assistantMessageId,
             generationId,
-            message: formatTransportErrorMessage(err, failureContext),
+            reason: takeAbortReason(generationId),
+            contextSize: ctxSize,
           });
-        });
-    };
-
-    void Promise.resolve()
-      .then(() => runInference())
-      .catch((err: unknown) => {
-        cancelPendingApprovals(chatId);
-        activeGenerations.delete(generationId);
-        cleanupEmptyAssistantMessage();
+          return;
+        }
+        abortReasons.delete(generationId);
         if (err instanceof ContextOverflowError) {
           broadcast({
             type: "error",
@@ -1682,9 +1760,17 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
         });
       });
 
+    const currentSession = activeGenerations.get(generationId);
+    if (currentSession) {
+      currentSession.done = runPromise;
+    }
+    registerGenerationSettlement(chatId, runPromise);
+
     return assistantMessageId;
   } catch (err) {
+    cancelPendingApprovals(chatId, "cancelled", generationId);
     activeGenerations.delete(generationId);
+    abortReasons.delete(generationId);
     throw err;
   }
 }

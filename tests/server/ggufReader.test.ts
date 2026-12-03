@@ -59,6 +59,21 @@ mock.module("@huggingface/gguf", () => {
           },
         };
       }
+      if (filePath === "hybrid-array.gguf") {
+        return {
+          metadata: {
+            "general.architecture": "nemotron_h",
+            "general.name": "Hybrid Array Model",
+            "nemotron_h.context_length": 32768,
+            "nemotron_h.block_count": 4,
+            "nemotron_h.attention.head_count": 32,
+            "nemotron_h.attention.head_count_kv": [8, 0, 8, 0],
+            "nemotron_h.attention.key_length": 256,
+            "nemotron_h.attention.value_length": 128,
+            "nemotron_h.feed_forward_length": [8192, 4096, 8192, 4096],
+          },
+        };
+      }
       if (filePath === "test.gguf") {
         return {
           metadata: {
@@ -133,5 +148,13 @@ describe("ggufReader", () => {
 
   it("throws on failure", async () => {
     await expect(parseGgufMetadata("fail.gguf")).rejects.toThrow("Parse failed");
+  });
+
+  it("parses per-layer array metadata and explicit key/value head lengths", async () => {
+    const meta = await parseGgufMetadata("hybrid-array.gguf");
+    expect(meta.attentionHeadCountKv).toBe(4);
+    expect(meta.attentionKeyLength).toBe(256);
+    expect(meta.attentionValueLength).toBe(128);
+    expect(meta.feedForwardLength).toBe(6144);
   });
 });

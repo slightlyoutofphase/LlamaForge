@@ -142,7 +142,11 @@ function exclusiveRangeCount(start: number, end: number, step: number): number {
   if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(step) || step === 0) {
     return Number.POSITIVE_INFINITY;
   }
-  const raw = Math.abs(end - start) / Math.abs(step);
+  const delta = end - start;
+  if (delta === 0 || delta * step <= 0) {
+    return 0;
+  }
+  const raw = Math.abs(delta) / Math.abs(step);
   if (!Number.isFinite(raw)) {
     return Number.POSITIVE_INFINITY;
   }
@@ -332,37 +336,55 @@ function collectionShape(value: unknown): number[] | null {
 }
 
 /**
- * Measures a nested JavaScript array as a rectangular shape.
+ * Measures a nested JavaScript array's bounding shape across all children.
+ *
+ * Inspects every child so ragged arrays such as `[[1], [1..10000]]` cannot hide
+ * oversized rows behind a short first element.
  *
  * @param value - Array to measure.
- * @returns The outer length followed by the first child's shape when every child is an array.
+ * @param depth - Current recursion depth.
+ * @returns Outer length followed by the maximum child dimensions.
  */
-function nestedArrayShape(value: readonly unknown[]): number[] {
+function nestedArrayShape(value: readonly unknown[], depth = 0): number[] {
+  if (depth > 32) {
+    return [MAX_RESULT_ELEMENTS + 1];
+  }
   if (value.length === 0) {
     return [0];
   }
-  const first = value[0];
-  if (Array.isArray(first) && value.every((entry) => Array.isArray(entry))) {
-    return [value.length, ...nestedArrayShape(first)];
+  let hasNested = false;
+  let maxTail: number[] = [];
+  for (const entry of value) {
+    if (!Array.isArray(entry)) continue;
+    hasNested = true;
+    const childShape = nestedArrayShape(entry, depth + 1);
+    const dims = Math.max(maxTail.length, childShape.length);
+    const merged: number[] = [];
+    for (let i = 0; i < dims; i++) {
+      merged.push(Math.max(maxTail[i] ?? 0, childShape[i] ?? 0));
+    }
+    maxTail = merged;
   }
-  return [value.length];
+  return hasNested ? [value.length, ...maxTail] : [value.length];
 }
 
 /**
- * Counts elements already stored in a collection.
+ * Counts elements already stored in a collection by walking every child.
  *
  * @param value - Matrix, array, or scalar.
  * @returns The element count, or `null` when the value is not a collection or scalar.
  */
 function elementCountOf(value: unknown): number | null {
-  const shape = collectionShape(value);
-  if (!shape) {
-    return null;
+  if (math.isMatrix(value)) {
+    return productOfDimensions(value.size());
   }
-  if (shape.length === 0) {
+  if (Array.isArray(value)) {
+    return countValueElements(value, 0);
+  }
+  if (typeof value === "number" || math.isBigNumber(value) || typeof value === "boolean") {
     return 1;
   }
-  return productOfDimensions(shape);
+  return null;
 }
 
 /**
@@ -457,6 +479,101 @@ function bindOriginal(fn: unknown): (...args: unknown[]) => unknown {
   return (...args: unknown[]) => (bound as (...args: unknown[]) => unknown)(...args);
 }
 
+/**
+ * Rejects a Cartesian product whose pair count exceeds the element cap.
+ *
+ * @param args - Two sets/arrays passed to `setCartesian`.
+ * @throws When either input cannot be measured or the output exceeds the cap.
+ */
+function assertSetCartesianAllowed(args: readonly unknown[]): void {
+  const left = elementCountOf(args[0]);
+  const right = elementCountOf(args[1]);
+  if (left === null || right === null) {
+    throw new Error(SIZE_LIMIT_MESSAGE);
+  }
+  assertElementCount(left * right * 2);
+}
+
+/**
+ * Rejects a `concat` whose combined element count exceeds the element cap.
+ *
+ * @param args - Matrices/arrays plus optional trailing dimension.
+ * @throws When the combined elements exceed the cap.
+ */
+function assertConcatAllowed(args: readonly unknown[]): void {
+  let total = 0;
+  for (const arg of args) {
+    const count = elementCountOf(arg);
+    if (count === null) continue;
+    total += count;
+    if (total > MAX_RESULT_ELEMENTS) {
+      throw new Error(SIZE_LIMIT_MESSAGE);
+    }
+  }
+}
+
+/**
+ * Rejects `flatten` calls whose input exceeds the element cap.
+ *
+ * @param args - Arguments forwarded to `flatten`.
+ * @throws When the collection exceeds the cap.
+ */
+function assertFlattenAllowed(args: readonly unknown[]): void {
+  const count = elementCountOf(args[0]);
+  if (count !== null) {
+    assertElementCount(count);
+  }
+}
+
+/**
+ * Rejects `subset` calls that would auto-resize a matrix/array beyond the element cap.
+ *
+ * @param args - Arguments forwarded to `subset(value, index, replacement?)`.
+ * @throws When an index requests dimensions above the element cap.
+ */
+function assertSubsetAllowed(args: readonly unknown[]): void {
+  const targetShape = collectionShape(args[0]) ?? [];
+  const indexArg = args[1];
+  if (
+    indexArg &&
+    typeof indexArg === "object" &&
+    "max" in indexArg &&
+    typeof (indexArg as { max?: unknown }).max === "function"
+  ) {
+    const maxIndices = (indexArg as { max: () => unknown }).max();
+    if (Array.isArray(maxIndices)) {
+      const dims: number[] = [];
+      const dimCount = Math.max(targetShape.length, maxIndices.length);
+      for (let i = 0; i < dimCount; i++) {
+        const existingDim = targetShape[i] ?? 0;
+        const maxIdx = toFiniteNumber(maxIndices[i]);
+        if (maxIdx !== null) {
+          if (maxIdx < 0 || maxIdx > MAX_RESULT_ELEMENTS) {
+            throw new Error(SIZE_LIMIT_MESSAGE);
+          }
+          dims.push(Math.max(existingDim, Math.floor(maxIdx) + 1));
+        } else {
+          dims.push(Math.max(1, existingDim));
+        }
+      }
+      assertElementCount(productOfDimensions(dims));
+    }
+  }
+}
+
+/**
+ * Creates a stub function that throws a disabled-function error.
+ *
+ * @param name - Mathjs function name.
+ * @returns Throwing stub.
+ */
+function disabledMathFunction(name: string): () => never {
+  return () => {
+    throw new Error(`Function ${name} is disabled`);
+  };
+}
+
+const originalEvaluate = bindOriginal(math.evaluate);
 const originalRange = bindOriginal(math.range);
 const originalZeros = bindOriginal(math.zeros);
 const originalOnes = bindOriginal(math.ones);
@@ -467,15 +584,26 @@ const originalResize = bindOriginal(math.resize);
 const originalReshape = bindOriginal(math.reshape);
 const originalDiag = bindOriginal(math.diag);
 const originalKron = bindOriginal(math.kron);
+const originalSetCartesian = bindOriginal(math.setCartesian);
+const originalConcat = bindOriginal(math.concat);
+const originalSubset = bindOriginal(math.subset);
+const originalFlatten = bindOriginal(math.flatten);
 
 math.import(
   {
-    import: () => {
-      throw new Error("Function import is disabled");
-    },
-    createUnit: () => {
-      throw new Error("Function createUnit is disabled");
-    },
+    import: disabledMathFunction("import"),
+    createUnit: disabledMathFunction("createUnit"),
+    config: disabledMathFunction("config"),
+    create: disabledMathFunction("create"),
+    evaluate: disabledMathFunction("evaluate"),
+    parse: disabledMathFunction("parse"),
+    compile: disabledMathFunction("compile"),
+    chain: disabledMathFunction("chain"),
+    resolve: disabledMathFunction("resolve"),
+    simplify: disabledMathFunction("simplify"),
+    derivative: disabledMathFunction("derivative"),
+    rationalize: disabledMathFunction("rationalize"),
+    reviver: disabledMathFunction("reviver"),
     range: (...args: unknown[]) => {
       assertRangeAllowed(args);
       return applyOriginal(originalRange, args);
@@ -515,6 +643,22 @@ math.import(
     kron: (...args: unknown[]) => {
       assertKronAllowed(args);
       return applyOriginal(originalKron, args);
+    },
+    setCartesian: (...args: unknown[]) => {
+      assertSetCartesianAllowed(args);
+      return applyOriginal(originalSetCartesian, args);
+    },
+    concat: (...args: unknown[]) => {
+      assertConcatAllowed(args);
+      return applyOriginal(originalConcat, args);
+    },
+    subset: (...args: unknown[]) => {
+      assertSubsetAllowed(args);
+      return applyOriginal(originalSubset, args);
+    },
+    flatten: (...args: unknown[]) => {
+      assertFlattenAllowed(args);
+      return applyOriginal(originalFlatten, args);
     },
   },
   { override: true },
@@ -674,7 +818,7 @@ async function handleMessage(data: unknown): Promise<void> {
     if (delayMs > 0) {
       await Bun.sleep(delayMs);
     }
-    const raw: unknown = math.evaluate(message.expression);
+    const raw: unknown = originalEvaluate(message.expression);
     postMessage({ id: message.id, ok: true, result: toJsonSafe(raw, 0) });
   } catch (error: unknown) {
     postMessage({ id: message.id, ok: false, error: errorText(error) });

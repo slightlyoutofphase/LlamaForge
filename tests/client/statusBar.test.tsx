@@ -22,15 +22,26 @@ describe("resolveContextDisplay", () => {
     expect(result.total).toBe(8192);
   });
 
-  it("tracks live generation tokens instead of the previous chat snapshot", () => {
+  it("tracks prompt plus predicted tokens during live generation", () => {
     const result = resolveContextDisplay(
       { usedTokens: 10, contextSize: 8192 },
       { promptTokens: 400, totalPredicted: 25, contextSize: 8192 },
       loaded,
       true,
     );
-    expect(result.used).toBe(25);
+    expect(result.used).toBe(425);
     expect(result.total).toBe(8192);
+  });
+
+  it("falls back to contextUsage and generationStats.contextSize while streaming", () => {
+    const result = resolveContextDisplay(
+      { usedTokens: 300, contextSize: 4096 },
+      { totalPredicted: 12, contextSize: 4096 },
+      null,
+      true,
+    );
+    expect(result.used).toBe(312);
+    expect(result.total).toBe(4096);
   });
 
   it("clears to zero used when no chat is measured", () => {

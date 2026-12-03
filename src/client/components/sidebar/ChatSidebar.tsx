@@ -41,9 +41,16 @@ export function ChatSidebar() {
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const createLockRef = useRef(false);
   const deleteLockRef = useRef(false);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { chatId } = useParams({ strict: false });
+
+  useEffect(() => {
+    if (editingId) {
+      renameInputRef.current?.focus();
+    }
+  }, [editingId]);
 
   useEffect(() => {
     const timeoutId = window.setTimeout(() => {
@@ -57,11 +64,18 @@ export function ChatSidebar() {
   const chats = useMemo(() => data?.pages.flat() || [], [data]);
   const chatsById = useMemo(() => new Map(chats.map((chat) => [chat.id, chat])), [chats]);
 
-  const unloadChat = useAppStore((state) => state.unloadChat);
   const unreadChatIds = useAppStore((state) => state.unreadChatIds);
   const clearUnreadChat = useAppStore((state) => state.clearUnreadChat);
   const currentChatId = useAppStore((state) => state.currentChatId);
   const addNotification = useAppStore((state) => state.addNotification);
+
+  /**
+   * Reports whether a chat row represents the currently open conversation via route or store.
+   *
+   * @param id - Chat identifier to check.
+   * @returns `true` when the chat is active and must not be deleted in-place.
+   */
+  const isActiveChat = (id: string): boolean => id === chatId || id === currentChatId;
 
   const createMut = useCreateChat();
   const deleteMut = useDeleteChat();
@@ -127,7 +141,7 @@ export function ChatSidebar() {
   };
 
   /**
-   * Deletes a chat after user confirmation and redirects when the active chat is removed.
+   * Deletes an inactive chat after user confirmation.
    *
    * @param id - Chat identifier to delete.
    * @param e - Mouse event from the delete button.
@@ -137,10 +151,8 @@ export function ChatSidebar() {
     e.preventDefault();
     e.stopPropagation();
     if (deleteLockRef.current || deleteMut.isPending) return;
-    if (id === chatId) return;
+    if (isActiveChat(id)) return;
     if (!confirm("Are you sure you want to delete this chat?")) return;
-
-    const nextChatId = chatId === id ? chats.find((c) => c.id !== id)?.id : undefined;
 
     deleteLockRef.current = true;
     setPendingDeleteId(id);
@@ -148,14 +160,6 @@ export function ChatSidebar() {
       await deleteMut.mutateAsync(id);
       useAppStore.getState().discardPendingChatFrames(id);
       useAppStore.getState().clearUnreadChat(id);
-      if (chatId === id) {
-        unloadChat();
-        if (nextChatId) {
-          navigate({ to: "/chat/$chatId", params: { chatId: nextChatId } });
-        } else {
-          navigate({ to: "/" });
-        }
-      }
     } catch (err: unknown) {
       logError("Failed to delete chat", err);
       addNotification(err instanceof Error ? err.message : "Failed to delete chat.", "error");
@@ -190,7 +194,38 @@ export function ChatSidebar() {
   };
 
   /**
-   * Exports a single chat as JSON.
+   * Exports a chat session as a downloaded JSON file and reports network/server failures.
+   *
+   * @param id - Chat identifier to export.
+   * @returns A promise that resolves once the export download has been triggered or failed.
+   */
+  const exportChatById = async (id: string) => {
+    try {
+      const res = await fetch(`/api/chats/${id}/export`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ format: "json" }),
+      });
+      if (!res.ok) {
+        addNotification(await responseErrorMessage(res, "Failed to export chat."), "error");
+        return;
+      }
+      const content = await res.text();
+      const blob = new Blob([content], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `llama-chat-${id}.json`;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    } catch (err: unknown) {
+      logError("Failed to export chat", err);
+      addNotification(err instanceof Error ? err.message : "Failed to export chat.", "error");
+    }
+  };
+
+  /**
+   * Exports a single chat row as JSON.
    *
    * @param id - Chat identifier to export.
    * @param e - Mouse event from the export button.
@@ -199,23 +234,7 @@ export function ChatSidebar() {
   const handleExport = async (id: string, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    const res = await fetch(`/api/chats/${id}/export`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ format: "json" }),
-    });
-    if (!res.ok) {
-      addNotification(await responseErrorMessage(res, "Failed to export chat."), "error");
-      return;
-    }
-    const content = await res.text();
-    const blob = new Blob([content], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `llama-chat-${id}.json`;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    await exportChatById(id);
   };
 
   /**
@@ -225,23 +244,7 @@ export function ChatSidebar() {
    */
   const handleExportCurrentChat = async () => {
     if (!currentChatId) return;
-    const res = await fetch(`/api/chats/${currentChatId}/export`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ format: "json" }),
-    });
-    if (!res.ok) {
-      addNotification(await responseErrorMessage(res, "Failed to export chat."), "error");
-      return;
-    }
-    const content = await res.text();
-    const blob = new Blob([content], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `llama-chat-${currentChatId}.json`;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    await exportChatById(currentChatId);
   };
 
   const sortedChats = useMemo(() => {
@@ -356,7 +359,7 @@ export function ChatSidebar() {
           <div className="h-full animate-pulse rounded-xl bg-[var(--color-surface)]" />
         ) : null}
         {sortedChats.map((c) => {
-          const isActive = chatId === c.id;
+          const isActive = isActiveChat(c.id);
           const parentChat = c.parentId ? chatsById.get(c.parentId) : undefined;
 
           const row = (
@@ -369,7 +372,9 @@ export function ChatSidebar() {
                   {editingId === c.id ? (
                     <div className="flex items-center gap-1">
                       <input
+                        ref={renameInputRef}
                         type="text"
+                        aria-label="Chat name"
                         value={editValue}
                         onChange={(e) => setEditValue(e.target.value)}
                         className="bg-[var(--color-bg)] border border-[var(--color-accent)] rounded px-1 py-0.5 text-sm w-full outline-none"
@@ -393,6 +398,7 @@ export function ChatSidebar() {
                       </button>
                       <button
                         type="button"
+                        aria-label="Cancel rename"
                         onClick={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
@@ -438,7 +444,7 @@ export function ChatSidebar() {
                   )}
                 </div>
                 {editingId !== c.id && (
-                  <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                  <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
                     <button
                       type="button"
                       onClick={(e) => handleStartRename(c.id, c.name, e)}
@@ -456,9 +462,9 @@ export function ChatSidebar() {
                     <button
                       type="button"
                       onClick={(e) => handleDelete(c.id, e)}
-                      disabled={pendingDeleteId !== null || c.id === chatId}
+                      disabled={pendingDeleteId !== null || isActive}
                       className="p-1.5 hover:bg-red-500/10 rounded-lg text-[var(--color-text-muted)] hover:text-red-400 disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-[var(--color-text-muted)]"
-                      title={c.id === chatId ? "Cannot delete the open chat" : "Delete"}>
+                      title={isActive ? "Cannot delete the open chat" : "Delete"}>
                       <Trash2 size={14} />
                     </button>
                   </div>

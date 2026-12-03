@@ -16,7 +16,7 @@ export function HardwareInfo() {
 
   if (!hardware) return null;
 
-  const ramGb = (hardware.totalRamBytes / 1024 / 1024 / 1024).toFixed(1);
+  const ramGib = (hardware.totalRamBytes / 1024 / 1024 / 1024).toFixed(1);
 
   return (
     <div className="w-64 border-l border-[var(--color-border)] bg-[var(--color-surface)] p-4 hidden lg:flex flex-col">
@@ -42,7 +42,7 @@ export function HardwareInfo() {
             <MemoryStick size={16} className="text-[var(--color-accent)]" />
             <span className="text-sm font-medium">System RAM</span>
           </div>
-          <div className="text-xs font-mono text-[var(--color-text-muted)]">{ramGb} GB Total</div>
+          <div className="text-xs font-mono text-[var(--color-text-muted)]">{ramGib} GiB Total</div>
         </div>
 
         {/* GPUs */}
@@ -62,7 +62,7 @@ export function HardwareInfo() {
                   </div>
                   <div className="text-[10px] uppercase font-mono text-[var(--color-text-muted)] mt-1 flex justify-between">
                     <span>{gpu.backend}</span>
-                    <span>{(gpu.vramBytes / 1024 / 1024 / 1024).toFixed(1)}GB VRAM</span>
+                    <span>{(gpu.vramBytes / 1024 / 1024 / 1024).toFixed(1)} GiB VRAM</span>
                   </div>
                 </div>
               ))}

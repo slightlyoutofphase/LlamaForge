@@ -17,7 +17,12 @@ import { getHardwareInfo } from "./hardwareProbe";
 import { getServerStatus, LoadCancelledError, loadModel, requestUnloadModel } from "./llamaServer";
 import { logAccess, logError, logInfo, logWarn } from "./logger";
 import { populateMetadata, scanModels } from "./modelScanner";
-import { isAllowedMutationOrigin, isAllowedWebSocketOrigin, isMutatingMethod } from "./origin";
+import {
+  isAllowedHostHeader,
+  isAllowedMutationOrigin,
+  isAllowedWebSocketOrigin,
+  isMutatingMethod,
+} from "./origin";
 import { getAppDataDir, getDb } from "./persistence/db";
 import { loadSettings } from "./persistence/settingsRepo";
 import { getUserToolDirectories, listAvailableTools } from "./toolRegistry";
@@ -354,7 +359,23 @@ export type RouterServer = Pick<Server<unknown>, "upgrade">;
  */
 export function createRouter() {
   let cachedModels: { modelsPath: string; models: ModelEntry[] } | null = null;
-  let modelsRefreshPromise: Promise<ModelEntry[]> | null = null;
+  let modelsRefreshState: {
+    modelsPath: string;
+    promise: Promise<ModelEntry[]>;
+    generation: number;
+  } | null = null;
+  let modelsRefreshGeneration = 0;
+
+  /**
+   * Normalizes a configured models root path so cache and in-flight keys match consistently.
+   *
+   * @param modelsPath - Raw models directory path from settings.
+   * @returns Normalized absolute path key.
+   */
+  const normalizeModelsPathKey = (modelsPath: string): string => {
+    const resolved = path.resolve(modelsPath);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
 
   /**
    * Hydrates raw scanned model entries with any metadata already cached in persistence.
@@ -375,6 +396,9 @@ export function createRouter() {
   /**
    * Refreshes the cached model list, optionally populating metadata and default presets.
    *
+   * Scans are tagged with a monotonic generation and keyed by normalized `modelsPath`
+   * so a slow scan from an older directory never overwrites a newer scan's cache.
+   *
    * @param modelsPath - Root models directory to scan.
    * @param withSideEffects - Whether to populate metadata and emit preset updates.
    * @returns Refreshed model list for the configured models directory.
@@ -383,15 +407,19 @@ export function createRouter() {
     modelsPath: string,
     withSideEffects: boolean,
   ): Promise<ModelEntry[]> => {
+    const pathKey = normalizeModelsPathKey(modelsPath);
+    const generation = ++modelsRefreshGeneration;
     const refreshPromise = (async () => {
       const rawModels = await scanModels(modelsPath);
       const models = withSideEffects
         ? await Promise.all(rawModels.map((model) => populateMetadata(model)))
         : await readCachedModelMetadata(rawModels);
 
-      cachedModels = { modelsPath, models };
+      if (generation === modelsRefreshGeneration) {
+        cachedModels = { modelsPath: pathKey, models };
+      }
 
-      if (withSideEffects) {
+      if (withSideEffects && generation === modelsRefreshGeneration) {
         try {
           logInfo("Synchronous model metadata population complete.");
           const { ensureModelDefaultPresets } = await import("./persistence/presetRepo");
@@ -408,11 +436,11 @@ export function createRouter() {
 
     let tracked: Promise<ModelEntry[]>;
     tracked = refreshPromise.finally(() => {
-      if (modelsRefreshPromise === tracked) {
-        modelsRefreshPromise = null;
+      if (modelsRefreshState?.promise === tracked) {
+        modelsRefreshState = null;
       }
     });
-    modelsRefreshPromise = tracked;
+    modelsRefreshState = { modelsPath: pathKey, promise: tracked, generation };
     // Callers await `refreshPromise`. The derived promise still rejects on its
     // own, and without this handler that rejection is unhandled.
     void tracked.catch(() => {});
@@ -431,11 +459,12 @@ export function createRouter() {
     modelsPath: string,
     forceRefresh = false,
   ): Promise<ModelEntry[]> => {
-    if (!forceRefresh && cachedModels?.modelsPath === modelsPath) {
+    const pathKey = normalizeModelsPathKey(modelsPath);
+    if (!forceRefresh && cachedModels?.modelsPath === pathKey) {
       return cachedModels.models;
     }
-    if (!forceRefresh && modelsRefreshPromise) {
-      return modelsRefreshPromise;
+    if (!forceRefresh && modelsRefreshState?.modelsPath === pathKey) {
+      return modelsRefreshState.promise;
     }
     return refreshModels(modelsPath, forceRefresh);
   };
@@ -449,6 +478,9 @@ export function createRouter() {
      * @returns Response to send to the client, or `undefined` when a WebSocket upgrade succeeds.
      */
     async fetch(req: Request, server: RouterServer): Promise<Response | undefined> {
+      if (!isAllowedHostHeader(req)) {
+        return jsonResponse({ error: "Forbidden host." }, 403);
+      }
       const url = new URL(req.url);
       logAccess(`API Request: ${req.method} ${url.pathname}`);
 
@@ -857,11 +889,12 @@ export function createRouter() {
           if (req.method === "DELETE") {
             try {
               const { abortGeneration } = await import("./streamProxy");
+              const { waitForChatGenerationsToSettle } = await import("./generationRegistry");
               abortGeneration(id, "cancelled");
               const { cancelPendingApprovals } = await import("./tools");
               cancelPendingApprovals(id, "cancelled");
-              // Let the aborted turn record its tool result before the chat row disappears.
-              await new Promise((resolve) => setTimeout(resolve, 0));
+              // Wait for any aborted turn's teardown and DB writes to settle before deleting the chat.
+              await waitForChatGenerationsToSettle(id, 5_000);
               await chatRepo.deleteChat(id);
               return jsonResponse({ success: true });
             } catch (err: unknown) {
@@ -1147,8 +1180,8 @@ export function createRouter() {
         }
         if (req.method === "POST" && parts.length === 6 && parts[4] === "tool-approvals") {
           const toolCallId = parts[5] as string;
-          if (!toolCallId) {
-            return badRequest("Tool approval requires a tool call id.");
+          if (!id || !toolCallId) {
+            return badRequest("Tool approval requires both chatId and tool call id.");
           }
           const body = await readJsonObject(req);
           if (body instanceof Response) return body;

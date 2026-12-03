@@ -3,19 +3,17 @@
  * Provides an inline model selector for choosing and loading models.
  */
 
-import { useNavigate } from "@tanstack/react-router";
 import { clsx } from "clsx";
 import { ChevronDown, Cpu, Database, Play, Square } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { modelOptionLabel, presetMenuLabels } from "../shared/presetNames";
 import { loadPresetsForModel, pickLoadPresetForModel } from "../shared/presetScope";
 import { metadataHasToolCalling } from "../shared/templateCapabilities";
-import type { ChatMessage, LoadModelRequest, ModelEntry } from "../shared/types";
-import { planModelLoad } from "./loadRequest";
+import type { ModelEntry } from "../shared/types";
 import { MultimodalGuardModal } from "./components/sidebar/MultimodalGuardModal";
-import { logError } from "./logger";
-import { useCreateChat, useLoadPresets, useSettings } from "./queries";
+import { useLoadPresets, useSettings } from "./queries";
 import { useAppStore } from "./store";
+import { useGuardedModelLoad } from "./useGuardedModelLoad";
 
 /**
  * Evaluates a single model against available presets, defaulting to the optimal
@@ -25,15 +23,15 @@ import { useAppStore } from "./store";
  */
 export function ModelSelector() {
   const models = useAppStore((s) => s.models);
-  const loadModel = useAppStore((s) => s.loadModel);
   const unloadModel = useAppStore((s) => s.unloadModel);
   const serverStatus = useAppStore((s) => s.serverStatus);
   const loadedModel = useAppStore((s) => s.loadedModel);
   const isGenerating = useAppStore((s) => s.isGenerating);
+  const isWaitingForToolApproval = useAppStore((s) => s.isWaitingForToolApproval);
   const { data: loadPresets, isPending: loadPresetsPending } = useLoadPresets();
   const { data: settings } = useSettings();
-  const createChatMut = useCreateChat();
-  const navigate = useNavigate();
+  const { guardModal, isCreatingChat, requestModelLoad, handleStartNewChat, dismissGuardModal } =
+    useGuardedModelLoad();
 
   const [selectedPresets, setSelectedPresets] = useState<Record<string, string>>(() => {
     try {
@@ -47,14 +45,8 @@ export function ModelSelector() {
     localStorage.setItem("lf_selectedLoadPresets", JSON.stringify(selectedPresets));
   }, [selectedPresets]);
 
-  const [guardModal, setGuardModal] = useState<{
-    reason: "vision" | "audio" | "both";
-    messages: ChatMessage[];
-    configToLoad: LoadModelRequest;
-  } | null>(null);
-  const [isCreatingChat, setIsCreatingChat] = useState(false);
-  const createChatLockRef = useRef(false);
   const catalog = models.filter((model) => !model.metadata?.isDraftModel);
+  const unloadDisabled = isGenerating || isWaitingForToolApproval;
 
   /**
    * Validates multimodal compatibility and submits a model-load request when the model can be used safely.
@@ -63,7 +55,7 @@ export function ModelSelector() {
    * @returns A promise that resolves once the guard or load workflow completes.
    */
   const handleLoadGuard = async (model: ModelEntry) => {
-    if (serverStatus !== "idle" || isGenerating) return;
+    if (serverStatus !== "idle" || isGenerating || isWaitingForToolApproval) return;
 
     if (loadPresetsPending || loadPresets === undefined) return;
     const preset = pickLoadPresetForModel(
@@ -73,46 +65,17 @@ export function ModelSelector() {
     );
     if (!preset) return;
 
-    const plan = planModelLoad(model, preset, useAppStore.getState().messages);
-    if (plan.kind === "guard") {
-      setGuardModal({
-        reason: plan.reason,
-        messages: plan.messages,
-        configToLoad: plan.request,
-      });
-      return;
-    }
-
-    const success = await loadModel(plan.request);
-    if (success) {
-      // Just keep them on the registry, the card will show 'ACTIVE'
-    }
+    await requestModelLoad(model, preset);
   };
 
   /**
-   * Creates a replacement chat before switching to a model that cannot handle current attachments.
+   * Unloads the active model when no generation or tool approval is in flight.
    *
-   * @returns A promise that resolves once the replacement chat and guarded load flow complete.
+   * @returns No return value.
    */
-  const handleStartNewChat = async () => {
-    if (isCreatingChat || createChatLockRef.current) return;
-    createChatLockRef.current = true;
-    setIsCreatingChat(true);
-    try {
-      const chat = await createChatMut.mutateAsync({ name: "New Chat (Model Switch)" });
-      if (chat?.id) {
-        navigate({ to: "/chat/$chatId", params: { chatId: chat.id } });
-      }
-      if (guardModal) {
-        loadModel(guardModal.configToLoad);
-      }
-    } catch (error) {
-      logError("New chat creation failed:", error);
-    } finally {
-      createChatLockRef.current = false;
-      setIsCreatingChat(false);
-      setGuardModal(null);
-    }
+  const handleUnload = () => {
+    if (serverStatus !== "running" || unloadDisabled) return;
+    void unloadModel();
   };
 
   return (
@@ -131,8 +94,14 @@ export function ModelSelector() {
             {serverStatus === "running" && (
               <button
                 type="button"
-                onClick={unloadModel}
-                className="flex items-center space-x-2 px-4 py-2 bg-red-900/40 text-red-400 rounded-lg hover:bg-red-900/60 transition-colors text-sm font-medium border border-red-900/50">
+                disabled={unloadDisabled}
+                onClick={handleUnload}
+                title={
+                  unloadDisabled
+                    ? "Stop generation before unloading the active model"
+                    : "Unload active model"
+                }
+                className="flex items-center space-x-2 px-4 py-2 bg-red-900/40 text-red-400 rounded-lg hover:bg-red-900/60 transition-colors text-sm font-medium border border-red-900/50 disabled:opacity-40 disabled:cursor-not-allowed">
                 <Square size={14} fill="currentColor" />
                 <span>Unload Active System</span>
               </button>
@@ -297,7 +266,7 @@ export function ModelSelector() {
       </div>
       {guardModal && (
         <MultimodalGuardModal
-          onClose={() => setGuardModal(null)}
+          onClose={dismissGuardModal}
           onNewChat={handleStartNewChat}
           isNewChatDisabled={isCreatingChat}
           reason={guardModal.reason}

@@ -4,7 +4,11 @@
  */
 
 import { beforeAll, describe, expect, it } from "bun:test";
-import { __parseWindowsWmiVideoControllers, getHardwareInfo } from "../../src/server/hardwareProbe";
+import {
+  __execHardwareCommandForTests,
+  __parseWindowsWmiVideoControllers,
+  getHardwareInfo,
+} from "../../src/server/hardwareProbe";
 import { initDb } from "../../src/server/persistence/db";
 
 describe("hardwareProbe", () => {
@@ -52,5 +56,13 @@ describe("hardwareProbe", () => {
     );
 
     expect(gpus[0]?.vramBytes).toBe(25769803776);
+  });
+
+  it("aborts hung hardware probe subprocesses once the timeout elapses", async () => {
+    const start = Date.now();
+    await expect(
+      __execHardwareCommandForTests([process.execPath, "-e", "setTimeout(() => {}, 10000)"], 150),
+    ).rejects.toThrow("timed out");
+    expect(Date.now() - start).toBeLessThan(3000);
   });
 });

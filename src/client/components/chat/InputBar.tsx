@@ -63,20 +63,6 @@ function revokePreviewUrl(previewUrl: string | null) {
 }
 
 /**
- * Clones a file so the pending attachment list can be safely reused after submission.
- *
- * @param file - File selected from the browser file picker or drag-and-drop area.
- * @returns A new `File` instance containing the original file contents and metadata.
- */
-async function cloneFile(file: File): Promise<File> {
-  const buffer = await file.arrayBuffer();
-  return new File([buffer], file.name, {
-    type: file.type,
-    lastModified: file.lastModified,
-  });
-}
-
-/**
  * Properties for the InputBar component.
  */
 interface InputBarProps {
@@ -121,6 +107,7 @@ export function InputBar({
   const [inputContent, setInputContent] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const filesRef = useRef<PendingAttachment[]>([]);
+  const sendingRef = useRef(false);
 
   useEffect(() => {
     filesRef.current = files;
@@ -137,12 +124,12 @@ export function InputBar({
   useEffect(() => {
     if (conversationId === undefined) return;
     setInputContent("");
-    setFiles((prev) => {
-      for (const file of prev) {
-        revokePreviewUrl(file.previewUrl);
-      }
-      return [];
-    });
+    const previous = filesRef.current;
+    filesRef.current = [];
+    for (const file of previous) {
+      revokePreviewUrl(file.previewUrl);
+    }
+    setFiles([]);
   }, [conversationId]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: we want to trigger this when inputContent changes
@@ -168,19 +155,20 @@ export function InputBar({
     if (oversized.length > 0) {
       useAppStore.getState().setError("Attachments must be 10MB or smaller.");
     }
-    setFiles((prev) => {
-      const remainingSlots = Math.max(0, MAX_COMPOSER_FILES - prev.length);
-      const withinSize = acceptedFiles.filter((file) => file.size <= MAX_COMPOSER_FILE_BYTES);
-      if (withinSize.length > remainingSlots) {
-        useAppStore.getState().setError(`Only ${MAX_COMPOSER_FILES} attachments can be added.`);
-      }
-      const accepted = withinSize.slice(0, remainingSlots).map((file) => ({
-        id: crypto.randomUUID(),
-        file,
-        previewUrl: createPreviewUrl(file),
-      }));
-      return [...prev, ...accepted];
-    });
+    const remainingSlots = Math.max(0, MAX_COMPOSER_FILES - filesRef.current.length);
+    const withinSize = acceptedFiles.filter((file) => file.size <= MAX_COMPOSER_FILE_BYTES);
+    if (withinSize.length > remainingSlots) {
+      useAppStore.getState().setError(`Only ${MAX_COMPOSER_FILES} attachments can be added.`);
+    }
+    const accepted = withinSize.slice(0, remainingSlots).map((file) => ({
+      id: crypto.randomUUID(),
+      file,
+      previewUrl: createPreviewUrl(file),
+    }));
+    if (accepted.length === 0) return;
+    const next = [...filesRef.current, ...accepted];
+    filesRef.current = next;
+    setFiles(next);
   }, []);
 
   const onDropRejected = useCallback(
@@ -212,32 +200,34 @@ export function InputBar({
    * @returns A promise that resolves once the send workflow completes.
    */
   const handleSend = async () => {
-    if (!isActive || historyLocked || isGenerating || isSending) return;
-    if (!inputContent.trim() && files.length === 0) return;
+    if (sendingRef.current || !isActive || historyLocked || isGenerating || isSending) return;
+    if (!inputContent.trim() && filesRef.current.length === 0) return;
 
+    sendingRef.current = true;
     const sentText = inputContent;
-    const pendingFiles = [...files];
+    const pendingFiles = [...filesRef.current];
     const sentIds = new Set(pendingFiles.map((item) => item.id));
-    const filesToSend = await Promise.all(pendingFiles.map(({ file }) => cloneFile(file)));
+    const filesToSend = pendingFiles.map(({ file }) => file);
 
     try {
       await Promise.resolve(onSend(sentText, filesToSend));
     } catch {
       return;
+    } finally {
+      sendingRef.current = false;
     }
 
     setInputContent((current) => (current === sentText ? "" : current));
-    setFiles((currentFiles) => {
-      const kept: PendingAttachment[] = [];
-      for (const item of currentFiles) {
-        if (sentIds.has(item.id)) {
-          revokePreviewUrl(item.previewUrl);
-          continue;
-        }
-        kept.push(item);
+    const kept: PendingAttachment[] = [];
+    for (const item of filesRef.current) {
+      if (sentIds.has(item.id)) {
+        revokePreviewUrl(item.previewUrl);
+        continue;
       }
-      return kept;
-    });
+      kept.push(item);
+    }
+    filesRef.current = kept;
+    setFiles(kept);
   };
 
   /**
@@ -293,17 +283,16 @@ export function InputBar({
               <button
                 type="button"
                 onClick={() => {
-                  setFiles((currentFiles) => {
-                    const nextFiles: PendingAttachment[] = [];
-                    for (const item of currentFiles) {
-                      if (item.id === id) {
-                        revokePreviewUrl(item.previewUrl);
-                        continue;
-                      }
-                      nextFiles.push(item);
+                  const nextFiles: PendingAttachment[] = [];
+                  for (const item of filesRef.current) {
+                    if (item.id === id) {
+                      revokePreviewUrl(item.previewUrl);
+                      continue;
                     }
-                    return nextFiles;
-                  });
+                    nextFiles.push(item);
+                  }
+                  filesRef.current = nextFiles;
+                  setFiles(nextFiles);
                 }}
                 className="text-[var(--color-text-muted)] hover:bg-[var(--color-surface-elevated)] p-0.5 rounded opacity-0 group-hover:opacity-100 transition-opacity">
                 <X size={14} />

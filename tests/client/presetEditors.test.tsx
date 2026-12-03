@@ -853,4 +853,177 @@ describe("Preset Editors Integration", () => {
     fireEvent.click(screen.getByRole("button", { name: /Save Changes/i }));
     expect(screen.getByText("Preset name cannot be empty.")).toBeDefined();
   });
+
+  it("InferencePresetEditor: merges uncommitted JSON schema on save without blurring and hides Mirostat controls when undefined", async () => {
+    queryClient.setQueryData(queryKeys.presetsInference(), [
+      {
+        ...mockInferencePreset,
+        temperature: 0.72,
+        mirostat: undefined,
+      },
+    ]);
+    useUiStore.setState({ rightPanelView: "inferencePreset", activePresetId: "test-inf-id" });
+
+    let putBody:
+      { structuredOutput?: { enabled: boolean; schema: Record<string, unknown> } } | undefined;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = asFetch(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/presets/inference/") && init?.method === "PUT") {
+        putBody = JSON.parse(String(init.body));
+        return new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    const confirmSpy = spyOn(window, "confirm").mockReturnValue(false);
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <InferencePresetEditor />
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByText("Test Inference (Default)")).toBeDefined();
+      expect(screen.queryByLabelText("Tau")).toBeNull();
+      expect(screen.queryByLabelText("Eta")).toBeNull();
+
+      // Unsnapped GGUF temperature (0.72 -> snapped 0.70) must not trigger false dirty confirm on close
+      fireEvent.click(screen.getByRole("button", { name: "Close inference preset editor" }));
+      expect(confirmSpy).not.toHaveBeenCalled();
+
+      // Re-open and test Mirostat 2 visibility + uncommitted schema save
+      act(() => {
+        useUiStore.setState({ rightPanelView: "inferencePreset", activePresetId: "test-inf-id" });
+      });
+      fireEvent.change(screen.getByLabelText("Mirostat Version"), { target: { value: "2" } });
+      expect(screen.getByLabelText("Tau")).toBeDefined();
+      expect(screen.getByLabelText("Eta")).toBeDefined();
+
+      // Reject negative dryBase via shared INFERENCE_PRESET_BOUNDS
+      const dryBase = screen.getByLabelText("Base") as HTMLInputElement;
+      fireEvent.focus(dryBase);
+      fireEvent.change(dryBase, { target: { value: "-5" } });
+      fireEvent.blur(dryBase);
+      expect(dryBase.value).toBe("1.75");
+
+      // Type valid schema into CodeMirror and save immediately WITHOUT blurring
+      fireEvent.click(screen.getByLabelText("Structured Output"));
+      const editorRoot = document.querySelector(".cm-editor");
+      if (!(editorRoot instanceof HTMLElement)) throw new Error("expected the schema editor");
+      const view = EditorView.findFromDOM(editorRoot);
+      if (!view) throw new Error("expected a CodeMirror view");
+      act(() => {
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: '{"type":"object"}' },
+        });
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: /Save Changes/i }));
+      expect(await screen.findByText("Saved.")).toBeDefined();
+      expect(putBody?.structuredOutput).toEqual({
+        enabled: true,
+        schema: { type: "object" },
+      });
+    } finally {
+      confirmSpy.mockRestore();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("LoadPresetEditor: skips specType mutation on readonly presets, preserves collapsed invalid tensorSplit, and allows gpuLayers > 99", async () => {
+    queryClient.setQueryData(queryKeys.presetsLoad(), [
+      {
+        ...mockLoadPreset,
+        id: "readonly-load",
+        name: "Readonly Preset",
+        isReadonly: true,
+        config: { ...mockLoadPreset.config, specType: "draft-mtp" },
+      },
+      {
+        ...mockLoadPreset,
+        id: "editable-load",
+        name: "Editable Preset",
+        isReadonly: false,
+        config: { ...mockLoadPreset.config, gpuLayers: 120 },
+      },
+    ]);
+    useUiStore.setState({ activePresetId: "readonly-load" });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LoadPresetEditor />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByDisplayValue("Readonly Preset")).toBeDefined();
+    expect((screen.getByLabelText("Mode") as HTMLSelectElement).value).toBe("draft-mtp");
+
+    // Switch to editable preset
+    fireEvent.change(screen.getByRole("combobox", { name: "Load preset" }), {
+      target: { value: "editable-load" },
+    });
+    expect(await screen.findByDisplayValue("Editable Preset")).toBeDefined();
+
+    // Supports > 99 GPU layers without clamping to 99
+    const gpuInput = screen.getByLabelText(/GPU Layers/i) as HTMLInputElement;
+    expect(gpuInput.value).toBe("120");
+    fireEvent.focus(gpuInput);
+    fireEvent.change(gpuInput, { target: { value: "160" } });
+    fireEvent.blur(gpuInput);
+    expect(gpuInput.value).toBe("160");
+
+    // Open Advanced accordion, enter invalid tensor split, blur, then collapse accordion -> Save must remain blocked
+    const advButton = screen.getByRole("button", { name: /Advanced/i });
+    fireEvent.click(advButton);
+    const tensorInput = screen.getByLabelText(/Tensor Split/i) as HTMLInputElement;
+    fireEvent.focus(tensorInput);
+    fireEvent.change(tensorInput, { target: { value: "3,,1" } });
+    fireEvent.blur(tensorInput);
+    fireEvent.click(advButton);
+
+    fireEvent.click(screen.getByRole("button", { name: /Save Changes/i }));
+    expect(await screen.findByText("Fix the highlighted field before saving.")).toBeDefined();
+  });
+
+  it("SystemPresetEditor: confirms unsaved edits before creating a new preset and stays put on create failure", async () => {
+    useUiStore.setState({ rightPanelView: "systemPreset", activePresetId: "test-sys-id" });
+    const confirmSpy = spyOn(window, "confirm").mockReturnValue(false);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = asFetch(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/presets/system") && init?.method === "POST") {
+        return new Response(JSON.stringify({ error: "Create denied" }), {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <SystemPresetEditor />
+        </QueryClientProvider>,
+      );
+
+      const name = (await screen.findByLabelText("Preset Name")) as HTMLInputElement;
+      fireEvent.change(name, { target: { value: "Dirty Name" } });
+      fireEvent.click(screen.getByTitle("Create New"));
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(useUiStore.getState().activePresetId).toBe("test-sys-id");
+
+      confirmSpy.mockReturnValue(true);
+      fireEvent.click(screen.getByTitle("Create New"));
+      expect(await screen.findByText("Create denied")).toBeDefined();
+      expect(useUiStore.getState().activePresetId).toBe("test-sys-id");
+    } finally {
+      confirmSpy.mockRestore();
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

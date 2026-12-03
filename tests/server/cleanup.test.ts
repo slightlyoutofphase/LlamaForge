@@ -116,4 +116,25 @@ describe("cleanupOrphanedAttachments", () => {
 
     await expect(fs.access(chatDir)).rejects.toThrow();
   });
+
+  it("skips chats protected by an in-flight import and respects minAgeMs grace period", async () => {
+    const { protectChatFromCleanup } = await import("../../src/server/persistence/cleanup");
+    const chatDir = path.join(rootDir, "importing-chat");
+    const msgDir = path.join(chatDir, "msg-1");
+    await fs.mkdir(msgDir, { recursive: true });
+    const importingFile = path.join(msgDir, "fresh.bin");
+    await Bun.write(importingFile, "pending-db-row");
+
+    const release = protectChatFromCleanup("importing-chat");
+    try {
+      await cleanupOrphanedAttachments({ minAgeMs: 0 });
+      expect(await Bun.file(importingFile).exists()).toBe(true);
+    } finally {
+      release();
+    }
+
+    // Even after releasing, minAgeMs grace period preserves brand-new files.
+    await cleanupOrphanedAttachments({ minAgeMs: 60_000 });
+    expect(await Bun.file(importingFile).exists()).toBe(true);
+  });
 });

@@ -15,15 +15,17 @@ import { useAppStore } from "../store";
  * @returns Human-readable GiB label.
  */
 function formatGib(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0.0 GB";
-  return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0.0 GiB";
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GiB`;
 }
 
 /**
  * Resolves the context occupancy that should be shown in the status bar.
  *
- * Live generation stats take precedence so the meter tracks tokens as they
- * stream; otherwise the last measured occupancy for the active chat is used.
+ * During generation, total context occupancy is the prompt token base plus
+ * newly predicted tokens (falling back to the last measured conversation
+ * occupancy when prompt tokens have not arrived yet). When idle, the last
+ * measured occupancy for the active chat is shown.
  *
  * @param contextUsage - Backend occupancy for the selected conversation.
  * @param generationStats - Live or last-completed generation counters.
@@ -41,10 +43,18 @@ export function resolveContextDisplay(
   loadedConfig: ModelLoadConfig | null,
   isGenerating: boolean,
 ): { used: number; total: number | null } {
-  const total = loadedConfig?.contextSize ?? null;
+  const total =
+    loadedConfig?.contextSize ??
+    (generationStats?.contextSize && generationStats.contextSize > 0
+      ? generationStats.contextSize
+      : null);
   if (isGenerating) {
+    const promptBase =
+      generationStats?.promptTokens && generationStats.promptTokens > 0
+        ? generationStats.promptTokens
+        : (contextUsage?.usedTokens ?? 0);
     return {
-      used: generationStats?.totalPredicted ?? 0,
+      used: promptBase + (generationStats?.totalPredicted ?? 0),
       total,
     };
   }

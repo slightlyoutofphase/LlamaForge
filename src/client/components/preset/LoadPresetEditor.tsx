@@ -14,8 +14,6 @@ import {
   createDefaultLoadConfig,
   DEFAULT_VIDEO_FPS,
   isSpecializedDraftSpecType,
-  MAX_VIDEO_FPS,
-  MIN_VIDEO_FPS,
 } from "../../../shared/defaults";
 import {
   applyImageTokenBatchFloor,
@@ -24,6 +22,7 @@ import {
   IMAGE_MAX_TOKEN_OPTIONS,
   minUbatchForImageTokens,
 } from "../../../shared/imageTokens";
+import { LOAD_PRESET_BOUNDS } from "../../../shared/presetBounds";
 import {
   allocateUniqueName,
   duplicatePresetName,
@@ -58,6 +57,9 @@ import { useAppStore } from "../../store";
 import { useUiStore } from "../../uiStore";
 import { useResolvedTheme } from "../../useResolvedTheme";
 import { HardwareOptimizationModal } from "./HardwareOptimizationModal";
+
+/** Stable CodeMirror extension list for the Jinja chat template editor. */
+const MARKDOWN_EXTENSIONS = [markdown()];
 
 function detectThinkingTagOverride(architecture?: string) {
   return detectThinkingConfig(architecture);
@@ -241,12 +243,15 @@ function Accordion({
     <div className="border border-[var(--color-border)] rounded-md overflow-hidden bg-[var(--color-bg)]">
       <button
         type="button"
+        aria-expanded={isOpen}
         onClick={() => setIsOpen(!isOpen)}
         className="w-full flex items-center justify-between p-2 text-sm font-semibold bg-[var(--color-surface-elevated)] hover:bg-[var(--color-border)]">
         {title}
         {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
       </button>
-      {isOpen && <div className="p-3 space-y-3">{children}</div>}
+      <div className={isOpen ? "p-3 space-y-3" : "hidden"} hidden={!isOpen}>
+        {children}
+      </div>
     </div>
   );
 }
@@ -292,7 +297,7 @@ export function LoadPresetEditor() {
 
   useEffect(() => {
     const config = localState?.config;
-    if (!config || models.length === 0) return;
+    if (!config || localState?.isReadonly || models.length === 0) return;
     const matching = models.find(
       (m) => m.primaryPath === config.modelPath || m.primaryPath === localState.modelPath,
     );
@@ -303,7 +308,7 @@ export function LoadPresetEditor() {
     setLocalState((prev) =>
       prev?.config ? { ...prev, config: { ...prev.config, specType: "off" } } : prev,
     );
-  }, [localState?.config, localState?.modelPath, models]);
+  }, [localState?.config, localState?.isReadonly, localState?.modelPath, models]);
 
   const templateCapabilities = useMemo(() => {
     const matching = models.find(
@@ -381,16 +386,26 @@ export function LoadPresetEditor() {
     setShowOptimization(false);
   };
 
+  const isDirty = presetDraftIsDirty(localState, activePreset) || !fieldValid;
+  const isMutating = createMut.isPending || updateMut.isPending || deleteMut.isPending;
+
   /**
    * Persists the currently edited load preset.
    *
    * @returns No return value.
    */
   const handleSave = () => {
-    if (!localState.id) return;
+    if (!localState.id || isMutating) return;
     if (!fieldValid) {
       setSaveError(true);
       setSaveMessage("Fix the highlighted field before saving.");
+      return;
+    }
+    const specNMin = localState.config?.specDraftNMin ?? 0;
+    const specNMax = localState.config?.specDraftNMax ?? 8;
+    if (specNMin > specNMax) {
+      setSaveError(true);
+      setSaveMessage("Min draft tokens cannot exceed max draft tokens.");
       return;
     }
     const name = allocateUniqueName(
@@ -428,7 +443,7 @@ export function LoadPresetEditor() {
    * @returns No return value.
    */
   const requestPresetChange = (nextId: string | null) => {
-    if (!confirmDiscardUnsaved(presetDraftIsDirty(localState, activePreset) || !fieldValid)) {
+    if (!confirmDiscardUnsaved(isDirty)) {
       return;
     }
     setSaveMessage(null);
@@ -458,7 +473,7 @@ export function LoadPresetEditor() {
    * @returns No return value.
    */
   const handleDuplicate = () => {
-    if (!localState) return;
+    if (!localState || isMutating) return;
     const newPreset: LoadPreset = {
       ...(localState as LoadPreset),
       id: crypto.randomUUID(),
@@ -471,8 +486,17 @@ export function LoadPresetEditor() {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
-    createMut.mutate(newPreset);
-    setRightPanelView("loadPreset", newPreset.id);
+    createMut.mutate(newPreset, {
+      onSuccess: () => {
+        setSaveError(false);
+        setSaveMessage(null);
+        setRightPanelView("loadPreset", newPreset.id);
+      },
+      onError: (error: unknown) => {
+        setSaveError(true);
+        setSaveMessage(error instanceof Error ? error.message : "Duplicate failed.");
+      },
+    });
   };
 
   /**
@@ -481,6 +505,7 @@ export function LoadPresetEditor() {
    * @returns No return value.
    */
   const handleNew = () => {
+    if (isMutating || !confirmDiscardUnsaved(isDirty)) return;
     const newPreset: LoadPreset = {
       id: crypto.randomUUID(),
       name: allocateUniqueName(
@@ -494,8 +519,17 @@ export function LoadPresetEditor() {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
-    createMut.mutate(newPreset);
-    setRightPanelView("loadPreset", newPreset.id);
+    createMut.mutate(newPreset, {
+      onSuccess: () => {
+        setSaveError(false);
+        setSaveMessage(null);
+        setRightPanelView("loadPreset", newPreset.id);
+      },
+      onError: (error: unknown) => {
+        setSaveError(true);
+        setSaveMessage(error instanceof Error ? error.message : "Create failed.");
+      },
+    });
   };
 
   /**
@@ -504,19 +538,20 @@ export function LoadPresetEditor() {
    * @returns No return value.
    */
   const handleDelete = () => {
-    if (!localState.id || localState.isReadonly) return;
+    if (!localState.id || localState.isReadonly || isMutating) return;
     if (!window.confirm(`Delete preset "${localState.name || "this preset"}"?`)) return;
+    const nextId = presets?.find((p) => p.id !== localState.id)?.id;
     deleteMut.mutate(localState.id, {
       onSuccess: () => {
         setSaveError(false);
         setSaveMessage("Deleted.");
+        setRightPanelView("loadPreset", nextId);
       },
       onError: (error: unknown) => {
         setSaveError(true);
         setSaveMessage(error instanceof Error ? error.message : "Delete failed.");
       },
     });
-    setRightPanelView("loadPreset", presets?.find((p) => p.id !== localState.id)?.id);
   };
 
   const config = localState.config;
@@ -546,14 +581,16 @@ export function LoadPresetEditor() {
             <button
               type="button"
               onClick={handleNew}
-              className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors"
+              disabled={isMutating}
+              className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors disabled:opacity-50"
               title="Create New">
               <Plus size={16} />
             </button>
             <button
               type="button"
               onClick={handleDuplicate}
-              className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors"
+              disabled={isMutating}
+              className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors disabled:opacity-50"
               title="Duplicate">
               <Copy size={16} />
             </button>
@@ -561,13 +598,15 @@ export function LoadPresetEditor() {
               <button
                 type="button"
                 onClick={handleDelete}
-                className="p-1 hover:bg-red-900/30 text-red-400 rounded-md transition-colors"
+                disabled={isMutating}
+                className="p-1 hover:bg-red-900/30 text-red-400 rounded-md transition-colors disabled:opacity-50"
                 title="Delete">
                 <Trash2 size={16} />
               </button>
             )}
             <button
               type="button"
+              aria-label="Close load preset editor"
               onClick={() => requestPresetChange(null)}
               className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors">
               <X size={18} />
@@ -655,8 +694,13 @@ export function LoadPresetEditor() {
         <button
           type="button"
           onClick={() => setShowOptimization(true)}
+          title={
+            !config.modelPath?.trim()
+              ? "Enter a primary GGUF model path before optimizing"
+              : undefined
+          }
           className="w-full flex items-center justify-center gap-2 p-2 border border-[var(--color-accent)] text-[var(--color-accent)] rounded-lg hover:bg-[var(--color-surface-elevated)] transition-all text-sm font-medium disabled:opacity-50"
-          disabled={isReadonly}>
+          disabled={isReadonly || !config.modelPath?.trim()}>
           <Zap size={16} /> Optimize for my hardware
         </button>
 
@@ -671,22 +715,34 @@ export function LoadPresetEditor() {
         <Accordion title="Core Limits" defaultOpen>
           <div className="space-y-1">
             <label htmlFor="gpuLayers" className="text-xs font-medium flex justify-between">
-              <span>GPU Layers</span>
+              <span>GPU Layers (-1 = all)</span>
               <span className="text-[var(--color-text-muted)] font-mono">
                 {(config.gpuLayers ?? -1) < 0 ? "all" : config.gpuLayers}
               </span>
             </label>
-            <input
-              id="gpuLayers"
-              type="range"
-              min="-1"
-              max="99"
-              step="1"
-              value={config.gpuLayers ?? -1}
-              onChange={(e) => updateConfigField("gpuLayers", parseInt(e.target.value, 10))}
-              disabled={isReadonly}
-              className="w-full"
-            />
+            <div className="flex items-center gap-2">
+              <input
+                aria-label="Offload layers slider"
+                type="range"
+                min={LOAD_PRESET_BOUNDS.gpuLayers.min}
+                max={Math.max(128, config.gpuLayers ?? 0)}
+                step="1"
+                value={config.gpuLayers ?? -1}
+                onChange={(e) => updateConfigField("gpuLayers", parseInt(e.target.value, 10))}
+                disabled={isReadonly}
+                className="flex-1"
+              />
+              <NumberDraftInput
+                id="gpuLayers"
+                integer
+                min={LOAD_PRESET_BOUNDS.gpuLayers.min}
+                max={LOAD_PRESET_BOUNDS.gpuLayers.max}
+                value={config.gpuLayers ?? -1}
+                onCommit={(value) => updateConfigField("gpuLayers", value ?? -1)}
+                disabled={isReadonly}
+                className="w-20 bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-2 py-1 outline-none font-mono text-xs text-right"
+              />
+            </div>
           </div>
           <div className="space-y-1">
             <label htmlFor="ctxSize" className="text-xs font-medium flex justify-between">
@@ -695,7 +751,8 @@ export function LoadPresetEditor() {
             <NumberDraftInput
               id="ctxSize"
               integer
-              min={512}
+              min={LOAD_PRESET_BOUNDS.contextSize.min}
+              max={LOAD_PRESET_BOUNDS.contextSize.max}
               value={config.contextSize ?? 4096}
               onCommit={(value) => updateConfigField("contextSize", value ?? 4096)}
               disabled={isReadonly}
@@ -768,8 +825,11 @@ export function LoadPresetEditor() {
             <NumberDraftInput
               id="imageMinTokens"
               integer
-              min={1}
-              max={config.imageMaxTokens ?? DEFAULT_IMAGE_MAX_TOKENS}
+              min={LOAD_PRESET_BOUNDS.imageMinTokens.min}
+              max={Math.min(
+                LOAD_PRESET_BOUNDS.imageMinTokens.max,
+                config.imageMaxTokens ?? DEFAULT_IMAGE_MAX_TOKENS,
+              )}
               value={config.imageMinTokens ?? DEFAULT_IMAGE_MIN_TOKENS}
               onCommit={(value) => {
                 const maxBudget = config.imageMaxTokens ?? DEFAULT_IMAGE_MAX_TOKENS;
@@ -788,8 +848,8 @@ export function LoadPresetEditor() {
             </label>
             <NumberDraftInput
               id="videoFps"
-              min={MIN_VIDEO_FPS}
-              max={MAX_VIDEO_FPS}
+              min={LOAD_PRESET_BOUNDS.videoFps.min}
+              max={LOAD_PRESET_BOUNDS.videoFps.max}
               value={config.videoFps ?? DEFAULT_VIDEO_FPS}
               onCommit={(value) =>
                 updateConfigField("videoFps", clampVideoFps(value ?? DEFAULT_VIDEO_FPS))
@@ -810,7 +870,8 @@ export function LoadPresetEditor() {
             <NumberDraftInput
               id="threads"
               integer
-              min={-1}
+              min={LOAD_PRESET_BOUNDS.threads.min}
+              max={LOAD_PRESET_BOUNDS.threads.max}
               value={config.threads ?? -1}
               onCommit={(value) => updateConfigField("threads", value ?? -1)}
               disabled={isReadonly}
@@ -824,7 +885,8 @@ export function LoadPresetEditor() {
             <NumberDraftInput
               id="threadsBatch"
               integer
-              min={-1}
+              min={LOAD_PRESET_BOUNDS.threadsBatch.min}
+              max={LOAD_PRESET_BOUNDS.threadsBatch.max}
               value={config.threadsBatch ?? config.threads ?? -1}
               onCommit={(value) => updateConfigField("threadsBatch", value ?? -1)}
               disabled={isReadonly}
@@ -841,7 +903,8 @@ export function LoadPresetEditor() {
             <NumberDraftInput
               id="batchSize"
               integer
-              min={1}
+              min={LOAD_PRESET_BOUNDS.batchSize.min}
+              max={LOAD_PRESET_BOUNDS.batchSize.max}
               value={config.batchSize ?? 2048}
               onCommit={(value) => updateConfigField("batchSize", value ?? 2048)}
               disabled={isReadonly}
@@ -853,7 +916,8 @@ export function LoadPresetEditor() {
             <NumberDraftInput
               id="microBatchSize"
               integer
-              min={1}
+              min={LOAD_PRESET_BOUNDS.microBatchSize.min}
+              max={LOAD_PRESET_BOUNDS.microBatchSize.max}
               value={config.microBatchSize ?? 512}
               onCommit={(value) => updateConfigField("microBatchSize", value ?? 512)}
               disabled={isReadonly}
@@ -947,7 +1011,8 @@ export function LoadPresetEditor() {
             <NumberDraftInput
               id="cacheReuse"
               integer
-              min={0}
+              min={LOAD_PRESET_BOUNDS.cacheReuse.min}
+              max={LOAD_PRESET_BOUNDS.cacheReuse.max}
               value={config.cacheReuse ?? 0}
               onCommit={(value) => updateConfigField("cacheReuse", value ?? 0)}
               disabled={isReadonly}
@@ -960,7 +1025,8 @@ export function LoadPresetEditor() {
             <NumberDraftInput
               id="contextCheckpoints"
               integer
-              min={0}
+              min={LOAD_PRESET_BOUNDS.contextCheckpoints.min}
+              max={LOAD_PRESET_BOUNDS.contextCheckpoints.max}
               value={config.contextCheckpoints ?? 32}
               onCommit={(value) => updateConfigField("contextCheckpoints", value ?? 32)}
               disabled={isReadonly}
@@ -1042,7 +1108,8 @@ export function LoadPresetEditor() {
             </label>
             <NumberDraftInput
               id="ropeFreqBase"
-              min={0}
+              min={LOAD_PRESET_BOUNDS.ropeFreqBase.min}
+              max={LOAD_PRESET_BOUNDS.ropeFreqBase.max}
               value={config.ropeFreqBase || 0}
               onCommit={(value) => updateConfigField("ropeFreqBase", value ?? 0)}
               disabled={isReadonly}
@@ -1053,7 +1120,8 @@ export function LoadPresetEditor() {
             </label>
             <NumberDraftInput
               id="ropeFreqScale"
-              min={0}
+              min={LOAD_PRESET_BOUNDS.ropeFreqScale.min}
+              max={LOAD_PRESET_BOUNDS.ropeFreqScale.max}
               value={config.ropeFreqScale ?? 0}
               onCommit={(value) => updateConfigField("ropeFreqScale", value ?? 0)}
               disabled={isReadonly}
@@ -1176,9 +1244,21 @@ export function LoadPresetEditor() {
                       max="16"
                       step="1"
                       value={config.specDraftNMax ?? 8}
-                      onChange={(e) =>
-                        updateConfigField("specDraftNMax", parseInt(e.target.value, 10))
-                      }
+                      onChange={(e) => {
+                        const nextMax = parseInt(e.target.value, 10);
+                        setLocalState((prev) => {
+                          if (!prev?.config) return prev;
+                          const nextMin = Math.min(prev.config.specDraftNMin ?? 0, nextMax);
+                          return {
+                            ...prev,
+                            config: {
+                              ...prev.config,
+                              specDraftNMax: nextMax,
+                              specDraftNMin: nextMin,
+                            },
+                          };
+                        });
+                      }}
                       disabled={isReadonly || currentType === "off"}
                       className="w-full"
                     />
@@ -1197,12 +1277,16 @@ export function LoadPresetEditor() {
                       id="specDraftNMin"
                       type="range"
                       min="0"
-                      max="16"
+                      max={config.specDraftNMax ?? 8}
                       step="1"
-                      value={config.specDraftNMin ?? 0}
-                      onChange={(e) =>
-                        updateConfigField("specDraftNMin", parseInt(e.target.value, 10))
-                      }
+                      value={Math.min(config.specDraftNMin ?? 0, config.specDraftNMax ?? 8)}
+                      onChange={(e) => {
+                        const maxVal = config.specDraftNMax ?? 8;
+                        updateConfigField(
+                          "specDraftNMin",
+                          Math.min(parseInt(e.target.value, 10), maxVal),
+                        );
+                      }}
                       disabled={isReadonly || currentType === "off"}
                       className="w-full"
                     />
@@ -1288,7 +1372,8 @@ export function LoadPresetEditor() {
             <NumberDraftInput
               id="mainGpu"
               integer
-              min={0}
+              min={LOAD_PRESET_BOUNDS.mainGpu.min}
+              max={LOAD_PRESET_BOUNDS.mainGpu.max}
               allowEmpty
               value={config.mainGpu}
               onCommit={(value) => updateConfigField("mainGpu", value)}
@@ -1300,6 +1385,7 @@ export function LoadPresetEditor() {
               Tensor Split (comma-separated)
             </label>
             <ParsedTextDraftInput
+              key={localState.id}
               id="tensorSplit"
               committedText={formatTensorSplit(config.tensorSplit)}
               parse={parseTensorSplit}
@@ -1315,7 +1401,8 @@ export function LoadPresetEditor() {
             <NumberDraftInput
               id="logLevel"
               integer
-              min={0}
+              min={LOAD_PRESET_BOUNDS.logLevel.min}
+              max={LOAD_PRESET_BOUNDS.logLevel.max}
               value={config.logLevel ?? 3}
               onCommit={(value) => updateConfigField("logLevel", value ?? 3)}
               disabled={isReadonly}
@@ -1327,6 +1414,8 @@ export function LoadPresetEditor() {
             <NumberDraftInput
               id="seedOverride"
               integer
+              min={LOAD_PRESET_BOUNDS.seedOverride.min}
+              max={LOAD_PRESET_BOUNDS.seedOverride.max}
               value={config.seedOverride ?? -1}
               onCommit={(value) => updateConfigField("seedOverride", value ?? -1)}
               disabled={isReadonly}
@@ -1349,7 +1438,7 @@ export function LoadPresetEditor() {
           <div className="border border-[var(--color-border)] rounded-md overflow-hidden min-h-[120px]">
             <CodeMirror
               value={displayTemplate}
-              extensions={[markdown()]}
+              extensions={MARKDOWN_EXTENSIONS}
               theme={codeMirrorTheme}
               readOnly={!!isReadonly}
               onChange={(val) => updatePresetField("chatTemplateOverride", val)}
@@ -1499,7 +1588,7 @@ export function LoadPresetEditor() {
         <button
           type="button"
           onClick={handleSave}
-          disabled={isReadonly}
+          disabled={isReadonly || isMutating}
           className="flex-1 flex items-center justify-center gap-2 bg-[var(--color-accent)] text-white p-2 rounded-lg hover:shadow-md active:scale-95 active:shadow-none transition-all disabled:opacity-50">
           <Save size={16} /> Save Changes
         </button>

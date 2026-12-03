@@ -54,4 +54,21 @@ describe("MultimodalGuardModal", () => {
       (screen.getByRole("button", { name: /start new chat/i }) as HTMLButtonElement).disabled,
     ).toBe(true);
   });
+
+  it("exposes dialog semantics and closes when Escape is pressed", () => {
+    const onClose = mock();
+    render(
+      <MultimodalGuardModal
+        reason="audio"
+        incompatibleMessages={[{ id: "m1", position: 0 }]}
+        onClose={onClose}
+        onNewChat={() => {}}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

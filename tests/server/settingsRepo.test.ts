@@ -60,4 +60,12 @@ describe("settingsRepo", () => {
       }),
     ).rejects.toThrow("llamaPortRangeMin");
   });
+
+  it("rejects out-of-range fontSize and invalid accentColor aligned with normalization", async () => {
+    await expect(saveSettings({ fontSize: 4 })).rejects.toThrow("fontSize");
+    await expect(saveSettings({ accentColor: "not-a-hex" })).rejects.toThrow("accentColor");
+    await expect(saveSettings({ includeVideoAudio: "yes" as any })).rejects.toThrow(
+      "includeVideoAudio",
+    );
+  });
 });

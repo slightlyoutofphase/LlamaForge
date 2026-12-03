@@ -188,4 +188,64 @@ describe("autoname", () => {
       statusSpy.mockRestore();
     }
   });
+
+  it("does not overwrite a manual user rename or use raw unclosed thinking prose as the title", async () => {
+    const chat = await createChat("New Chat");
+    await addMessage({
+      id: "u1",
+      chatId: chat.id,
+      role: "user",
+      content: "Explain Rust lifetimes",
+      rawContent: "Explain Rust lifetimes",
+      position: 0,
+      createdAt: Date.now(),
+    });
+    await addMessage({
+      id: "a1",
+      chatId: chat.id,
+      role: "assistant",
+      content: "Lifetimes ensure references remain valid.",
+      rawContent: "Lifetimes ensure references remain valid.",
+      position: 1,
+      createdAt: Date.now(),
+    });
+
+    const statusSpy = spyOn(llamaServer, "getServerStatus").mockReturnValue({
+      status: "running",
+      port: 8080,
+      config: null,
+    });
+    const originalFetch = globalThis.fetch;
+    try {
+      // Case 1: unclosed thinking block with no visible text leaves chat as "New Chat".
+      globalThis.fetch = asFetch(
+        async () =>
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: "<think>Still thinking about a title..." } }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      );
+      await triggerAutoname(chat.id);
+      expect((await getChat(chat.id))?.name).toBe("New Chat");
+
+      // Case 2: manual rename while fetch is in flight is preserved.
+      const { updateChat } = await import("../../src/server/persistence/chatRepo");
+      globalThis.fetch = asFetch(async () => {
+        await updateChat(chat.id, { name: "My Custom Title" });
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: "Rust Lifetimes Overview" } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      });
+      await triggerAutoname(chat.id);
+      expect((await getChat(chat.id))?.name).toBe("My Custom Title");
+    } finally {
+      globalThis.fetch = originalFetch;
+      statusSpy.mockRestore();
+    }
+  });
 });

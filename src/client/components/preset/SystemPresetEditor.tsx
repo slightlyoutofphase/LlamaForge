@@ -32,6 +32,9 @@ import { useAppStore } from "../../store";
 import { useUiStore } from "../../uiStore";
 import { useResolvedTheme } from "../../useResolvedTheme";
 
+/** Stable CodeMirror extension list for the system prompt Markdown editor. */
+const MARKDOWN_EXTENSIONS = [markdown()];
+
 /**
  * Component for managing and editing system prompt presets.
  * Displays a searchable list of presets and a large Markdown editor.
@@ -68,6 +71,10 @@ export function SystemPresetEditor() {
     }
     setLocalState((prev) => resolvePresetEditorState(prev, activePreset, pendingSavedJson));
   }, [activePreset]);
+
+  const isDirty = presetDraftIsDirty(localState, activePreset);
+  const isMutating =
+    createMut.isPending || updateMut.isPending || deleteMut.isPending || updateChatMut.isPending;
 
   /**
    * Updates a single system preset field within local editor state.
@@ -121,7 +128,7 @@ export function SystemPresetEditor() {
    * @returns No return value.
    */
   const handleSave = () => {
-    if (!localState?.id) return;
+    if (!localState?.id || isMutating) return;
     const nameError = validatePresetName(localState.name ?? "");
     if (nameError) {
       setSaveError(true);
@@ -158,7 +165,7 @@ export function SystemPresetEditor() {
    * @returns No return value.
    */
   const requestPresetChange = (nextId: string, close = false) => {
-    if (!confirmDiscardUnsaved(presetDraftIsDirty(localState, activePreset))) return;
+    if (!confirmDiscardUnsaved(isDirty)) return;
     setSaveMessage(null);
     if (close) {
       setRightPanelView("settings");
@@ -173,7 +180,7 @@ export function SystemPresetEditor() {
    * @returns No return value.
    */
   const handleDuplicate = () => {
-    if (!localState) return;
+    if (!localState || isMutating) return;
     const newPreset: SystemPromptPreset = {
       ...(localState as SystemPromptPreset),
       id: crypto.randomUUID(),
@@ -184,8 +191,17 @@ export function SystemPresetEditor() {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
-    createMut.mutate(newPreset);
-    setRightPanelView("systemPreset", newPreset.id);
+    createMut.mutate(newPreset, {
+      onSuccess: () => {
+        setSaveError(false);
+        setSaveMessage(null);
+        setRightPanelView("systemPreset", newPreset.id);
+      },
+      onError: (error: unknown) => {
+        setSaveError(true);
+        setSaveMessage(error instanceof Error ? error.message : "Duplicate failed.");
+      },
+    });
   };
 
   /**
@@ -194,6 +210,7 @@ export function SystemPresetEditor() {
    * @returns No return value.
    */
   const handleNew = () => {
+    if (isMutating || !confirmDiscardUnsaved(isDirty)) return;
     const newPreset: SystemPromptPreset = {
       id: crypto.randomUUID(),
       name: allocateUniqueName(
@@ -204,8 +221,17 @@ export function SystemPresetEditor() {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
-    createMut.mutate(newPreset);
-    setRightPanelView("systemPreset", newPreset.id);
+    createMut.mutate(newPreset, {
+      onSuccess: () => {
+        setSaveError(false);
+        setSaveMessage(null);
+        setRightPanelView("systemPreset", newPreset.id);
+      },
+      onError: (error: unknown) => {
+        setSaveError(true);
+        setSaveMessage(error instanceof Error ? error.message : "Create failed.");
+      },
+    });
   };
 
   const systemLabels = presetMenuLabels(
@@ -222,19 +248,20 @@ export function SystemPresetEditor() {
    * @returns No return value.
    */
   const handleDelete = () => {
-    if (!localState?.id) return;
+    if (!localState?.id || isMutating) return;
     if (!window.confirm(`Delete preset "${localState.name || "this preset"}"?`)) return;
+    const nextId = presets?.find((p) => p.id !== localState.id)?.id ?? "";
     deleteMut.mutate(localState.id, {
       onSuccess: () => {
         setSaveError(false);
         setSaveMessage("Deleted.");
+        setRightPanelView("systemPreset", nextId);
       },
       onError: (error: unknown) => {
         setSaveError(true);
         setSaveMessage(error instanceof Error ? error.message : "Delete failed.");
       },
     });
-    setRightPanelView("systemPreset", presets?.find((p) => p.id !== localState.id)?.id ?? "");
   };
 
   return (
@@ -260,26 +287,30 @@ export function SystemPresetEditor() {
           <button
             type="button"
             onClick={handleNew}
-            className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors"
+            disabled={isMutating}
+            className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors disabled:opacity-50"
             title="Create New">
             <Plus size={16} />
           </button>
           <button
             type="button"
             onClick={handleDuplicate}
-            className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors"
+            disabled={!localState || isMutating}
+            className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors disabled:opacity-50"
             title="Duplicate">
             <Copy size={16} />
           </button>
           <button
             type="button"
             onClick={handleDelete}
-            className="p-1 hover:bg-red-900/30 text-red-400 rounded-md transition-colors"
+            disabled={!localState || isMutating}
+            className="p-1 hover:bg-red-900/30 text-red-400 rounded-md transition-colors disabled:opacity-50"
             title="Delete">
             <Trash2 size={16} />
           </button>
           <button
             type="button"
+            aria-label="Close system preset editor"
             onClick={() => requestPresetChange("", true)}
             className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors">
             <X size={18} />
@@ -317,7 +348,7 @@ export function SystemPresetEditor() {
               <CodeMirror
                 id="systemPromptInput"
                 value={localState.content || ""}
-                extensions={[markdown()]}
+                extensions={MARKDOWN_EXTENSIONS}
                 theme={codeMirrorTheme}
                 onChange={(val) => updateField("content", val)}
                 className="text-sm flex-1 h-full"
@@ -334,15 +365,15 @@ export function SystemPresetEditor() {
           <button
             type="button"
             onClick={handleApplyToChat}
-            disabled={updateChatMut.isPending}
-            className="w-full flex items-center justify-center gap-2 bg-[#0ea5e9] text-white p-2 rounded-lg hover:shadow-md transition-all font-semibold text-sm">
+            disabled={isMutating}
+            className="w-full flex items-center justify-center gap-2 bg-[#0ea5e9] text-white p-2 rounded-lg hover:shadow-md transition-all font-semibold text-sm disabled:opacity-50">
             Use in Active Chat
           </button>
         )}
         <button
           type="button"
           onClick={handleSave}
-          disabled={!localState}
+          disabled={!localState || isMutating}
           className="w-full flex items-center justify-center gap-2 bg-[var(--color-accent)] text-white p-2 rounded-lg hover:shadow-md active:scale-95 active:shadow-none transition-all font-semibold text-sm disabled:opacity-50">
           <Save size={16} /> Save Changes
         </button>

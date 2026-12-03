@@ -15,6 +15,8 @@ import { loadSettings } from "./persistence/settingsRepo";
 export const MAX_VIDEO_FRAMES = 16;
 
 let cachedFfmpegPath: string | null | undefined;
+/** Deduplicates concurrent extractions for the same `(outputDir, stem)` pair. */
+const inFlightFrameExtractions = new Map<string, Promise<string[]>>();
 
 /**
  * Builds ffmpeg arguments that sample up to {@link MAX_VIDEO_FRAMES} JPEG stills.
@@ -172,7 +174,9 @@ async function ffmpegExists(command: string): Promise<boolean> {
  * Extracts evenly paced JPEG frames from a video file using ffmpeg.
  *
  * Frames already extracted for this video's stem are reused. Another video in the
- * same folder keeps its own `stem.frame-NNN.jpg` files.
+ * same folder keeps its own `stem.frame-NNN.jpg` files. Extraction writes to a
+ * staging directory first and renames frames into `outputDir` only after ffmpeg
+ * succeeds, and concurrent callers for the same video coalesce on one extraction.
  *
  * @param inputPath - Absolute path of the source video.
  * @param outputDir - Directory that will receive JPEG frames.
@@ -180,6 +184,33 @@ async function ffmpegExists(command: string): Promise<boolean> {
  */
 export async function extractVideoFrames(inputPath: string, outputDir: string): Promise<string[]> {
   const stem = path.parse(inputPath).name;
+  const existing = await listExistingVideoFrames(outputDir, stem);
+  if (existing.length > 0) return existing;
+
+  const dedupeKey = `${path.resolve(outputDir)}\0${frameStem(stem)}`;
+  const inFlight = inFlightFrameExtractions.get(dedupeKey);
+  if (inFlight) return inFlight;
+
+  const task = extractVideoFramesUncached(inputPath, outputDir, stem).finally(() => {
+    inFlightFrameExtractions.delete(dedupeKey);
+  });
+  inFlightFrameExtractions.set(dedupeKey, task);
+  return task;
+}
+
+/**
+ * Performs one staged ffmpeg frame extraction without coalescing callers.
+ *
+ * @param inputPath - Absolute path of the source video.
+ * @param outputDir - Target directory for published JPEG frames.
+ * @param stem - Source video filename stem.
+ * @returns Published frame paths, or an empty array on failure.
+ */
+async function extractVideoFramesUncached(
+  inputPath: string,
+  outputDir: string,
+  stem: string,
+): Promise<string[]> {
   const existing = await listExistingVideoFrames(outputDir, stem);
   if (existing.length > 0) return existing;
 
@@ -191,47 +222,61 @@ export async function extractVideoFrames(inputPath: string, outputDir: string): 
   }
 
   await fs.mkdir(outputDir, { recursive: true });
-  const outputPattern = path.join(outputDir, videoFrameOutputPattern(stem));
-  const proc = spawn({
-    cmd: [ffmpeg, ...buildFfmpegFrameArgs(inputPath, outputPattern)],
-    stdout: "pipe",
-    stderr: "pipe",
-    windowsHide: true,
-  });
-  const timeout = setTimeout(() => {
-    try {
-      proc.kill();
-    } catch {
-      // Already exited.
-    }
-  }, 60_000);
+  const tempDir = await fs.mkdtemp(path.join(outputDir, ".frames-tmp-"));
+  const outputPattern = path.join(tempDir, videoFrameOutputPattern(stem));
   try {
-    const [, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    if (exitCode !== 0) {
-      logWarn("[videoFrames] ffmpeg frame extraction failed", {
-        inputPath,
-        exitCode,
-        stderr: stderr.slice(0, 500),
-      });
-      return [];
+    const proc = spawn({
+      cmd: [ffmpeg, ...buildFfmpegFrameArgs(inputPath, outputPattern)],
+      stdout: "pipe",
+      stderr: "pipe",
+      windowsHide: true,
+    });
+    const timeout = setTimeout(() => {
+      try {
+        proc.kill();
+      } catch {
+        // Already exited.
+      }
+    }, 60_000);
+    try {
+      const [, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      if (exitCode !== 0) {
+        logWarn("[videoFrames] ffmpeg frame extraction failed", {
+          inputPath,
+          exitCode,
+          stderr: stderr.slice(0, 500),
+        });
+        return [];
+      }
+    } finally {
+      clearTimeout(timeout);
     }
-  } finally {
-    clearTimeout(timeout);
-  }
 
-  return listExistingVideoFrames(outputDir, stem);
+    const stagedFrames = await listExistingVideoFrames(tempDir, stem);
+    if (stagedFrames.length === 0) return [];
+    const published: string[] = [];
+    for (const stagedPath of stagedFrames) {
+      const destPath = path.join(outputDir, path.basename(stagedPath));
+      await fs.rename(stagedPath, destPath);
+      published.push(destPath);
+    }
+    return published;
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 /**
- * Clears the cached ffmpeg path. Intended for tests.
+ * Clears the cached ffmpeg path and in-flight extraction map. Intended for tests.
  *
  * @returns No return value.
  * @internal
  */
 export function __resetFfmpegCache(): void {
   cachedFfmpegPath = undefined;
+  inFlightFrameExtractions.clear();
 }

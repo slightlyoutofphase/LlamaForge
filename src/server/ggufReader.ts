@@ -88,6 +88,49 @@ function readOptionalGgufFlag(value: unknown): boolean | undefined {
 }
 
 /**
+ * Reads a numeric GGUF metadata field that may be either a scalar number/bigint
+ * or a per-layer numeric array (common in hybrid/heterogeneous architectures).
+ *
+ * For arrays, returns the arithmetic mean across finite non-negative entries so
+ * downstream per-block formulas (`blockCount * perBlockValue`) preserve the exact
+ * model-wide total even when some layers have `0` (e.g. SSM/Mamba layers).
+ *
+ * @param value - Raw metadata value from `@huggingface/gguf`.
+ * @param requirePositive - When `true`, returns `undefined` if the resulting value is `<= 0`.
+ * @returns Scalar or per-layer mean value, or `undefined` when absent/invalid.
+ */
+function readGgufNumericOrAverage(value: unknown, requirePositive = false): number | undefined {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return undefined;
+    return requirePositive && value <= 0 ? undefined : value;
+  }
+  if (typeof value === "bigint") {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return undefined;
+    return requirePositive && num <= 0 ? undefined : num;
+  }
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+    const items = Array.isArray(value)
+      ? value
+      : Array.from(value as unknown as ArrayLike<number | bigint>);
+    let sum = 0;
+    let count = 0;
+    for (const item of items) {
+      const num = typeof item === "bigint" ? Number(item) : typeof item === "number" ? item : NaN;
+      if (Number.isFinite(num) && num >= 0) {
+        sum += num;
+        count += 1;
+      }
+    }
+    if (count === 0) return undefined;
+    const avg = sum / count;
+    if (requirePositive && avg <= 0) return undefined;
+    return avg;
+  }
+  return undefined;
+}
+
+/**
  * Parses a GGUF file and extracts display metadata.
  *
  * @param fileAbsolutePath - The absolute path to the local GGUF file.
@@ -105,6 +148,8 @@ export async function parseGgufMetadata(fileAbsolutePath: string): Promise<GgufD
   const emb = metadata?.[`${arch}.embedding_length`];
   const headCount = metadata?.[`${arch}.attention.head_count`];
   const headCountKv = metadata?.[`${arch}.attention.head_count_kv`];
+  const keyLen = metadata?.[`${arch}.attention.key_length`];
+  const valueLen = metadata?.[`${arch}.attention.value_length`];
   const blockCount = metadata?.[`${arch}.block_count`];
   const ffLen = metadata?.[`${arch}.feed_forward_length`];
 
@@ -120,26 +165,22 @@ export async function parseGgufMetadata(fileAbsolutePath: string): Promise<GgufD
       ? (metadata["tokenizer.chat_template"] as string)
       : undefined;
 
+  const attentionKeyLength = readGgufNumericOrAverage(keyLen, true);
+  const attentionValueLength = readGgufNumericOrAverage(valueLen, true);
+  const parsedFeedForward = readGgufNumericOrAverage(ffLen, true);
+
   return {
     architecture: arch,
     name: String(metadata?.["general.name"] || "Unknown"),
     fileSizeBytes: 0, // This should be populated by the caller using fs.statSync
-    contextLength: typeof ctx === "number" || typeof ctx === "bigint" ? Number(ctx) : undefined,
-    embeddingLength: typeof emb === "number" || typeof emb === "bigint" ? Number(emb) : undefined,
-    attentionHeadCount:
-      typeof headCount === "number" || typeof headCount === "bigint"
-        ? Number(headCount)
-        : undefined,
-    attentionHeadCountKv:
-      typeof headCountKv === "number" || typeof headCountKv === "bigint"
-        ? Number(headCountKv)
-        : undefined,
-    blockCount:
-      typeof blockCount === "number" || typeof blockCount === "bigint"
-        ? Number(blockCount)
-        : undefined,
-    feedForwardLength:
-      typeof ffLen === "number" || typeof ffLen === "bigint" ? Number(ffLen) : undefined,
+    contextLength: readGgufNumericOrAverage(ctx, true),
+    embeddingLength: readGgufNumericOrAverage(emb, true),
+    attentionHeadCount: readGgufNumericOrAverage(headCount, true),
+    attentionHeadCountKv: readGgufNumericOrAverage(headCountKv, true),
+    ...(attentionKeyLength !== undefined ? { attentionKeyLength } : {}),
+    ...(attentionValueLength !== undefined ? { attentionValueLength } : {}),
+    blockCount: readGgufNumericOrAverage(blockCount, true),
+    feedForwardLength: parsedFeedForward !== undefined ? Math.round(parsedFeedForward) : undefined,
     quantType:
       typeof metadata?.["general.file_type"] === "number"
         ? describeGgufQuantization(metadata["general.file_type"] as number)

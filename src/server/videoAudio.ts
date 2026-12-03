@@ -343,16 +343,24 @@ async function resolveVideoAudioSidecarUncached(videoAbsPath: string): Promise<s
     return null;
   }
 
-  const extracted = await extractImpl(videoAbsPath, audioPath);
-  if (!extracted) {
-    await removeIfPresent(audioPath);
-    return null;
-  }
-  if (await fileExistsNonEmpty(audioPath)) {
+  const tempAudioPath = `${audioPath}.${crypto.randomUUID()}.tmp.wav`;
+  try {
+    const extracted = await extractImpl(videoAbsPath, tempAudioPath);
+    if (!extracted || !(await fileExistsNonEmpty(tempAudioPath))) {
+      await removeIfPresent(tempAudioPath);
+      return null;
+    }
+    await fs.rename(tempAudioPath, audioPath);
     logInfo(`[videoAudio] Extracted soundtrack sidecar for ${videoAbsPath}`);
     return audioPath;
+  } catch (error) {
+    logWarn("[videoAudio] Failed to finalize extracted soundtrack sidecar", {
+      audioPath,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    await removeIfPresent(tempAudioPath);
+    return null;
   }
-  return null;
 }
 
 /**

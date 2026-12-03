@@ -9,13 +9,66 @@
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
 
 /**
+ * Normalizes a hostname for loopback comparison, stripping optional IPv6 brackets.
+ *
+ * @param hostname - Raw hostname from a URL or Host header.
+ * @returns Lowercased hostname without surrounding brackets.
+ */
+function normalizeHostname(hostname: string): string {
+  const trimmed = hostname.trim().toLowerCase();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+/**
+ * Returns the effective TCP port for an HTTP(S) URL, accounting for scheme defaults.
+ *
+ * @param parsed - Parsed HTTP or HTTPS URL.
+ * @returns Explicit or default port string.
+ */
+function effectivePort(parsed: URL): string {
+  if (parsed.port) return parsed.port;
+  return parsed.protocol === "https:" ? "443" : "80";
+}
+
+/**
+ * Returns whether the current process is running in production mode.
+ *
+ * @returns `true` when `NODE_ENV === "production"` or running from a built `dist` bundle.
+ */
+function isProductionMode(): boolean {
+  return process.env.NODE_ENV === "production" || Boolean(Bun.argv[1]?.includes("dist"));
+}
+
+/**
  * Returns whether a hostname refers to the loopback interface.
  *
  * @param hostname - Hostname from a URL or Host header, without a port.
  * @returns `true` when the host is localhost or a loopback address.
  */
 export function isLoopbackHostname(hostname: string): boolean {
-  return LOOPBACK_HOSTS.has(hostname.trim().toLowerCase());
+  return LOOPBACK_HOSTS.has(normalizeHostname(hostname));
+}
+
+/**
+ * Parses an HTTP(S) Origin header into a URL.
+ *
+ * @param origin - Raw Origin header, such as `http://127.0.0.1:3000`.
+ * @returns The parsed URL, or `null` when missing or not an HTTP(S) URL.
+ */
+function parseOriginUrl(origin: string | null): URL | null {
+  if (!origin) return null;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -25,50 +78,112 @@ export function isLoopbackHostname(hostname: string): boolean {
  * @returns The origin hostname, or `null` when the header is missing or not a valid URL.
  */
 export function parseOriginHostname(origin: string | null): string | null {
-  if (!origin) return null;
-  try {
-    const parsed = new URL(origin);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return null;
-    }
-    return parsed.hostname;
-  } catch {
-    return null;
-  }
+  const parsed = parseOriginUrl(origin);
+  return parsed ? normalizeHostname(parsed.hostname) : null;
 }
 
 /**
  * Reads the hostname the request was addressed to.
  *
+ * Checks the explicit `Host` header first when present, falling back to `req.url`.
+ *
  * @param req - Incoming HTTP request.
- * @returns Hostname from the request URL.
+ * @returns Normalized hostname from the Host header or request URL.
  */
 export function getRequestHostname(req: Request): string {
+  const hostHeader = req.headers.get("Host");
+  if (hostHeader) {
+    try {
+      return normalizeHostname(new URL(`http://${hostHeader}`).hostname);
+    } catch {
+      return "";
+    }
+  }
   try {
-    return new URL(req.url).hostname;
+    return normalizeHostname(new URL(req.url).hostname);
   } catch {
     return "";
   }
 }
 
 /**
+ * Validates that the incoming request targets an allowed local Host.
+ *
+ * Blocks DNS-rebinding attacks where a remote domain resolves to `127.0.0.1`
+ * and sends requests with `Host: evil.example:11435`.
+ *
+ * @param req - Incoming HTTP or WebSocket upgrade request.
+ * @param allowedHosts - Optional explicit host allowlist. Defaults to loopback hosts.
+ * @returns `true` when the request's Host header and URL host are permitted.
+ */
+export function isAllowedHostHeader(
+  req: Request,
+  allowedHosts: ReadonlySet<string> = LOOPBACK_HOSTS,
+): boolean {
+  const hostHeader = req.headers.get("Host");
+  if (hostHeader !== null) {
+    try {
+      const parsedHost = normalizeHostname(new URL(`http://${hostHeader}`).hostname);
+      if (!parsedHost || !allowedHosts.has(parsedHost)) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  try {
+    const urlHost = normalizeHostname(new URL(req.url).hostname);
+    return Boolean(urlHost) && allowedHosts.has(urlHost);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Returns whether an Origin is allowed to talk to this request's host.
  *
- * Loopback pages may call a loopback server. LAN pages may call the same host
- * they were loaded from (used when the user opts into a non-loopback bind).
+ * Because LlamaForge binds strictly to `127.0.0.1`, both the origin and request
+ * hostnames must belong to the loopback allowlist. Matching an arbitrary
+ * non-loopback `originHost === requestHost` is rejected to prevent DNS rebinding.
  *
  * @param originHostname - Hostname parsed from the Origin header.
  * @param requestHostname - Hostname the request was sent to.
- * @returns `true` when the origin is allowed.
+ * @returns `true` when both hosts are loopback addresses.
  */
 export function isAllowedOriginHost(originHostname: string, requestHostname: string): boolean {
-  const originHost = originHostname.trim().toLowerCase();
-  const requestHost = requestHostname.trim().toLowerCase();
+  const originHost = normalizeHostname(originHostname);
+  const requestHost = normalizeHostname(requestHostname);
   if (!originHost || !requestHost) return false;
-  if (isLoopbackHostname(originHost) && isLoopbackHostname(requestHost)) {
-    return true;
+  return isLoopbackHostname(originHost) && isLoopbackHostname(requestHost);
+}
+
+/**
+ * Validates that an Origin header matches the server's host allowlist and, in
+ * production, matches the request's TCP port.
+ *
+ * @param req - Incoming HTTP or WebSocket request.
+ * @param originHeader - Raw Origin header value.
+ * @returns `true` when the Origin is permitted.
+ */
+function isAllowedOriginForRequest(req: Request, originHeader: string): boolean {
+  if (!isAllowedHostHeader(req)) return false;
+  const originUrl = parseOriginUrl(originHeader);
+  if (!originUrl) return false;
+  if (!isAllowedOriginHost(originUrl.hostname, getRequestHostname(req))) {
+    return false;
   }
-  return originHost === requestHost;
+  if (isProductionMode()) {
+    try {
+      const requestUrl = new URL(req.url);
+      if (effectivePort(originUrl) !== effectivePort(requestUrl)) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -81,9 +196,9 @@ export function isAllowedOriginHost(originHostname: string, requestHostname: str
  * @returns `true` when the upgrade may proceed.
  */
 export function isAllowedWebSocketOrigin(req: Request): boolean {
-  const originHostname = parseOriginHostname(req.headers.get("Origin"));
-  if (!originHostname) return false;
-  return isAllowedOriginHost(originHostname, getRequestHostname(req));
+  const originHeader = req.headers.get("Origin");
+  if (!originHeader) return false;
+  return isAllowedOriginForRequest(req, originHeader);
 }
 
 /**
@@ -97,16 +212,14 @@ export function isAllowedWebSocketOrigin(req: Request): boolean {
  * @returns `true` when the mutation may proceed.
  */
 export function isAllowedMutationOrigin(req: Request): boolean {
+  if (!isAllowedHostHeader(req)) return false;
   const originHeader = req.headers.get("Origin");
-  const requestHostname = getRequestHostname(req);
 
   if (!originHeader) {
-    return isLoopbackHostname(requestHostname);
+    return isLoopbackHostname(getRequestHostname(req));
   }
 
-  const originHostname = parseOriginHostname(originHeader);
-  if (!originHostname) return false;
-  return isAllowedOriginHost(originHostname, requestHostname);
+  return isAllowedOriginForRequest(req, originHeader);
 }
 
 /**

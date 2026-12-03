@@ -34,6 +34,8 @@ export const WS_PING_INTERVAL_MS = 15_000;
 export const WS_STALE_THRESHOLD_MS = 45_000;
 
 const MISSED_PINGS_TO_CLOSE = 2;
+/** Maximum queued bytes tolerated on a backpressured socket before dropping it. */
+const MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024;
 let pingInterval: ReturnType<typeof setInterval> | null = null;
 let lastHeartbeatTickAt = 0;
 
@@ -132,6 +134,9 @@ function startHeartbeat(): void {
       probeSocket(ws, now);
     }
   }, WS_PING_INTERVAL_MS);
+  if (typeof pingInterval === "object" && pingInterval !== null && "unref" in pingInterval) {
+    (pingInterval as { unref?: () => void }).unref?.();
+  }
 }
 
 /**
@@ -155,12 +160,15 @@ function stopHeartbeatIfEmpty(): void {
  */
 export function addConnection(ws: ServerWebSocket<unknown>): void {
   connections.add(ws);
-  // Send buffered logs to new connection
+  socketHealth.set(ws, { lastInboundAt: Date.now(), missedPings: 0 });
+  // Send buffered logs to new connection; abort replay if the socket closes mid-stream.
   for (const log of logBuffer) {
+    if (!connections.has(ws)) break;
     sendPayload(ws, JSON.stringify(log));
   }
-  socketHealth.set(ws, { lastInboundAt: Date.now(), missedPings: 0 });
-  startHeartbeat();
+  if (connections.size > 0) {
+    startHeartbeat();
+  }
 }
 
 /**
@@ -219,7 +227,22 @@ export function getConnectionCount(): number {
 }
 
 /**
- * Sends a JSON payload to a WebSocket client, dropping the socket on backpressure or send failure.
+ * Returns whether the given WebSocket is currently registered.
+ *
+ * @param ws - WebSocket instance to check.
+ * @returns `true` when the socket is in the active connection set.
+ */
+export function hasConnection(ws: ServerWebSocket<unknown>): boolean {
+  return connections.has(ws);
+}
+
+/**
+ * Sends a JSON payload to a WebSocket client, dropping closed or wedged sockets.
+ *
+ * In Bun's `ServerWebSocket.send` contract:
+ * - `> 0`: bytes written immediately.
+ * - `0`: socket is closed/dropped and must be removed from the registry.
+ * - `-1`: backpressure (queued); keep the socket unless buffered bytes grow unbounded.
  *
  * @param ws - Target WebSocket.
  * @param data - Serialized frame text.
@@ -228,10 +251,19 @@ export function getConnectionCount(): number {
 function sendPayload(ws: ServerWebSocket<unknown>, data: string): boolean {
   try {
     const result = ws.send(data);
+    if (result === 0) {
+      dropSocket(ws, "Socket closed");
+      return false;
+    }
     if (typeof result === "number" && result < 0) {
-      // The browser is behind (a large render, an open menu, a token flood).
-      // Drop this frame and keep the socket. Closing here used to kill a live
-      // generation and then the reconnect path painted the rest of it anyway.
+      const buffered = typeof ws.getBufferedAmount === "function" ? ws.getBufferedAmount() : 0;
+      if (buffered > MAX_WS_BUFFERED_BYTES) {
+        logWarn("[wsHub] Dropping wedged WebSocket exceeding buffered byte limit", { buffered });
+        dropSocket(ws, "Backpressure limit exceeded");
+        return false;
+      }
+      // The browser is momentarily behind (a large render, an open menu, a token flood).
+      // Drop this frame and keep the socket.
       return false;
     }
     return true;

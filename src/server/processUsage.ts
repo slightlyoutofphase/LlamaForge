@@ -6,6 +6,7 @@
  * the Bun backend PID and the llama-server process tree are counted.
  */
 
+import fs from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "bun";
 import type { AppProcessUsage } from "../shared/types";
@@ -219,7 +220,8 @@ export function parseWindowsGpuProcessMemory(counterText: string): Map<number, n
 }
 
 /**
- * Sums GPU memory for PIDs that belong to LlamaForge, including name-based matches.
+ * Sums GPU memory for PIDs that belong to LlamaForge, including name-based matches
+ * and multi-GPU tensor-split rows that share the same PID across multiple devices.
  *
  * @param rows - GPU process samples.
  * @param ownedPids - Process identifiers in the LlamaForge tree.
@@ -227,12 +229,9 @@ export function parseWindowsGpuProcessMemory(counterText: string): Map<number, n
  */
 export function attributeGpuMemoryBytes(rows: GpuProcessUsage[], ownedPids: Set<number>): number {
   let total = 0;
-  const seen = new Set<number>();
   for (const row of rows) {
-    if (seen.has(row.pid)) continue;
     const owned = ownedPids.has(row.pid) || isLlamaServerProcessName(row.processName);
     if (!owned || row.memoryBytes === null) continue;
-    seen.add(row.pid);
     total += row.memoryBytes;
   }
   return total;
@@ -345,8 +344,9 @@ export function summarizeWindowsProcessSnapshot(
   return { treePids, rssByPid, llamaServer, treeRssBytes };
 }
 
-/** When true, the Windows GPU-counter fallback already returned nothing. */
-let windowsGpuCounterUnavailable = false;
+/** Epoch ms until which the Windows GPU-counter fallback backs off after returning nothing. */
+let windowsGpuCounterRetryAt = 0;
+const WINDOWS_GPU_COUNTER_BACKOFF_MS = 60_000;
 /** Records each command `execQuiet` launches. Tests use this to count PowerShell and tasklist. */
 let processSpawnObserver: ((command: readonly string[]) => void) | null = null;
 
@@ -364,13 +364,13 @@ export function __setProcessSpawnObserver(
 }
 
 /**
- * Clears the remembered Windows GPU-counter miss. Intended for tests.
+ * Clears the remembered Windows GPU-counter backoff. Intended for tests.
  *
  * @returns No return value.
  * @internal
  */
 export function __resetWindowsGpuCounterCache(): void {
-  windowsGpuCounterUnavailable = false;
+  windowsGpuCounterRetryAt = 0;
 }
 
 /**
@@ -408,12 +408,20 @@ async function execQuiet(command: string[], timeoutMs = 8000): Promise<string> {
       stderr: "pipe",
       windowsHide: true,
     });
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
     const timeout = setTimeout(() => {
       try {
         proc.kill();
       } catch {
         // Process may have already exited.
       }
+      killTimer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Process may have already exited.
+        }
+      }, 1000);
     }, timeoutMs);
     try {
       const [stdout] = await Promise.all([
@@ -424,6 +432,7 @@ async function execQuiet(command: string[], timeoutMs = 8000): Promise<string> {
       return stdout;
     } finally {
       clearTimeout(timeout);
+      if (killTimer) clearTimeout(killTimer);
     }
   } catch {
     return "";
@@ -469,12 +478,21 @@ async function readProcessRssBytes(pid: number): Promise<number> {
 async function listChildPids(parentPid: number, powershellPath: string): Promise<number[]> {
   if (process.platform === "linux") {
     try {
-      const children = await Bun.file(`/proc/${parentPid}/task/${parentPid}/children`).text();
-      return children
-        .trim()
-        .split(/\s+/)
-        .map((value) => Number.parseInt(value, 10))
-        .filter((pid) => Number.isInteger(pid) && pid > 0);
+      const taskDir = `/proc/${parentPid}/task`;
+      const tids = await fs.readdir(taskDir);
+      const childSet = new Set<number>();
+      for (const tid of tids) {
+        try {
+          const children = await Bun.file(`${taskDir}/${tid}/children`).text();
+          for (const token of children.trim().split(/\s+/)) {
+            const pid = Number.parseInt(token, 10);
+            if (Number.isInteger(pid) && pid > 0) childSet.add(pid);
+          }
+        } catch {
+          // Thread may have exited between readdir and read.
+        }
+      }
+      return [...childSet];
     } catch {
       return [];
     }
@@ -600,7 +618,7 @@ async function collectGpuProcessUsage(
 
   if (
     process.platform === "win32" &&
-    !windowsGpuCounterUnavailable &&
+    Date.now() >= windowsGpuCounterRetryAt &&
     !rows.some((row) => (row.memoryBytes ?? 0) > 0)
   ) {
     const counterText = await execQuiet([
@@ -610,7 +628,9 @@ async function collectGpuProcessUsage(
       "$ErrorActionPreference='SilentlyContinue'; Get-Counter '\\GPU Process Memory(*)\\Local Usage' | Select-Object -ExpandProperty CounterSamples | ForEach-Object { '{0} {1}' -f $_.InstanceName, $_.CookedValue }",
     ]);
     const counters = parseWindowsGpuProcessMemory(counterText);
-    if (counters.size === 0) windowsGpuCounterUnavailable = true;
+    if (counters.size === 0) {
+      windowsGpuCounterRetryAt = Date.now() + WINDOWS_GPU_COUNTER_BACKOFF_MS;
+    }
     for (const [pid, bytes] of counters) {
       rows.push({ pid, memoryBytes: bytes });
     }
@@ -685,7 +705,8 @@ async function sampleAppProcessUsage(): Promise<AppProcessUsage> {
   const powershellPath = settings.powershellPath || "powershell";
   const windowsRecords =
     process.platform === "win32" ? await loadWindowsProcessRecords(powershellPath) : null;
-  const namedLlama = windowsRecords
+  const hasWindowsRecords = windowsRecords !== null && windowsRecords.length > 0;
+  const namedLlama = hasWindowsRecords
     ? summarizeWindowsProcessSnapshot(windowsRecords, null).llamaServer
     : await findLlamaServerProcessesByName();
 
@@ -700,7 +721,7 @@ async function sampleAppProcessUsage(): Promise<AppProcessUsage> {
   }
 
   const nvidiaSmi = settings.nvidiaSmiPath || "nvidia-smi";
-  const windowsSummary = windowsRecords
+  const windowsSummary = hasWindowsRecords
     ? summarizeWindowsProcessSnapshot(windowsRecords, llamaPid)
     : null;
   const llamaTree = windowsSummary

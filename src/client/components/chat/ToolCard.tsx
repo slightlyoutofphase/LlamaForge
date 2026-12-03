@@ -21,9 +21,9 @@ interface ToolCardProps {
     function: { name: string; arguments: string };
   };
   /** Callback to approve the execution of the tool call. */
-  onApprove: (id: string, args?: string) => void;
+  onApprove: (id: string, args?: string) => void | Promise<void>;
   /** Callback to reject the execution of the tool call. */
-  onReject: (id: string) => void;
+  onReject: (id: string) => void | Promise<void>;
 }
 
 /**
@@ -52,6 +52,7 @@ export function ToolCard({ messageId, toolCall, onApprove, onReject }: ToolCardP
   const toolResult = resultMsg?.content;
 
   const [isEditing, setIsEditing] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [showResult, setShowResult] = useState(false);
   const [args, setArgs] = useState(toolCall.function.arguments);
   const [argsError, setArgsError] = useState<string | null>(null);
@@ -155,22 +156,33 @@ export function ToolCard({ messageId, toolCall, onApprove, onReject }: ToolCardP
               {isEditing ? (
                 <button
                   type="button"
+                  disabled={isSubmitting}
                   onClick={cancelEditing}
-                  className="flex-1 py-2 text-xs font-bold border border-[var(--color-border)] rounded-xl hover:bg-[var(--color-bg)] transition-colors">
+                  className="flex-1 py-2 text-xs font-bold border border-[var(--color-border)] rounded-xl hover:bg-[var(--color-bg)] transition-colors disabled:opacity-50">
                   Cancel Edit
                 </button>
               ) : (
                 <button
                   type="button"
-                  onClick={() => onReject(toolCall.id)}
-                  className="flex-1 py-2 text-xs font-bold border border-red-500/30 text-red-500 rounded-xl hover:bg-red-500/5 transition-colors flex items-center justify-center gap-2">
+                  disabled={isSubmitting}
+                  onClick={() => {
+                    if (isSubmitting) return;
+                    setIsSubmitting(true);
+                    void Promise.resolve(onReject(toolCall.id)).finally(() => {
+                      setIsSubmitting(false);
+                    });
+                  }}
+                  className="flex-1 py-2 text-xs font-bold border border-red-500/30 text-red-500 rounded-xl hover:bg-red-500/5 transition-colors flex items-center justify-center gap-2 disabled:opacity-50">
                   <X size={14} /> REJECT
                 </button>
               )}
 
               <button
                 type="button"
+                disabled={isSubmitting}
                 onClick={() => {
+                  if (isSubmitting) return;
+                  const editedOverride = isEditing ? args : undefined;
                   if (isEditing) {
                     const parsed = parseToolArguments(args);
                     if (!parsed.ok) {
@@ -180,9 +192,12 @@ export function ToolCard({ messageId, toolCall, onApprove, onReject }: ToolCardP
                   }
                   setArgsError(null);
                   setIsEditing(false);
-                  onApprove(toolCall.id, args);
+                  setIsSubmitting(true);
+                  void Promise.resolve(onApprove(toolCall.id, editedOverride)).finally(() => {
+                    setIsSubmitting(false);
+                  });
                 }}
-                className="flex-1 py-2 bg-[var(--color-accent)] text-white rounded-xl shadow-lg shadow-[var(--color-accent)]/20 hover:shadow-[var(--color-accent)]/30 transition-all font-bold text-xs flex items-center justify-center gap-2">
+                className="flex-1 py-2 bg-[var(--color-accent)] text-white rounded-xl shadow-lg shadow-[var(--color-accent)]/20 hover:shadow-[var(--color-accent)]/30 transition-all font-bold text-xs flex items-center justify-center gap-2 disabled:opacity-50">
                 <Play size={14} /> {isEditing ? "SAVE & EXECUTE" : "APPROVE"}
               </button>
             </div>

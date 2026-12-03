@@ -312,4 +312,72 @@ describe("overflow logic", () => {
       truncateMessages([...msgs], "StopAtLimit", 1024, 512, 8080),
     ).rejects.toBeInstanceOf(ContextOverflowError);
   });
+
+  it("enforces overflow limits even when maxTokens meets or exceeds ctxSize", async () => {
+    const msgs = [
+      mockMsg("system", "SYS"),
+      mockMsg("user", "OLD ".repeat(400)),
+      mockMsg("assistant", "REPLY ".repeat(400)),
+      mockMsg("user", "LATEST"),
+    ];
+
+    await expect(
+      truncateMessages([...msgs], "StopAtLimit", 1024, 4096, 8080),
+    ).rejects.toBeInstanceOf(ContextOverflowError);
+
+    const truncated = await truncateMessages([...msgs], "RollingWindow", 1024, 4096, 8080);
+    expect(truncated.length).toBeLessThan(msgs.length);
+    expect(truncated.at(-1)?.content).toBe("LATEST");
+  });
+
+  it("reports the active policy label in overflow errors instead of hardcoding Stop At Limit", async () => {
+    const msgs = [mockMsg("user", "A".repeat(10000))];
+    await expect(truncateMessages([...msgs], "RollingWindow", 1024, 512, 8080)).rejects.toThrow(
+      "Rolling Window",
+    );
+    await expect(truncateMessages([...msgs], "TruncateMiddle", 1024, 512, 8080)).rejects.toThrow(
+      "Truncate Middle",
+    );
+  });
+
+  it("drops only the minimum number of groups required via exact binary search", async () => {
+    // Each middle message is 800 chars, which raw-character heuristics would estimate as 800 tokens
+    // and drop all 3 groups at once. With exact tokenization (~100 tokens per message), dropping
+    // just 1 group brings total tokens under maxPromptTokens (512).
+    const msgs = [
+      mockMsg("system", "SYS"),
+      mockMsg("user", "1".repeat(800)),
+      mockMsg("assistant", "2".repeat(800)),
+      mockMsg("user", "3".repeat(800)),
+      mockMsg("assistant", "4".repeat(800)),
+      mockMsg("user", "LATEST"),
+    ];
+    globalThis.fetch = asFetch(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        content?: string;
+        messages?: Array<{ content?: string }>;
+      };
+      if (String(input).includes("/apply-template")) {
+        return new Response(
+          JSON.stringify({ prompt: (body.messages ?? []).map((m) => m.content ?? "").join("|") }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      // 8 chars per token so each 800-char message is 100 tokens; 4 messages = 400 + overhead.
+      const tokens = Math.max(1, Math.ceil((body.content?.length ?? 0) / 8));
+      return new Response(JSON.stringify({ tokens: new Array(tokens).fill(1) }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    resetTokenCountCache();
+
+    // ctxSize 850, maxTokens 512 -> maxPromptTokens = 338.
+    // All 4 middle messages = ~402 tokens; dropping 1 leaves 3 middle messages (~302 tokens <= 338).
+    const result = await truncateMessages([...msgs], "RollingWindow", 850, 512, 8080);
+    expect(result.length).toBe(5);
+    expect(result[0]?.role).toBe("system");
+    expect(result[1]?.content).toBe("2".repeat(800));
+    expect(result.at(-1)?.content).toBe("LATEST");
+  });
 });

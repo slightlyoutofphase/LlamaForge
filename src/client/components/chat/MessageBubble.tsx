@@ -6,7 +6,7 @@
 
 import { Check, FileText, X } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
@@ -25,6 +25,62 @@ const REMARK_PLUGINS = [remarkGfm, remarkMath];
 const REHYPE_PLUGINS = [rehypeHighlight, rehypeKatex];
 const STREAMING_REHYPE_PLUGINS = [rehypeKatex];
 const STREAMING_MARKDOWN_INTERVAL_MS = 200;
+
+/**
+ * Custom Markdown element renderers that harden links and prevent offline
+ * exfiltration via automatic external image fetches inside LLM output.
+ */
+export const SAFE_MARKDOWN_COMPONENTS: Components = {
+  a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+  img: ({ node: _node, src, alt, ...props }) => {
+    if (typeof src === "string" && src.startsWith("/api/attachments/")) {
+      return <img {...props} src={src} alt={alt ?? ""} referrerPolicy="no-referrer" />;
+    }
+    return (
+      <span
+        data-testid="blocked-external-image"
+        className="inline-block rounded border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-2 py-0.5 text-xs font-mono text-[var(--color-text-muted)]">
+        {alt ? `[External image blocked: ${alt}]` : "[External image blocked]"}
+      </span>
+    );
+  },
+};
+
+/**
+ * Memoized assistant Markdown renderer so toggling unrelated bubble state
+ * (e.g. locking/unlocking `MessageActions` when `isGenerating` flips) never
+ * re-parses Markdown on historical bubbles.
+ *
+ * @param props - Throttled Markdown content and streaming state.
+ * @returns Rendered Markdown body with an adjacent streaming cursor when active.
+ */
+const AssistantMarkdownBody = React.memo(function AssistantMarkdownBody({
+  content,
+  isStreaming,
+}: {
+  content: string;
+  isStreaming: boolean;
+}) {
+  const rehypePlugins = isStreaming ? STREAMING_REHYPE_PLUGINS : REHYPE_PLUGINS;
+  return (
+    <div className="prose max-w-none prose-p:leading-relaxed prose-pre:bg-[#11111b] prose-pre:border prose-pre:border-[var(--color-border)] prose-pre:rounded-xl">
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={rehypePlugins}
+        components={SAFE_MARKDOWN_COMPONENTS}>
+        {content}
+      </ReactMarkdown>
+      {isStreaming ? (
+        <span
+          aria-hidden="true"
+          data-testid="streaming-cursor"
+          className="inline-block ml-0.5 align-baseline animate-pulse select-none">
+          {"\u2588"}
+        </span>
+      ) : null}
+    </div>
+  );
+});
 
 /**
  * Returns `value` immediately, then at most once per `intervalMs` while `enabled` is set.
@@ -250,7 +306,6 @@ export const MessageBubble = React.memo(
       STREAMING_MARKDOWN_INTERVAL_MS,
       Boolean(isStreaming),
     );
-    const rehypePlugins = isStreaming ? STREAMING_REHYPE_PLUGINS : REHYPE_PLUGINS;
     const metrics = message.metrics;
     const wrapperSpacingClass = bubbleStyle === "compact" ? "my-3" : "my-6";
     const bubbleClassName =
@@ -466,11 +521,10 @@ export const MessageBubble = React.memo(
                   {renderedContent}
                 </div>
               ) : (
-                <div className="prose max-w-none prose-p:leading-relaxed prose-pre:bg-[#11111b] prose-pre:border prose-pre:border-[var(--color-border)] prose-pre:rounded-xl">
-                  <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={rehypePlugins}>
-                    {markdownContent + (isStreaming ? " \u2588" : "")}
-                  </ReactMarkdown>
-                </div>
+                <AssistantMarkdownBody
+                  content={markdownContent}
+                  isStreaming={Boolean(isStreaming)}
+                />
               )}
             </div>
             {message.role === "assistant" && metrics && !isStreaming && (

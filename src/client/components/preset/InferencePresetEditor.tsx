@@ -8,6 +8,7 @@ import CodeMirror from "@uiw/react-codemirror";
 import { Copy, Plus, Save, Trash2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { createDefaultInferenceSampling } from "../../../shared/defaults";
+import { INFERENCE_PRESET_BOUNDS } from "../../../shared/presetBounds";
 import {
   allocateUniqueName,
   duplicatePresetName,
@@ -38,6 +39,9 @@ import {
 import { useAppStore } from "../../store";
 import { useUiStore } from "../../uiStore";
 import { useResolvedTheme } from "../../useResolvedTheme";
+
+/** Stable CodeMirror extension list for the JSON schema editor. */
+const JSON_EDITOR_EXTENSIONS = [json()];
 
 /**
  * Parses the structured-output schema editor text.
@@ -235,13 +239,30 @@ export function InferencePresetEditor() {
     });
   };
 
+  const snappedActivePreset = activePreset ? snapInferenceSliders(activePreset) : undefined;
+  const schemaDirty = Boolean(
+    localState.structuredOutput?.enabled &&
+    (() => {
+      const parsed = readSchemaDraft(schemaDraft);
+      if (!parsed.ok) return true;
+      return presetDraftIsDirty(parsed.schema, snappedActivePreset?.structuredOutput?.schema ?? {});
+    })(),
+  );
+  const isDirty =
+    presetDraftIsDirty(localState, snappedActivePreset) ||
+    !fieldValid ||
+    Boolean(schemaError) ||
+    schemaDirty;
+  const isMutating = createMut.isPending || updateMut.isPending || deleteMut.isPending;
+
   /**
    * Persists the currently edited inference preset.
    *
    * @returns No return value.
    */
   const handleSave = () => {
-    if (!localState.id) return;
+    if (!localState.id || isMutating) return;
+    let nextState: Partial<InferencePreset> = localState;
     if (localState.structuredOutput?.enabled) {
       const schema = readSchemaDraft(schemaDraft);
       if (!schema.ok) {
@@ -250,6 +271,15 @@ export function InferencePresetEditor() {
         setSaveMessage("Fix the JSON schema before saving.");
         return;
       }
+      setSchemaError(null);
+      nextState = {
+        ...localState,
+        structuredOutput: {
+          ...localState.structuredOutput,
+          enabled: true,
+          schema: schema.schema,
+        },
+      };
     }
     if (!fieldValid) {
       setSaveError(true);
@@ -257,10 +287,10 @@ export function InferencePresetEditor() {
       return;
     }
     const name = allocateUniqueName(
-      localState.name ?? "",
+      nextState.name ?? "",
       (presets ?? []).filter((preset) => preset.id !== localState.id).map((preset) => preset.name),
     );
-    const next = snapInferenceSliders({ ...localState, name });
+    const next = snapInferenceSliders({ ...nextState, name });
     setLocalState(next);
     pendingSavedJson.current = JSON.stringify(next);
     updateMut.mutate(
@@ -285,7 +315,7 @@ export function InferencePresetEditor() {
    * @returns No return value.
    */
   const requestPresetChange = (nextId: string | null) => {
-    if (!confirmDiscardUnsaved(presetDraftIsDirty(localState, activePreset) || !fieldValid)) {
+    if (!confirmDiscardUnsaved(isDirty)) {
       return;
     }
     setSaveMessage(null);
@@ -315,20 +345,47 @@ export function InferencePresetEditor() {
    * @returns No return value.
    */
   const handleDuplicate = () => {
-    if (!localState) return;
+    if (!localState || isMutating) return;
+    let sourceState: Partial<InferencePreset> = localState;
+    if (localState.structuredOutput?.enabled) {
+      const schema = readSchemaDraft(schemaDraft);
+      if (!schema.ok) {
+        setSchemaError(schema.error);
+        setSaveError(true);
+        setSaveMessage("Fix the JSON schema before duplicating.");
+        return;
+      }
+      sourceState = {
+        ...localState,
+        structuredOutput: {
+          ...localState.structuredOutput,
+          enabled: true,
+          schema: schema.schema,
+        },
+      };
+    }
     const newPreset: InferencePreset = {
-      ...(localState as InferencePreset),
+      ...(sourceState as InferencePreset),
       id: crypto.randomUUID(),
       name: duplicatePresetName(
-        localState.name ?? "Preset",
+        sourceState.name ?? "Preset",
         (presets ?? []).map((preset) => preset.name),
       ),
       isDefault: false,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
-    createMut.mutate(newPreset);
-    setRightPanelView("inferencePreset", newPreset.id);
+    createMut.mutate(newPreset, {
+      onSuccess: () => {
+        setSaveError(false);
+        setSaveMessage(null);
+        setRightPanelView("inferencePreset", newPreset.id);
+      },
+      onError: (error: unknown) => {
+        setSaveError(true);
+        setSaveMessage(error instanceof Error ? error.message : "Duplicate failed.");
+      },
+    });
   };
 
   /**
@@ -337,6 +394,7 @@ export function InferencePresetEditor() {
    * @returns No return value.
    */
   const handleNew = () => {
+    if (isMutating || !confirmDiscardUnsaved(isDirty)) return;
     const newPreset: InferencePreset = {
       id: crypto.randomUUID(),
       name: allocateUniqueName(
@@ -348,8 +406,17 @@ export function InferencePresetEditor() {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
-    createMut.mutate(newPreset);
-    setRightPanelView("inferencePreset", newPreset.id);
+    createMut.mutate(newPreset, {
+      onSuccess: () => {
+        setSaveError(false);
+        setSaveMessage(null);
+        setRightPanelView("inferencePreset", newPreset.id);
+      },
+      onError: (error: unknown) => {
+        setSaveError(true);
+        setSaveMessage(error instanceof Error ? error.message : "Create failed.");
+      },
+    });
   };
 
   /**
@@ -358,19 +425,20 @@ export function InferencePresetEditor() {
    * @returns No return value.
    */
   const handleDelete = () => {
-    if (!localState.id || localState.isDefault) return;
+    if (!localState.id || localState.isDefault || isMutating) return;
     if (!window.confirm(`Delete preset "${localState.name || "this preset"}"?`)) return;
+    const nextId = presets?.find((p) => p.id !== localState.id)?.id;
     deleteMut.mutate(localState.id, {
       onSuccess: () => {
         setSaveError(false);
         setSaveMessage("Deleted.");
+        setRightPanelView("inferencePreset", nextId);
       },
       onError: (error: unknown) => {
         setSaveError(true);
         setSaveMessage(error instanceof Error ? error.message : "Delete failed.");
       },
     });
-    setRightPanelView("inferencePreset", presets?.find((p) => p.id !== localState.id)?.id);
   };
 
   return (
@@ -397,14 +465,16 @@ export function InferencePresetEditor() {
             <button
               type="button"
               onClick={handleNew}
-              className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors"
+              disabled={isMutating}
+              className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors disabled:opacity-50"
               title="Create New">
               <Plus size={16} />
             </button>
             <button
               type="button"
               onClick={handleDuplicate}
-              className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors"
+              disabled={isMutating}
+              className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors disabled:opacity-50"
               title="Duplicate">
               <Copy size={16} />
             </button>
@@ -412,13 +482,15 @@ export function InferencePresetEditor() {
               <button
                 type="button"
                 onClick={handleDelete}
-                className="p-1 hover:bg-red-900/30 text-red-400 rounded-md transition-colors"
+                disabled={isMutating}
+                className="p-1 hover:bg-red-900/30 text-red-400 rounded-md transition-colors disabled:opacity-50"
                 title="Delete">
                 <Trash2 size={16} />
               </button>
             )}
             <button
               type="button"
+              aria-label="Close inference preset editor"
               onClick={() => requestPresetChange(null)}
               className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors">
               <X size={18} />
@@ -687,6 +759,8 @@ export function InferencePresetEditor() {
                 </label>
                 <NumberDraftInput
                   id="dryBase"
+                  min={INFERENCE_PRESET_BOUNDS.dryBase.min}
+                  max={INFERENCE_PRESET_BOUNDS.dryBase.max}
                   value={localState.dryBase ?? 1.75}
                   onCommit={(value) => updateField("dryBase", value ?? localState.dryBase ?? 1.75)}
                   className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded text-xs"
@@ -699,7 +773,8 @@ export function InferencePresetEditor() {
                 <NumberDraftInput
                   id="dryAllowedLength"
                   integer
-                  min={0}
+                  min={INFERENCE_PRESET_BOUNDS.dryAllowedLength.min}
+                  max={INFERENCE_PRESET_BOUNDS.dryAllowedLength.max}
                   value={localState.dryAllowedLength ?? 2}
                   onCommit={(value) => updateField("dryAllowedLength", value ?? 2)}
                   className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded text-xs"
@@ -714,7 +789,8 @@ export function InferencePresetEditor() {
               <NumberDraftInput
                 id="dryPenaltyLastN"
                 integer
-                min={0}
+                min={INFERENCE_PRESET_BOUNDS.dryPenaltyLastN.min}
+                max={INFERENCE_PRESET_BOUNDS.dryPenaltyLastN.max}
                 value={localState.dryPenaltyLastN ?? 64}
                 onCommit={(value) => updateField("dryPenaltyLastN", value ?? 64)}
                 className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded text-xs"
@@ -726,6 +802,7 @@ export function InferencePresetEditor() {
                 Sequence Breakers (JSON array)
               </label>
               <ParsedTextDraftInput
+                key={localState.id}
                 id="drySequenceBreakers"
                 committedText={JSON.stringify(
                   localState.drySequenceBreakers ?? ["\n", ":", '"', "*"],
@@ -759,7 +836,7 @@ export function InferencePresetEditor() {
             </select>
           </div>
 
-          {localState.mirostat !== 0 && (
+          {(localState.mirostat ?? 0) !== 0 && (
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-1">
                 <label htmlFor="mirostatTau" className="text-sm font-medium">
@@ -767,6 +844,8 @@ export function InferencePresetEditor() {
                 </label>
                 <NumberDraftInput
                   id="mirostatTau"
+                  min={INFERENCE_PRESET_BOUNDS.mirostatTau.min}
+                  max={INFERENCE_PRESET_BOUNDS.mirostatTau.max}
                   value={localState.mirostatTau ?? 5.0}
                   onCommit={(value) =>
                     updateField("mirostatTau", value ?? localState.mirostatTau ?? 5.0)
@@ -780,6 +859,8 @@ export function InferencePresetEditor() {
                 </label>
                 <NumberDraftInput
                   id="mirostatEta"
+                  min={INFERENCE_PRESET_BOUNDS.mirostatEta.min}
+                  max={INFERENCE_PRESET_BOUNDS.mirostatEta.max}
                   value={localState.mirostatEta ?? 0.1}
                   onCommit={(value) =>
                     updateField("mirostatEta", value ?? localState.mirostatEta ?? 0.1)
@@ -797,6 +878,8 @@ export function InferencePresetEditor() {
               </label>
               <NumberDraftInput
                 id="dynaTempRange"
+                min={INFERENCE_PRESET_BOUNDS.dynaTempRange.min}
+                max={INFERENCE_PRESET_BOUNDS.dynaTempRange.max}
                 value={localState.dynaTempRange ?? 0.0}
                 onCommit={(value) =>
                   updateField("dynaTempRange", value ?? localState.dynaTempRange ?? 0.0)
@@ -810,6 +893,8 @@ export function InferencePresetEditor() {
               </label>
               <NumberDraftInput
                 id="dynaTempExp"
+                min={INFERENCE_PRESET_BOUNDS.dynaTempExponent.min}
+                max={INFERENCE_PRESET_BOUNDS.dynaTempExponent.max}
                 value={localState.dynaTempExponent ?? 1.0}
                 onCommit={(value) =>
                   updateField("dynaTempExponent", value ?? localState.dynaTempExponent ?? 1.0)
@@ -874,7 +959,8 @@ export function InferencePresetEditor() {
             <NumberDraftInput
               id="maxTokensInput"
               integer
-              min={-1}
+              min={INFERENCE_PRESET_BOUNDS.maxTokens.min}
+              max={INFERENCE_PRESET_BOUNDS.maxTokens.max}
               value={localState.maxTokens ?? -1}
               onCommit={(value) => updateField("maxTokens", value ?? -1)}
               className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] px-3 py-1.5 rounded-md outline-none focus:border-[var(--color-accent)]"
@@ -888,6 +974,8 @@ export function InferencePresetEditor() {
             <NumberDraftInput
               id="seedInput"
               integer
+              min={INFERENCE_PRESET_BOUNDS.seed.min}
+              max={INFERENCE_PRESET_BOUNDS.seed.max}
               value={localState.seed ?? -1}
               onCommit={(value) => updateField("seed", value ?? -1)}
               className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] px-3 py-1.5 rounded-md outline-none focus:border-[var(--color-accent)]"
@@ -899,6 +987,7 @@ export function InferencePresetEditor() {
               Stop Strings (comma-separated)
             </label>
             <ParsedTextDraftInput
+              key={localState.id}
               id="stopStringsInput"
               committedText={formatStopStrings(localState.stopStrings)}
               parse={(raw) => ({ ok: true, value: parseStopStrings(raw) })}
@@ -973,7 +1062,7 @@ export function InferencePresetEditor() {
               }}>
               <CodeMirror
                 value={schemaDraft}
-                extensions={[json()]}
+                extensions={JSON_EDITOR_EXTENSIONS}
                 theme={codeMirrorTheme}
                 onChange={(val) => setSchemaDraft(val)}
                 className="text-xs h-40"
@@ -1099,6 +1188,7 @@ export function InferencePresetEditor() {
         <button
           type="button"
           onClick={handleSave}
+          disabled={isMutating}
           className="flex-1 flex items-center justify-center gap-2 bg-[var(--color-accent)] text-white p-2 rounded-lg hover:shadow-md active:scale-95 active:shadow-none transition-all disabled:opacity-50">
           <Save size={16} /> Save Changes
         </button>

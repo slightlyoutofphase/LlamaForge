@@ -2723,4 +2723,26 @@ describe("streamProxy", () => {
       addSpy.mockRestore();
     }
   });
+
+  it("parses SSE frames with CRLF line endings and data: lines without a leading space", async () => {
+    const rawSse =
+      `data:${JSON.stringify(chatDelta("Hello"))}\r\n\r\n` +
+      `data: ${JSON.stringify(chatDelta(" world"))}\r\n\r\n` +
+      `data:${JSON.stringify(chatStop("stop"))}\r\n\r\n`;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(rawSse));
+        controller.close();
+      },
+    });
+    globalThis.fetch = asFetch(llamaFetch(() => sseResponse(stream)));
+
+    const chat = await createChat("CRLF SSE");
+    const msgId = await proxyCompletion({ chatId: chat.id, content: "hi", attachments: [] });
+    await waitForGenerationIdle();
+
+    const reloaded = await getChat(chat.id);
+    const assistant = reloaded?.messages?.find((m) => m.id === msgId);
+    expect(assistant?.content).toBe("Hello world");
+  });
 });

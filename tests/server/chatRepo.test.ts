@@ -577,4 +577,36 @@ describe("chatRepo", () => {
     expect(withTools).toContain("*Tool Calls:*\n\n```json");
     expect(withTools).not.toContain("*Tool Calls:* ```json");
   });
+
+  it("omits missing attachment files during JSON export so the archive remains re-importable", async () => {
+    const chat = await createChat("Missing Attachment Export");
+    await addMessage({
+      id: "miss-msg",
+      chatId: chat.id,
+      role: "user",
+      content: "Check missing file",
+      rawContent: "Check missing file",
+      position: 0,
+      createdAt: Date.now(),
+    });
+    getDb()
+      .prepare(
+        "INSERT INTO attachments (id, message_id, mime_type, file_path, file_name, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        "miss-att",
+        "miss-msg",
+        "image/png",
+        "attachments/missing-chat/miss-msg/gone.png",
+        "gone.png",
+        Date.now(),
+      );
+
+    const exported = await exportChat(chat.id, "json");
+    const parsed = JSON.parse(exported) as { messages: Array<{ attachments?: unknown[] }> };
+    expect(parsed.messages[0]?.attachments).toEqual([]);
+
+    const reimportedId = await importChat(exported);
+    expect(reimportedId).toBeTruthy();
+  });
 });

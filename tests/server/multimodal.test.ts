@@ -867,6 +867,47 @@ describe("multimodal", () => {
     expect(parts[3].input_video.url).toBe("file://attachments/video.mp4");
   });
 
+  it("rejects traversal in processUpload and restricts resolveStoredAttachmentPath to attachments/", async () => {
+    const { resolveStoredAttachmentPath } = await import("../../src/server/multimodal");
+    expect(resolveStoredAttachmentPath("settings.json")).toBeNull();
+    expect(resolveStoredAttachmentPath("llamaforge.db")).toBeNull();
+    expect(resolveStoredAttachmentPath(".")).toBeNull();
+    expect(resolveStoredAttachmentPath("attachments")).toBeNull();
+    expect(resolveStoredAttachmentPath("attachments/chat-a/msg-a/note.txt")).not.toBeNull();
+
+    await expect(
+      processUpload("../escape", "msg-a", "note.txt", "text/plain", new ArrayBuffer(4)),
+    ).rejects.toThrow(/Invalid chatId or messageId/);
+    await expect(
+      processUpload("chat-a", "../escape", "note.txt", "text/plain", new ArrayBuffer(4)),
+    ).rejects.toThrow(/Invalid chatId or messageId/);
+  });
+
+  it("embeds both attachments when two text attachments share the same filename", async () => {
+    const res = await buildContentParts("Main prompt", [
+      {
+        id: "dup-1",
+        messageId: "m1",
+        mimeType: "text/plain",
+        fileName: "notes.txt",
+        filePath: "attachments/c/m1/1.txt",
+        createdAt: 0,
+        extractedText: "First notes",
+      } as any,
+      {
+        id: "dup-2",
+        messageId: "m1",
+        mimeType: "text/plain",
+        fileName: "notes.txt",
+        filePath: "attachments/c/m1/2.txt",
+        createdAt: 0,
+        extractedText: "Second notes",
+      } as any,
+    ]);
+    expect(res as string).toContain("First notes");
+    expect(res as string).toContain("Second notes");
+  });
+
   afterAll(() => {
     fileSpy.mockRestore();
   });

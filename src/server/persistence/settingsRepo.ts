@@ -112,8 +112,9 @@ function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
     [llamaPortRangeMin, llamaPortRangeMax] = [llamaPortRangeMax, llamaPortRangeMin];
   }
 
+  const { serverPort: _discardedServerPort, ...mergedWithoutServerPort } = merged;
   const normalizedSettings: AppSettings = {
-    ...merged,
+    ...mergedWithoutServerPort,
     fontSize: clampInteger(
       normalizePositiveNumber(raw.fontSize, DEFAULT_SETTINGS.fontSize),
       10,
@@ -180,7 +181,7 @@ function validateMergedSettings(settings: AppSettings): void {
       max: MAX_PORT,
     });
   }
-  assertFiniteNumber("fontSize", settings.fontSize, { integer: true, min: 1 });
+  assertFiniteNumber("fontSize", settings.fontSize, { integer: true, min: 10, max: 32 });
   assertFiniteNumber("llamaPortRangeMin", settings.llamaPortRangeMin, {
     integer: true,
     min: MIN_PORT,
@@ -225,6 +226,12 @@ function validateMergedSettings(settings: AppSettings): void {
     if (value !== undefined && typeof value !== "string") {
       throw new InvalidSettingsError(`${String(field)} must be a string.`);
     }
+  }
+  if (settings.accentColor !== undefined && !HEX_ACCENT_COLOR.test(settings.accentColor)) {
+    throw new InvalidSettingsError("accentColor must be a 6-digit hex color (#rrggbb).");
+  }
+  if (settings.includeVideoAudio !== undefined && typeof settings.includeVideoAudio !== "boolean") {
+    throw new InvalidSettingsError("includeVideoAudio must be a boolean.");
   }
 }
 
@@ -277,7 +284,7 @@ export async function loadSettings(): Promise<AppSettings> {
     }
     const { setConfiguredLogLevel } = await import("../logger");
     setConfiguredLogLevel(normalizedSettings.logLevel);
-    return normalizedSettings;
+    return { ...normalizedSettings };
   } catch (_err) {
     if (shouldUseSettingsCache()) {
       _cachedSettings = { ...DEFAULT_SETTINGS };

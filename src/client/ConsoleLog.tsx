@@ -82,15 +82,33 @@ function ConsoleLogPanel() {
     return () => observer.disconnect();
   }, []);
 
-  // Runs whenever the visible list changes so a following viewport stays on the newest line.
+  const effectiveViewportHeight = viewportHeight || 320;
+  const maxScrollTop = Math.max(0, filteredLogs.length * LOG_ROW_HEIGHT - effectiveViewportHeight);
+  const clampedScrollTop = Math.min(scrollTop, maxScrollTop);
+
+  // Keeps the viewport synced when following tail or when filtering shrinks the list below scrollTop.
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
-    if (!viewport || !followTailRef.current || filteredLogs.length === 0) return;
-    viewport.scrollTop = viewport.scrollHeight;
-  }, [filteredLogs]);
+    if (!viewport) return;
+    if (filteredLogs.length === 0) {
+      if (viewport.scrollTop !== 0) viewport.scrollTop = 0;
+      setScrollTop((prev) => (prev === 0 ? prev : 0));
+      return;
+    }
+    if (followTailRef.current) {
+      viewport.scrollTop = viewport.scrollHeight;
+      setScrollTop(viewport.scrollTop);
+      return;
+    }
+    if (viewport.scrollTop > maxScrollTop) {
+      viewport.scrollTop = maxScrollTop;
+      setScrollTop(maxScrollTop);
+    } else {
+      setScrollTop((prev) => Math.min(prev, maxScrollTop));
+    }
+  }, [filteredLogs, maxScrollTop]);
 
-  const effectiveViewportHeight = viewportHeight || 320;
-  const startIndex = Math.max(0, Math.floor(scrollTop / LOG_ROW_HEIGHT) - LOG_OVERSCAN_ROWS);
+  const startIndex = Math.max(0, Math.floor(clampedScrollTop / LOG_ROW_HEIGHT) - LOG_OVERSCAN_ROWS);
   const visibleRowCount =
     Math.ceil(effectiveViewportHeight / LOG_ROW_HEIGHT) + LOG_OVERSCAN_ROWS * 2;
   const endIndex = Math.min(filteredLogs.length, startIndex + visibleRowCount);
@@ -159,6 +177,7 @@ function ConsoleLogPanel() {
           </button>
           <button
             type="button"
+            aria-label="Close console"
             className="p-1 hover:bg-[var(--color-surface-elevated)] rounded transition-colors text-[var(--color-text-muted)] hover:text-white"
             onClick={toggleConsole}>
             <X size={16} />

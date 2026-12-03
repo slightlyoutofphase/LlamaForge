@@ -4,6 +4,7 @@
  */
 
 import { AlertTriangle } from "lucide-react";
+import { useEffect } from "react";
 
 /**
  * Properties for the MultimodalGuardModal component.
@@ -35,15 +36,32 @@ export function MultimodalGuardModal({
   reason,
   incompatibleMessages,
 }: MultimodalGuardModalProps) {
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose]);
+
   return (
-    <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/70 backdrop-blur-md animate-in fade-in duration-300">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="multimodal-guard-title"
+      className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/70 backdrop-blur-md animate-in fade-in duration-300">
       <div className="bg-[var(--color-surface)] border-2 border-red-500/50 rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden flex flex-col animate-in zoom-in-95 duration-300">
         <div className="p-6 bg-red-500/10 border-b border-red-500/20 flex items-center gap-4">
           <div className="p-3 bg-red-500 text-white rounded-xl shadow-lg shadow-red-500/20">
             <AlertTriangle size={28} />
           </div>
           <div>
-            <h2 className="text-xl font-bold text-white">Incompatible Model Switch</h2>
+            <h2 id="multimodal-guard-title" className="text-xl font-bold text-white">
+              Incompatible Model Switch
+            </h2>
             <p className="text-sm text-red-200/70">Multimodal history detected</p>
           </div>
         </div>

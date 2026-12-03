@@ -3,8 +3,8 @@
  * Discovers and loads TypeScript tool modules for built-in and user tools.
  *
  * Built-ins are statically imported so they remain available after the server
- * bundle is compiled. User tools are default-exported `*.ts` files loaded from
- * the project `tools/` directory and `{appData}/tools`.
+ * bundle is compiled. User tools are default-exported `*.ts` files loaded only
+ * from `{appData}/tools` or an explicit `LLAMAFORGE_TOOLS_DIR` override.
  */
 
 import fs from "node:fs/promises";
@@ -22,8 +22,20 @@ const MAX_USER_TOOL_FILES = 200;
 const MAX_USER_TOOL_FILE_BYTES = 1_048_576;
 
 const builtinTools: LlamaForgeTool[] = [getDatetimeTool, calculateTool];
+const builtinToolsByName = new Map<string, LlamaForgeTool>(
+  builtinTools.map((tool) => [tool.name, tool]),
+);
 
 let userToolDirectoryOverride: string[] | null = null;
+
+type CachedUserToolFile = {
+  mtimeMs: number;
+  size: number;
+  tool: LlamaForgeTool | null;
+};
+
+const userToolFileCache = new Map<string, CachedUserToolFile>();
+const MAX_USER_TOOL_CACHE_ENTRIES = 500;
 
 /**
  * Overrides the user-tool search path for tests.
@@ -37,6 +49,7 @@ let userToolDirectoryOverride: string[] | null = null;
  */
 export function __setUserToolDirectories(directories: string[] | null): void {
   userToolDirectoryOverride = directories;
+  userToolFileCache.clear();
 }
 
 /**
@@ -99,7 +112,6 @@ export function getUserToolDirectories(): string[] {
   if (envDirectory) {
     directories.push(path.resolve(envDirectory));
   }
-  directories.push(path.resolve(process.cwd(), "tools"));
   directories.push(resolveAppDataPath("tools"));
 
   const seen = new Set<string>();
@@ -207,12 +219,32 @@ async function loadUserToolFile(
     return null;
   }
 
+  const cached = userToolFileCache.get(resolvedPath);
+  if (cached && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) {
+    return cached.tool;
+  }
+
+  /**
+   * Stores the import outcome for a file so unchanged files are not re-imported.
+   *
+   * @param tool - Loaded tool or `null` when validation/import failed.
+   * @returns The same tool value.
+   */
+  const remember = (tool: LlamaForgeTool | null): LlamaForgeTool | null => {
+    if (userToolFileCache.size >= MAX_USER_TOOL_CACHE_ENTRIES) {
+      const oldest = userToolFileCache.keys().next().value;
+      if (oldest) userToolFileCache.delete(oldest);
+    }
+    userToolFileCache.set(resolvedPath, { mtimeMs: stats.mtimeMs, size: stats.size, tool });
+    return tool;
+  };
+
   try {
     const moduleUrl = `${pathToFileURL(resolvedPath).href}?mtime=${stats.mtimeMs}`;
     const loaded: unknown = await import(moduleUrl);
     if (typeof loaded !== "object" || loaded === null) {
       logWarn("Skipping user tool with a non-object module export", { filePath: resolvedPath });
-      return null;
+      return remember(null);
     }
     const candidate = (loaded as { default?: unknown }).default;
     if (!isLlamaForgeTool(candidate)) {
@@ -220,12 +252,12 @@ async function loadUserToolFile(
         "Skipping user tool that does not default-export { name, description, parameters, execute }",
         { filePath: resolvedPath },
       );
-      return null;
+      return remember(null);
     }
-    return candidate;
+    return remember(candidate);
   } catch (error: unknown) {
     logWarn("Failed to import user tool", { filePath: resolvedPath, error: errorMessage(error) });
-    return null;
+    return remember(null);
   }
 }
 
@@ -323,6 +355,10 @@ export async function listAvailableTools(): Promise<AvailableTool[]> {
  * @returns The loaded module, or `undefined` when no matching tool exists.
  */
 export async function getExecutableTool(name: string): Promise<LlamaForgeTool | undefined> {
+  const builtin = builtinToolsByName.get(name);
+  if (builtin && isLlamaForgeTool(builtin)) {
+    return builtin;
+  }
   const catalog = await loadToolCatalog();
   return catalog.get(name)?.tool;
 }

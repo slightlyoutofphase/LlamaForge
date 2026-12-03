@@ -681,4 +681,88 @@ describe("ChatSidebar Component", () => {
       params: { chatId: "chat-1" },
     });
   });
+
+  it("disables deleting currentChatId even on the root route and focuses inline rename input", () => {
+    const deleteMutateAsync = mock(async () => undefined);
+    useAppStore.setState({ currentChatId: "chat-1", unreadChatIds: [] });
+    mock.module("@tanstack/react-router", () => ({
+      useParams: () => ({ chatId: undefined }),
+      useNavigate: () => mock(),
+      Link: SidebarLink,
+      useRouter: () => ({ buildLocation: () => ({}) }),
+    }));
+    mock.module("../../src/client/queries", () => ({
+      useInfiniteChats: () => ({
+        data: {
+          pages: [
+            [
+              { id: "chat-1", name: "Active Store Chat", createdAt: 1000 },
+              { id: "chat-2", name: "Inactive Chat", createdAt: 2000 },
+            ],
+          ],
+        },
+        isLoading: false,
+        fetchNextPage: mock(),
+        hasNextPage: false,
+        isFetchingNextPage: false,
+      }),
+      useCreateChat: () => ({ mutateAsync: mock(async () => undefined), isPending: false }),
+      useDeleteChat: () => ({ mutateAsync: deleteMutateAsync, isPending: false }),
+      useUpdateChat: () => ({ mutateAsync: mock(async () => undefined), isPending: false }),
+    }));
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ChatSidebar />
+      </QueryClientProvider>,
+    );
+
+    const lockedDelete = screen.getByTitle("Cannot delete the open chat") as HTMLButtonElement;
+    expect(lockedDelete.disabled).toBe(true);
+
+    const renameButtons = screen.getAllByTitle("Rename");
+    expect(renameButtons[0]?.parentElement?.className).toContain("group-focus-within:opacity-100");
+    fireEvent.click(renameButtons[0] as HTMLButtonElement);
+    const renameInput = screen.getByLabelText("Chat name");
+    expect(document.activeElement).toBe(renameInput);
+  });
+
+  it("notifies the user instead of throwing an unhandled rejection when export fails on network error", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mock(() =>
+      Promise.reject(new Error("network offline")),
+    ) as unknown as typeof fetch;
+    useAppStore.setState({ notifications: [], currentChatId: "chat-1" });
+    mock.module("../../src/client/queries", () => ({
+      useInfiniteChats: () => ({
+        data: { pages: [[{ id: "chat-1", name: "Chat One", createdAt: 1000 }]] },
+        isLoading: false,
+        fetchNextPage: mock(),
+        hasNextPage: false,
+        isFetchingNextPage: false,
+      }),
+      useCreateChat: () => ({ mutate: mock(), isPending: false }),
+      useDeleteChat: () => ({ mutate: mock(), isPending: false }),
+      useUpdateChat: () => ({ mutate: mock(), isPending: false }),
+    }));
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <ChatSidebar />
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: /Export Chat/i }));
+      await waitFor(() => {
+        expect(
+          useAppStore
+            .getState()
+            .notifications.some((note) => note.message.includes("network offline")),
+        ).toBe(true);
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

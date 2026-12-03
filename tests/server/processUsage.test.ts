@@ -165,4 +165,16 @@ describe("processUsage parsers", () => {
     expect(shouldSkipLiveProcessSample(1, false)).toBe(false);
     expect(shouldSkipLiveProcessSample(1, true)).toBe(true);
   });
+
+  it("sums multi-GPU allocations belonging to the same PID", () => {
+    const vram = attributeGpuMemoryBytes(
+      [
+        { pid: 4242, processName: "llama-server.exe", memoryBytes: 4 * 1024 * 1024 * 1024 },
+        { pid: 4242, processName: "llama-server.exe", memoryBytes: 3 * 1024 * 1024 * 1024 },
+        { pid: 9999, processName: "other.exe", memoryBytes: 2 * 1024 * 1024 * 1024 },
+      ],
+      new Set([4242]),
+    );
+    expect(vram).toBe(7 * 1024 * 1024 * 1024);
+  });
 });

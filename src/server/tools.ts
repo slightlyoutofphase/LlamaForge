@@ -27,6 +27,7 @@ export function generateGrammarFromSchema(schema: Record<string, unknown>): stri
 
 type PendingToolApproval = {
   chatId: string;
+  generationId?: string | undefined;
   resolve: (decision: ToolApprovalDecision) => void;
   timer: ReturnType<typeof setTimeout>;
 };
@@ -73,35 +74,49 @@ export function __setToolApprovalTimeoutMs(timeoutMs: number): void {
 /**
  * Waits for a user to approve or edit a tool call via the UI.
  *
+ * If an older pending entry already exists for the same `toolCallId`, it is
+ * settled as cancelled before the new entry is registered so neither its
+ * promise nor its timer can leak.
+ *
  * @param chatId - The chat ID this tool call belongs to.
  * @param toolCallId - The unique ID of the tool call.
+ * @param generationId - Optional generation identifier used to scope cleanup.
  * @returns A promise resolving to the user's decision (approval and optional edited arguments).
  */
 export function waitForToolApproval(
   chatId: string,
   toolCallId: string,
+  generationId?: string,
 ): Promise<ToolApprovalDecision> {
+  if (pendingApprovals.has(toolCallId)) {
+    settlePendingApproval(toolCallId, { approved: false, reason: "cancelled" });
+  }
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
+      if (pendingApprovals.get(toolCallId)?.timer !== timer) return;
       settlePendingApproval(toolCallId, { approved: false, reason: "timeout" });
     }, toolApprovalTimeoutMs);
-    pendingApprovals.set(toolCallId, { chatId, resolve, timer });
+    pendingApprovals.set(toolCallId, { chatId, generationId, resolve, timer });
   });
 }
 
 /**
- * Cancels all pending tool approvals for a specific chat or all chats.
+ * Cancels pending tool approvals for a specific generation, chat, or all chats.
  *
  * @param chatId - Optional chat ID used to limit which pending approvals are cancelled.
  * @param reason - Cancellation reason propagated back to the suspended generation.
+ * @param generationId - Optional generation ID so a finishing turn cannot cancel a newer turn's approval.
  * @returns No return value.
  */
 export function cancelPendingApprovals(
   chatId?: string,
   reason: "cancelled" | "disconnected" | "unloaded" = "cancelled",
+  generationId?: string,
 ) {
   for (const [id, pending] of pendingApprovals.entries()) {
-    if (!chatId || pending.chatId === chatId) {
+    const chatMatches = !chatId || pending.chatId === chatId;
+    const generationMatches = !generationId || pending.generationId === generationId;
+    if (chatMatches && generationMatches) {
       clearTimeout(pending.timer);
       pending.resolve({ approved: false, reason });
       pendingApprovals.delete(id);
@@ -126,7 +141,7 @@ export function resolveToolApproval(
 ): "resolved" | "not_found" | "chat_mismatch" {
   const pending = pendingApprovals.get(toolCallId);
   if (!pending) return "not_found";
-  if (chatId && pending.chatId !== chatId) {
+  if (chatId !== undefined && pending.chatId !== chatId) {
     logError("Rejected tool approval for mismatched chat", { toolCallId, chatId });
     return "chat_mismatch";
   }

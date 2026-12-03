@@ -148,4 +148,26 @@ describe("db configuration", () => {
       await initDb(":memory:");
     }
   });
+
+  it("sets PRAGMA query_only and skips schema mutation when user_version exceeds supported version", async () => {
+    const file = path.join(os.tmpdir(), `llamaforge-future-${Date.now()}.db`);
+    const setup = new Database(file);
+    setup.exec("CREATE TABLE future_only (id INTEGER PRIMARY KEY);");
+    setup.exec("PRAGMA user_version = 99;");
+    setup.close();
+
+    try {
+      resetDb();
+      await initDb(file);
+      const db = getDb(file);
+      expect(db.query<{ query_only: number }, []>("PRAGMA query_only").get()?.query_only).toBe(1);
+      expect(() => db.exec("INSERT INTO future_only (id) VALUES (1);")).toThrow();
+    } finally {
+      resetDb();
+      await fs.rm(file, { force: true });
+      await fs.rm(`${file}-wal`, { force: true });
+      await fs.rm(`${file}-shm`, { force: true });
+      await initDb(":memory:");
+    }
+  });
 });

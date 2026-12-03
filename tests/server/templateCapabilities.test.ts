@@ -142,6 +142,10 @@ describe("analyzeTemplateCapabilities", () => {
     expect(result?.hasPreserveThinking).toBe(true);
     expect(result?.preserveThinkingDefault).toBe(false);
   });
+  it("ignores preserve_thinking mentioned only inside Jinja comments", () => {
+    const template = "{# preserve_thinking | default(true) is not implemented #}{{ bos_token }}";
+    expect(analyzeTemplateCapabilities(template)).toBeNull();
+  });
 });
 
 describe("resolveChatTemplateForCapabilities", () => {
@@ -150,9 +154,28 @@ describe("resolveChatTemplateForCapabilities", () => {
     expect(modelPathsMatch("D:\\Models\\A.gguf", "D:\\Models\\B.gguf")).toBe(false);
   });
 
-  it("prefers a pasted load-preset override that contains preserve_thinking", () => {
+  it("treats a non-empty loadedTemplate as authoritative over unrelated load presets", () => {
     const resolved = resolveChatTemplateForCapabilities({
       loadedTemplate: "{{ bos_token }}",
+      ggufTemplate: "{{ bos_token }}",
+      modelPath: "D:\\Models\\qwen.gguf",
+      loadPresets: [
+        {
+          id: "custom",
+          modelPath: "d:\\models\\qwen.gguf",
+          chatTemplateOverride:
+            "{%- set preserve_thinking = preserve_thinking | default(false) -%}{{ bos_token }}",
+        },
+      ],
+    });
+    expect(resolved?.provenance).toBe("gguf");
+    expect(resolved?.template).toBe("{{ bos_token }}");
+    expect(analyzeTemplateCapabilities(resolved?.template ?? "")).toBeNull();
+  });
+
+  it("prefers a matching load-preset override when loadedTemplate is absent", () => {
+    const resolved = resolveChatTemplateForCapabilities({
+      loadedTemplate: undefined,
       ggufTemplate: "{{ bos_token }}",
       modelPath: "D:\\Models\\qwen.gguf",
       loadPresets: [

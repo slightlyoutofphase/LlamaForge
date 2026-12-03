@@ -83,29 +83,44 @@ export function parseByteRange(rangeHeader: string | null, size: number): ByteRa
 /**
  * Returns whether a MIME type should be presented inline in the chat UI.
  *
+ * `image/svg+xml` is excluded so active SVG documents always download as
+ * attachments rather than rendering inline.
+ *
  * @param mimeType - Detected or stored attachment MIME type.
- * @returns `true` for image, audio, and video attachments.
+ * @returns `true` for safe raster image, audio, and video attachments.
  */
 export function isInlineMediaMime(mimeType: string): boolean {
+  const normalized = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (normalized === "image/svg+xml") return false;
   return (
-    mimeType.startsWith("image/") || mimeType.startsWith("audio/") || mimeType.startsWith("video/")
+    normalized.startsWith("image/") ||
+    normalized.startsWith("audio/") ||
+    normalized.startsWith("video/")
   );
 }
 
 /**
- * Builds a `Content-Disposition` header for an attachment response.
+ * Builds an RFC 5987-safe `Content-Disposition` header for an attachment response.
  *
  * Video and audio elements refuse to play when the resource is forced as an
- * attachment download, so media types are served `inline`.
+ * attachment download, so safe media types are served `inline`.
  *
  * @param fileName - Original or stored filename.
  * @param mimeType - Attachment MIME type.
  * @returns Content-Disposition header value.
  */
 export function attachmentContentDisposition(fileName: string, mimeType: string): string {
-  const safeName = fileName.replace(/["\r\n]/g, "");
+  const cleaned = fileName.replace(/["\\\r\n]/g, "").trim() || "download";
+  const asciiFallback = cleaned.replace(/[^\x20-\x7e]/g, "_");
   const kind = isInlineMediaMime(mimeType) ? "inline" : "attachment";
-  return `${kind}; filename="${safeName}"`;
+  const encoded = encodeURIComponent(cleaned).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  if (asciiFallback === cleaned) {
+    return `${kind}; filename="${asciiFallback}"`;
+  }
+  return `${kind}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
 }
 
 /**
@@ -139,10 +154,18 @@ export async function serveAttachmentFile(
     "Content-Disposition": disposition,
   };
 
-  const range = isInlineMediaMime(mimeType)
-    ? parseByteRange(request.headers.get("Range"), size)
-    : null;
-  if (range) {
+  const rangeHeader = request.headers.get("Range");
+  if (rangeHeader && isInlineMediaMime(mimeType)) {
+    const range = parseByteRange(rangeHeader, size);
+    if (!range) {
+      return new Response("Range Not Satisfiable", {
+        status: 416,
+        headers: {
+          ...baseHeaders,
+          "Content-Range": `bytes */${size}`,
+        },
+      });
+    }
     const length = range.end - range.start + 1;
     return new Response(file.slice(range.start, range.end + 1), {
       status: 206,

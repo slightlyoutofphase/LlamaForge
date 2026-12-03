@@ -24,6 +24,11 @@ function isConfirmedGpuBackend(
   return backend === "cuda" || backend === "rocm" || backend === "metal" || backend === "vulkan";
 }
 
+/** Bytes per KV element for `f16` cache. */
+const KV_F16_BYTES_PER_ELEMENT = 2;
+/** Bytes per KV element for ggml `Q8_0` cache (34 bytes per 32-element block). */
+const KV_Q8_0_BYTES_PER_ELEMENT = 34 / 32;
+
 /**
  * Calculates optimized load parameters for a given model on specific hardware.
  *
@@ -43,37 +48,57 @@ export function optimizeLoadConfig(
 
   const totalVram = confirmedGpus.reduce((acc, g) => acc + Math.max(0, g.vramBytes), 0);
   const blockCount = Math.max(0, metadata.blockCount ?? 0);
-  const contextLength = metadata.contextLength ?? 4096;
+  const contextLength = Math.max(1, metadata.contextLength ?? 4096);
   const embeddingLength = Math.max(256, metadata.embeddingLength ?? 4096);
   const attentionHeadCount = Math.max(1, metadata.attentionHeadCount ?? 1);
   const attentionHeadCountKv = Math.max(1, metadata.attentionHeadCountKv ?? attentionHeadCount);
 
   const runtimeReserveBytes = 512 * 1024 * 1024;
   const layerSizeOverhead = 1.1;
-  const kvElementSize = 2;
   const headDim = embeddingLength / attentionHeadCount;
-  const bytesPerCtxToken =
-    blockCount > 0 ? 2 * blockCount * attentionHeadCountKv * headDim * kvElementSize : 1;
+  const keyLength =
+    metadata.attentionKeyLength && metadata.attentionKeyLength > 0
+      ? metadata.attentionKeyLength
+      : headDim;
+  const valueLength =
+    metadata.attentionValueLength && metadata.attentionValueLength > 0
+      ? metadata.attentionValueLength
+      : keyLength;
+  const kvDimsPerTokenPerLayer = attentionHeadCountKv * (keyLength + valueLength);
   const baselineContextTokens = Math.min(4096, contextLength);
-  const kvReserveBytes = blockCount > 0 ? baselineContextTokens * bytesPerCtxToken : 0;
-  const availableForWeights = Math.max(0, totalVram - runtimeReserveBytes - kvReserveBytes);
   const bytesPerLayer =
     blockCount > 0 && metadata.fileSizeBytes > 0
       ? (metadata.fileSizeBytes / blockCount) * layerSizeOverhead
       : 0;
-  let gpuLayers = 0;
 
-  if (hasGpu && bytesPerLayer > 0) {
-    gpuLayers = Math.floor(availableForWeights / bytesPerLayer);
-    gpuLayers = Math.max(0, Math.min(gpuLayers, blockCount));
-  }
+  const computeOffloadLayers = (
+    kvElementSize: number,
+  ): { gpuLayers: number; bytesPerCtxToken: number } => {
+    const bytesPerCtxToken =
+      blockCount > 0 ? blockCount * kvDimsPerTokenPerLayer * kvElementSize : 1;
+    const kvReserveBytes = blockCount > 0 ? baselineContextTokens * bytesPerCtxToken : 0;
+    const availableForWeights = Math.max(0, totalVram - runtimeReserveBytes - kvReserveBytes);
+    let layers = 0;
+    if (hasGpu && bytesPerLayer > 0) {
+      layers = Math.floor(availableForWeights / bytesPerLayer);
+      layers = Math.max(0, Math.min(layers, blockCount));
+    }
+    return { gpuLayers: layers, bytesPerCtxToken };
+  };
 
+  // Match the KV element size used for VRAM budgeting to the KV cache quantization we emit.
+  const q8Estimate = computeOffloadLayers(KV_Q8_0_BYTES_PER_ELEMENT);
+  const useQuantizedKv = blockCount > 0 && q8Estimate.gpuLayers > blockCount * 0.5;
+  const selected = useQuantizedKv ? q8Estimate : computeOffloadLayers(KV_F16_BYTES_PER_ELEMENT);
+
+  const gpuLayers = selected.gpuLayers;
+  const bytesPerCtxToken = selected.bytesPerCtxToken;
   suggested.gpuLayers = gpuLayers;
 
   const threadCount = Math.max(1, Math.min(Math.max(1, hardware.cpuThreads - 1), 8));
   suggested.threads = threadCount;
 
-  suggested.contextSize = 4096;
+  suggested.contextSize = Math.min(4096, contextLength);
   if (blockCount > 0 && metadata.contextLength) {
     const weightBytes = gpuLayers * (metadata.fileSizeBytes / blockCount) * layerSizeOverhead;
     const ramHeadroom = Math.max(
@@ -89,6 +114,8 @@ export function optimizeLoadConfig(
     else if (suggestedCtx >= 8192) suggested.contextSize = 8192;
     else if (suggestedCtx >= 4096) suggested.contextSize = 4096;
     else if (suggestedCtx >= 2048) suggested.contextSize = 2048;
+    else if (suggestedCtx >= 1024) suggested.contextSize = 1024;
+    else suggested.contextSize = Math.min(contextLength, Math.max(512, suggestedCtx));
   }
 
   const useGpuLoad = gpuLayers > 0;
@@ -112,7 +139,7 @@ export function optimizeLoadConfig(
   suggested.mlock =
     metadata.fileSizeBytes > 0 && metadata.fileSizeBytes < hardware.totalRamBytes * 0.5;
 
-  if (blockCount > 0 && gpuLayers > blockCount * 0.5) {
+  if (useQuantizedKv) {
     suggested.kvCacheTypeK = "q8_0";
     suggested.kvCacheTypeV = "q8_0";
   } else {

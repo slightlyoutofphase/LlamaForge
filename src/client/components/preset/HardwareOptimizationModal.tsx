@@ -6,7 +6,7 @@
 import type { ModelLoadConfig } from "../../../shared/types";
 import { AlertCircle, Check, Cpu, Loader2, Zap } from "lucide-react";
 import { useEffect, useState } from "react";
-import { useOptimizeHardware } from "../../queries";
+import { optimizeHardware } from "../../api";
 import { useAppStore } from "../../store";
 
 /**
@@ -34,17 +34,53 @@ export function HardwareOptimizationModal({
   modelPath,
 }: HardwareOptimizationModalProps) {
   const hardwareInfo = useAppStore((state) => state.hardware);
-  const optimizeMut = useOptimizeHardware();
-  const { mutate } = optimizeMut;
+  const trimmedModelPath = modelPath.trim();
   const [optimizedConfig, setOptimizedConfig] = useState<Partial<ModelLoadConfig> | null>(null);
+  const [isPending, setIsPending] = useState(Boolean(trimmedModelPath));
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
-    if (modelPath) {
-      mutate(modelPath, {
-        onSuccess: (data) => setOptimizedConfig(data),
-      });
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose]);
+
+  useEffect(() => {
+    if (!trimmedModelPath) {
+      setOptimizedConfig(null);
+      setErrorMessage(null);
+      setIsPending(false);
+      return;
     }
-  }, [modelPath, mutate]);
+
+    let cancelled = false;
+    const controller = new AbortController();
+    setOptimizedConfig(null);
+    setErrorMessage(null);
+    setIsPending(true);
+
+    void optimizeHardware(trimmedModelPath, controller.signal)
+      .then((data) => {
+        if (cancelled) return;
+        setOptimizedConfig(data);
+        setIsPending(false);
+      })
+      .catch((error: unknown) => {
+        if (cancelled || controller.signal.aborted) return;
+        setErrorMessage(error instanceof Error ? error.message : "Hardware optimization failed");
+        setIsPending(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [trimmedModelPath]);
 
   /**
    * Builds human-readable optimization notes for the suggested load configuration.
@@ -79,7 +115,11 @@ export function HardwareOptimizationModal({
   const suggestions = optimizedConfig ? getSuggestions(optimizedConfig) : [];
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="hardware-optimization-title"
+      className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
       <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded-2xl w-full max-w-md shadow-2xl overflow-hidden flex flex-col animate-in zoom-in-95 duration-200">
         <div className="p-6 border-b border-[var(--color-border)] flex items-center justify-between bg-[var(--color-surface-elevated)]">
           <div className="flex items-center gap-3">
@@ -87,14 +127,16 @@ export function HardwareOptimizationModal({
               <Zap size={24} />
             </div>
             <div>
-              <h2 className="text-xl font-bold">Optimization Engine</h2>
+              <h2 id="hardware-optimization-title" className="text-xl font-bold">
+                Optimization Engine
+              </h2>
               <p className="text-sm text-[var(--color-text-muted)]">Hardware-aware calibration</p>
             </div>
           </div>
         </div>
 
         <div className="p-6 space-y-6 overflow-y-auto max-h-[60vh]">
-          {optimizeMut.isPending ? (
+          {isPending ? (
             <div className="flex flex-col items-center py-12 text-center space-y-4">
               <Loader2 size={48} className="text-[var(--color-accent)] animate-spin opacity-50" />
               <p className="text-[var(--color-text-secondary)]">Analyzing hardware and model...</p>
@@ -103,9 +145,10 @@ export function HardwareOptimizationModal({
             <div className="flex flex-col items-center py-8 text-center">
               <AlertCircle size={48} className="text-yellow-500 mb-4 opacity-50" />
               <p>
-                {optimizeMut.error instanceof Error
-                  ? optimizeMut.error.message
-                  : "Hardware information profile not yet loaded. Please wait for health probe."}
+                {!trimmedModelPath
+                  ? "Enter a primary GGUF model path before running hardware optimization."
+                  : (errorMessage ??
+                    "Hardware information profile not yet loaded. Please wait for health probe.")}
               </p>
             </div>
           ) : (
@@ -129,7 +172,7 @@ export function HardwareOptimizationModal({
                       <Zap size={14} /> <span className="text-[10px] font-bold uppercase">RAM</span>
                     </div>
                     <div className="text-sm font-semibold">
-                      {Math.round((hardwareInfo?.totalRamBytes || 0) / (1024 * 1024 * 1024))} GB
+                      {Math.round((hardwareInfo?.totalRamBytes || 0) / (1024 * 1024 * 1024))} GiB
                       Total
                     </div>
                   </div>

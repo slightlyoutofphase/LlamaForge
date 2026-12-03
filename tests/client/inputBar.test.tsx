@@ -366,4 +366,30 @@ describe("InputBar Component", () => {
     });
     expect((textarea as HTMLTextAreaElement).value).toBe("hello more");
   });
+
+  it("blocks double submission while an async send is in flight and passes File objects directly", async () => {
+    let release: () => void = () => {};
+    let receivedFiles: File[] = [];
+    const onSend = mock((_text: string, files: File[]) => {
+      receivedFiles = files;
+      return new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    });
+    render(<InputBar onSend={onSend} isGenerating={false} isActive={true} onStop={mock()} />);
+    const sample = new File(["payload"], "note.txt", { type: "text/plain" });
+    act(() => {
+      lastOnDrop?.([sample]);
+    });
+    const sendBtn = screen.getByRole("button", { name: "Send message" });
+    fireEvent.click(sendBtn);
+    fireEvent.click(sendBtn);
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(receivedFiles[0]).toBe(sample);
+
+    await act(async () => {
+      release();
+      await Promise.resolve();
+    });
+  });
 });

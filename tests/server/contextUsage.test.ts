@@ -160,4 +160,31 @@ describe("contextUsage", () => {
     expect(tokenSpy).not.toHaveBeenCalled();
     tokenSpy.mockRestore();
   });
+
+  it("invalidates cached occupancy when messages are edited or deleted", async () => {
+    const { recordChatOccupancy } = await import("../../src/server/contextUsage");
+    const { deleteMessageAndSubsequent, updateMessage } =
+      await import("../../src/server/persistence/chatRepo");
+    const chat = await createChat("Invalidation");
+    await addMessage({
+      id: "inv-1",
+      chatId: chat.id,
+      role: "user",
+      content: "hi",
+      rawContent: "hi",
+      position: 0,
+      createdAt: 1,
+    });
+    recordChatOccupancy(chat.id, 1234);
+    expect((await getChatContextUsage(chat.id))?.usedTokens).toBe(1234);
+
+    await updateMessage("inv-1", "edited", "edited", undefined, chat.id);
+    expect((await getChatContextUsage(chat.id))?.usedTokens).toBe(0);
+
+    recordChatOccupancy(chat.id, 999);
+    expect((await getChatContextUsage(chat.id))?.usedTokens).toBe(999);
+
+    await deleteMessageAndSubsequent(chat.id, "inv-1");
+    expect((await getChatContextUsage(chat.id))?.usedTokens).toBe(0);
+  });
 });

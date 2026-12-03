@@ -121,24 +121,61 @@ describe("router", () => {
     expect(body).toBeDefined();
   });
 
-  it("GET /api/tools lists built-in and user TypeScript tools", async () => {
+  it("GET /api/tools lists built-in and opted-in user TypeScript tools", async () => {
+    const prevEnv = process.env["LLAMAFORGE_TOOLS_DIR"];
+    process.env["LLAMAFORGE_TOOLS_DIR"] = path.resolve(process.cwd(), "tools");
+    try {
+      const router = createRouter();
+      const res = await router.fetch(new Request("http://localhost/api/tools"), noUpgradeServer);
+      expect(res?.status).toBe(200);
+      const body = (await res?.json()) as {
+        tools?: Array<{ name?: string; source?: string; execute?: unknown }>;
+        directories?: string[];
+      };
+      const names = (body.tools ?? []).map((tool) => tool.name);
+      expect(names).toContain("get_datetime");
+      expect(names).toContain("calculate");
+      expect(names).toContain("echo_text");
+      expect(body.tools?.some((tool) => tool.name === "echo_text" && tool.source === "user")).toBe(
+        true,
+      );
+      expect(body.tools?.some((tool) => "execute" in tool && tool.execute !== undefined)).toBe(
+        false,
+      );
+      expect(Array.isArray(body.directories)).toBe(true);
+      expect(body.directories?.some((directory) => directory.endsWith("tools"))).toBe(true);
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env["LLAMAFORGE_TOOLS_DIR"];
+      } else {
+        process.env["LLAMAFORGE_TOOLS_DIR"] = prevEnv;
+      }
+    }
+  });
+
+  it("rejects DNS-rebinding GET and PUT requests with non-loopback Host headers", async () => {
     const router = createRouter();
-    const res = await router.fetch(new Request("http://localhost/api/tools"), noUpgradeServer);
-    expect(res?.status).toBe(200);
-    const body = (await res?.json()) as {
-      tools?: Array<{ name?: string; source?: string; execute?: unknown }>;
-      directories?: string[];
-    };
-    const names = (body.tools ?? []).map((tool) => tool.name);
-    expect(names).toContain("get_datetime");
-    expect(names).toContain("calculate");
-    expect(names).toContain("echo_text");
-    expect(body.tools?.some((tool) => tool.name === "echo_text" && tool.source === "user")).toBe(
-      true,
+    const getRes = await router.fetch(
+      new Request("http://evil.example:11435/api/settings", {
+        headers: { Host: "evil.example:11435" },
+      }),
+      noUpgradeServer,
     );
-    expect(body.tools?.some((tool) => "execute" in tool && tool.execute !== undefined)).toBe(false);
-    expect(Array.isArray(body.directories)).toBe(true);
-    expect(body.directories?.some((directory) => directory.endsWith("tools"))).toBe(true);
+    expect(getRes?.status).toBe(403);
+
+    const putRes = await router.fetch(
+      new Request("http://evil.example:11435/api/settings", {
+        method: "PUT",
+        headers: {
+          Host: "evil.example:11435",
+          Origin: "http://evil.example:11435",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ llamaServerPath: "calc.exe" }),
+      }),
+      noUpgradeServer,
+    );
+    expect(putRes?.status).toBe(403);
   });
 
   it("JSON API responses leave the connection reusable", async () => {

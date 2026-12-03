@@ -132,4 +132,18 @@ describe("wsControl", () => {
       removeConnection(second);
     }
   });
+
+  it("ignores session_close from a socket not owning the sole live connection", async () => {
+    const abortSpy = spyOn(streamProxy, "abortAllGenerations").mockImplementation(() => {});
+    const live = { send: () => 1 } as unknown as ServerWebSocket<unknown>;
+    const stray = { send: () => 1 } as unknown as ServerWebSocket<unknown>;
+    addConnection(live);
+    try {
+      await dispatchClientFrame(stray, JSON.stringify({ type: "session_close" }));
+      expect(abortSpy).not.toHaveBeenCalled();
+    } finally {
+      abortSpy.mockRestore();
+      removeConnection(live);
+    }
+  });
 });

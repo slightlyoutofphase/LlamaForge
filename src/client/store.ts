@@ -6,6 +6,7 @@
 
 import { create } from "zustand";
 import { buildMessageMetrics, readPromptCacheCounts } from "../shared/generationMetrics";
+import { modelPathsMatch } from "../shared/templateCapabilities";
 import type {
   AppProcessUsage,
   ChatContextUsage,
@@ -217,6 +218,8 @@ function compactTokenFrame(
   existing: Extract<WsFrame, { type: "token" }>,
   incoming: Extract<WsFrame, { type: "token" }>,
 ): Extract<WsFrame, { type: "token" }> {
+  const hasExistingContent = existing.delta.length > 0;
+  const hasExistingThinking = (existing.thinkingDelta?.length ?? 0) > 0;
   return {
     ...incoming,
     delta: existing.delta + incoming.delta,
@@ -224,11 +227,17 @@ function compactTokenFrame(
       incoming.thinkingDelta !== undefined || existing.thinkingDelta !== undefined
         ? (existing.thinkingDelta || "") + (incoming.thinkingDelta || "")
         : undefined,
+    contentOffset: hasExistingContent ? existing.contentOffset : incoming.contentOffset,
+    thinkingOffset: hasExistingThinking ? existing.thinkingOffset : incoming.thinkingOffset,
   };
 }
 // M6 fix: guard against duplicate sends from rapid clicks
 let sendInProgress = false;
 let activeChatLoadRequestId = 0;
+/** Monotonic token for in-flight model loads so superseded or cancelled loads cannot clobber state. */
+let activeLoadModelRequestId = 0;
+/** Abort controller for the active `/api/server/load` request or its dropped-request poll. */
+let activeLoadModelController: AbortController | null = null;
 /** Identifies the newest "load older messages" request so a stale page cannot merge. */
 let olderPageRequestId = 0;
 /** True while one older-page request is waiting on the server. */
@@ -357,6 +366,7 @@ function reduceLiveTokenFrame(state: AppState, frame: WsTokenFrame): AppState {
   if (state.isSyncingHistory) return state;
   const messages = [...state.messages];
   let targetIndex = messages.findIndex((message) => message.id === frame.messageId);
+  let addedMessage = false;
   if (targetIndex < 0) {
     if (!state.isGenerating || frame.chatId !== state.currentChatId) return state;
     messages.push({
@@ -369,6 +379,7 @@ function reduceLiveTokenFrame(state: AppState, frame: WsTokenFrame): AppState {
       createdAt: Date.now(),
     });
     targetIndex = messages.length - 1;
+    addedMessage = true;
   }
   const thinkingDurationMs = frame.thinkingDurationMs ?? state.generationStats?.thinkingDurationMs;
   const stats = {
@@ -402,11 +413,31 @@ function reduceLiveTokenFrame(state: AppState, frame: WsTokenFrame): AppState {
   return {
     ...state,
     messages,
+    totalMessages: addedMessage
+      ? Math.max(messages.length, state.totalMessages + 1)
+      : state.totalMessages,
     isGenerating: true,
     isWaitingForToolApproval: false,
     generationStats: stats,
     currentGenerationId: frame.generationId ?? state.currentGenerationId,
   };
+}
+
+/**
+ * Discards any pending animation-frame token batch without applying it.
+ *
+ * Called when generation stops, a model unloads, the socket disconnects,
+ * or the user switches away from the active chat so stale deltas cannot paint
+ * after the state transition.
+ *
+ * @returns No return value.
+ */
+function clearQueuedLiveTokenFrames(): void {
+  if (liveTokenFrameHandle !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(liveTokenFrameHandle);
+  }
+  liveTokenFrameHandle = null;
+  queuedLiveTokenFrames.length = 0;
 }
 
 /**
@@ -420,7 +451,7 @@ function flushQueuedLiveTokenFrames(): void {
   }
   liveTokenFrameHandle = null;
   const batch = queuedLiveTokenFrames.splice(0);
-  if (batch.length === 0) return;
+  if (batch.length === 0 || inboundGenerationSuppressed()) return;
   useAppStore.setState((state) => batch.reduce(reduceLiveTokenFrame, state));
 }
 
@@ -511,26 +542,27 @@ function bufferChatFrame(frame: WsFrame) {
  * @returns Updated messages together with generation and tool-approval state derived from the buffered frames.
  */
 /**
- * Joins buffered stream text onto a message that may already contain a prefix of it.
- *
- * The database flush and the replay buffer can cover the same tokens. Appending
- * the buffer blindly duplicates that overlap.
+ * Joins buffered stream text onto a message loaded from persistence using exact
+ * server-supplied character offsets so already-persisted prefixes are skipped
+ * without corrupting coincidental repeated substrings (e.g. `"100"` + `"000"`).
  *
  * @param existing - Text already stored on the loaded message.
  * @param addition - Buffered delta for that field.
+ * @param offset - Character offset where `addition` begins in the full stream, if provided.
  * @returns The message text with only the unseen tail appended.
  */
-function mergeBufferedText(existing: string, addition: string): string {
+function mergeBufferedText(existing: string, addition: string, offset?: number): string {
   if (!addition) return existing;
   if (!existing) return addition;
-  if (existing.endsWith(addition)) return existing;
-  if (addition.startsWith(existing)) return addition;
-  const max = Math.min(existing.length, addition.length);
-  for (let size = max; size > 0; size--) {
-    if (existing.endsWith(addition.slice(0, size))) {
-      return existing + addition.slice(size);
+  if (typeof offset === "number" && Number.isInteger(offset) && offset >= 0) {
+    if (offset <= existing.length) {
+      const overlap = existing.length - offset;
+      if (overlap >= addition.length) return existing;
+      return existing + addition.slice(overlap);
     }
+    return existing + addition;
   }
+  if (addition.startsWith(existing)) return addition;
   return existing + addition;
 }
 
@@ -542,10 +574,17 @@ function applyPendingChatFrames(
   stillGenerating: boolean;
   waitingForToolApproval: boolean;
   addedMessages: number;
+  generationId: string | null;
 } {
   const pending = pendingChatFrames.get(chatId);
   if (!pending?.length) {
-    return { messages, stillGenerating: false, waitingForToolApproval: false, addedMessages: 0 };
+    return {
+      messages,
+      stillGenerating: false,
+      waitingForToolApproval: false,
+      addedMessages: 0,
+      generationId: null,
+    };
   }
 
   const nextMessages = [...messages];
@@ -556,8 +595,12 @@ function applyPendingChatFrames(
   let sawStop = false;
   let awaitingToolFollowUp = false;
   let waitingForToolApproval = false;
+  let restoredGenerationId: string | null = null;
 
   for (const frame of pending) {
+    if ("generationId" in frame && typeof frame.generationId === "string" && frame.generationId) {
+      restoredGenerationId = frame.generationId;
+    }
     if (frame.type === "message") {
       if (!nextMessages.some((m) => m.id === frame.message.id)) {
         nextMessages.push(frame.message);
@@ -569,12 +612,17 @@ function applyPendingChatFrames(
       const idx = nextMessages.findIndex((m) => m.id === frame.messageId);
       if (idx >= 0) {
         const message = { ...nextMessages[idx] } as ChatMessage;
-        message.content = mergeBufferedText(message.content, frame.delta);
-        message.rawContent = mergeBufferedText(message.rawContent || "", frame.delta);
+        message.content = mergeBufferedText(message.content, frame.delta, frame.contentOffset);
+        message.rawContent = mergeBufferedText(
+          message.rawContent || "",
+          frame.delta,
+          frame.contentOffset,
+        );
         if (frame.thinkingDelta !== undefined) {
           message.thinkingContent = mergeBufferedText(
             message.thinkingContent || "",
             frame.thinkingDelta,
+            frame.thinkingOffset,
           );
         }
         if (frame.thinkingDurationMs !== undefined) {
@@ -598,6 +646,7 @@ function applyPendingChatFrames(
       } else {
         sawStop = true;
         awaitingToolFollowUp = false;
+        restoredGenerationId = null;
       }
       const idx = nextMessages.findIndex((m) => m.id === frame.messageId);
       if (idx >= 0) {
@@ -623,6 +672,7 @@ function applyPendingChatFrames(
     if (frame.type === "error") {
       sawStop = true;
       awaitingToolFollowUp = false;
+      restoredGenerationId = null;
     }
     if (frame.type === "stop" || frame.type === "error") {
       waitingForToolApproval = false;
@@ -630,11 +680,13 @@ function applyPendingChatFrames(
   }
 
   pendingChatFrames.delete(chatId);
+  const stillGenerating = !sawStop && (sawTokens || awaitingToolFollowUp);
   return {
     messages: nextMessages,
-    stillGenerating: !sawStop && (sawTokens || awaitingToolFollowUp),
+    stillGenerating,
     waitingForToolApproval,
     addedMessages,
+    generationId: stillGenerating || waitingForToolApproval ? restoredGenerationId : null,
   };
 }
 
@@ -658,13 +710,28 @@ function isCurrentChatLoadRequest(requestId: number, chatId: string): boolean {
  *
  * @returns `true` when status becomes `running` before the deadline.
  */
-async function waitForModelLoadAfterDroppedRequest(): Promise<boolean> {
+async function waitForModelLoadAfterDroppedRequest(
+  requestId: number,
+  signal: AbortSignal,
+): Promise<boolean> {
   const deadline = Date.now() + 3 * 60 * 1000;
   let transportFailures = 0;
   while (Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (signal.aborted || requestId !== activeLoadModelRequestId) return false;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, 1000);
+      function onAbort() {
+        clearTimeout(timer);
+        resolve();
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    if (signal.aborted || requestId !== activeLoadModelRequestId) return false;
     try {
-      const res = await fetch("/api/server/status");
+      const res = await fetch("/api/server/status", { signal });
       if (!res.ok) {
         transportFailures += 1;
       } else {
@@ -674,6 +741,7 @@ async function waitForModelLoadAfterDroppedRequest(): Promise<boolean> {
         if (body.status === "idle") return false;
       }
     } catch {
+      if (signal.aborted || requestId !== activeLoadModelRequestId) return false;
       transportFailures += 1;
     }
     if (transportFailures >= 5) return false;
@@ -982,9 +1050,16 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       try {
         if (frame.type === "server_status") {
+          const prevState = get();
+          const prevStatus = prevState.serverStatus;
+          const prevLoadedModel = prevState.loadedModel;
           if (frame.status === "idle") {
-            const live = get();
-            if (live.isGenerating || live.isWaitingForToolApproval || live.currentGenerationId) {
+            clearQueuedLiveTokenFrames();
+            if (
+              prevState.isGenerating ||
+              prevState.isWaitingForToolApproval ||
+              prevState.currentGenerationId
+            ) {
               suppressInboundGeneration();
             }
           }
@@ -1003,8 +1078,6 @@ export const useAppStore = create<AppState>((set, get) => ({
             }
             return updates;
           });
-          const prevStatus = get().serverStatus;
-          const prevLoadedModel = get().loadedModel;
           if (
             frame.status !== prevStatus ||
             (frame.status === "running" && prevLoadedModel === null)
@@ -1047,6 +1120,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             const nextMessages = [...state.messages];
             const targetIndex = nextMessages.findIndex((m) => m.id === frame.messageId);
             let removedEmptyAssistant = false;
+            let addedAssistant = false;
             const messageMetrics = buildMessageMetrics(
               frame.timings,
               frame.promptTokens ?? state.generationStats?.promptTokens ?? 0,
@@ -1096,6 +1170,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 position: nextMessages.length,
                 createdAt: Date.now(),
               });
+              addedAssistant = true;
             }
             const cacheCounts = readPromptCacheCounts(frame.timings);
             const followUpAfterTools = frame.stopReason === "tool_calls";
@@ -1108,7 +1183,9 @@ export const useAppStore = create<AppState>((set, get) => ({
               messages: nextMessages,
               totalMessages: removedEmptyAssistant
                 ? Math.max(nextMessages.length, state.totalMessages - 1)
-                : state.totalMessages,
+                : addedAssistant
+                  ? Math.max(nextMessages.length, state.totalMessages + 1)
+                  : state.totalMessages,
               generationStats: {
                 tokensCached: cacheCounts.cachedPromptTokens,
                 totalPredicted: frame.timings.predicted_n,
@@ -1141,6 +1218,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             if (state.isSyncingHistory) return state;
             const messages = [...state.messages];
             const targetIndex = messages.findIndex((m) => m.id === frame.messageId);
+            let addedAssistant = false;
             if (targetIndex >= 0) {
               const nextMsg = { ...messages[targetIndex] } as ChatMessage;
               nextMsg.toolCallsJson = JSON.stringify(frame.toolCalls);
@@ -1156,9 +1234,13 @@ export const useAppStore = create<AppState>((set, get) => ({
                 position: messages.length,
                 createdAt: Date.now(),
               });
+              addedAssistant = true;
             }
             return {
               messages,
+              totalMessages: addedAssistant
+                ? Math.max(messages.length, state.totalMessages + 1)
+                : state.totalMessages,
               isGenerating: false,
               isWaitingForToolApproval: true,
               currentGenerationId: frame.generationId ?? state.currentGenerationId,
@@ -1442,12 +1524,19 @@ export const useAppStore = create<AppState>((set, get) => ({
         errorName: err instanceof Error ? err.name : undefined,
         errorMessage: err instanceof Error ? err.message : String(err),
       });
-      set((s) => ({
-        messages: s.messages.filter((msg) => msg.id !== optimisticMessageId),
-        isGenerating: false,
-        isWaitingForToolApproval: false,
-        errorMessage: err instanceof Error ? err.message : "Message send failed.",
-      }));
+      set((s) => {
+        const hadOptimistic = s.messages.some((msg) => msg.id === optimisticMessageId);
+        const nextMessages = s.messages.filter((msg) => msg.id !== optimisticMessageId);
+        return {
+          messages: nextMessages,
+          totalMessages: hadOptimistic
+            ? Math.max(nextMessages.length, s.totalMessages - 1)
+            : s.totalMessages,
+          isGenerating: false,
+          isWaitingForToolApproval: false,
+          errorMessage: err instanceof Error ? err.message : "Message send failed.",
+        };
+      });
       throw err;
     } finally {
       sendInProgress = false;
@@ -1458,7 +1547,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   stopGeneration: () => {
     const state = get();
     if ((!state.isGenerating && !state.isWaitingForToolApproval) || !state.currentChatId) return;
-    set({ isGenerating: false, isWaitingForToolApproval: false });
+    suppressInboundGeneration();
+    clearQueuedLiveTokenFrames();
+    set({ isGenerating: false, isWaitingForToolApproval: false, currentGenerationId: null });
 
     const lastMsg = state.messages[state.messages.length - 1];
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -1478,6 +1569,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   disconnectWs: () => {
     suppressInboundGeneration();
+    clearQueuedLiveTokenFrames();
     clearSocketTimers();
     set({
       shouldReconnect: false,
@@ -1510,6 +1602,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const requestId = ++activeChatLoadRequestId;
     const chatLoadTimeoutMs = 30000;
     latestRequestedChatId = chatId;
+    clearQueuedLiveTokenFrames();
     activeChatLoadController?.abort();
     const controller = new AbortController();
     let didTimeout = false;
@@ -1550,8 +1643,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
         // Q2 fix: destructure both messages and stillGenerating flag so that
         // switching back to a chat with an active generation restores the stop button.
-        const { messages, stillGenerating, waitingForToolApproval, addedMessages } =
-          applyPendingChatFrames(chatId, chat.messages || []);
+        const {
+          messages,
+          stillGenerating,
+          waitingForToolApproval,
+          addedMessages,
+          generationId: restoredGenerationId,
+        } = applyPendingChatFrames(chatId, chat.messages || []);
         const serverTotal =
           typeof chat.totalMessages === "number"
             ? chat.totalMessages
@@ -1562,6 +1660,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           totalMessages: serverTotal + addedMessages,
           isGenerating: stillGenerating,
           isWaitingForToolApproval: waitingForToolApproval,
+          currentGenerationId: restoredGenerationId,
           currentChatMetadata: {
             name: chat.name,
             systemPresetId: chat.systemPresetId,
@@ -1637,6 +1736,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     (() => {
       const previousChatId = get().currentChatId;
       if (previousChatId) pendingChatFrames.delete(previousChatId);
+      clearQueuedLiveTokenFrames();
       activeChatLoadRequestId += 1;
       latestRequestedChatId = null;
       activeChatLoadController?.abort();
@@ -1647,7 +1747,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         messages: [],
         generationStats: null,
         contextUsage: null,
+        promptCacheStats: null,
         totalMessages: 0,
+        isGenerating: false,
+        currentGenerationId: null,
         isWaitingForToolApproval: false,
         errorMessage: null, // Clear errors when unloading/switching chats
         isSyncingHistory: false,
@@ -1755,8 +1858,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const res = await fetch("/api/models");
       if (res.ok) {
-        const models = await res.json();
-        set({ models, errorMessage: null });
+        const models = (await res.json()) as ModelEntry[];
+        set((state) => {
+          const loadedPath = state.loadedConfig?.modelPath;
+          const resolvedLoadedModel = loadedPath
+            ? (models.find((m) => modelPathsMatch(m.primaryPath, loadedPath)) ?? state.loadedModel)
+            : state.loadedModel;
+          return { models, loadedModel: resolvedLoadedModel, errorMessage: null };
+        });
       } else {
         const errorBody = await res.text().catch(() => "");
         get().addNotification(
@@ -1780,7 +1889,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   rescanModels: async () => {
     try {
       const models = await import("./api").then((m) => m.rescanModels());
-      set({ models, errorMessage: null });
+      set((state) => {
+        const loadedPath = state.loadedConfig?.modelPath;
+        const resolvedLoadedModel = loadedPath
+          ? (models.find((m) => modelPathsMatch(m.primaryPath, loadedPath)) ?? state.loadedModel)
+          : state.loadedModel;
+        return { models, loadedModel: resolvedLoadedModel, errorMessage: null };
+      });
     } catch (e: unknown) {
       logError("Rescan models failed", e);
       get().addNotification(
@@ -1807,7 +1922,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         set((state) => {
           let loadedModel = null;
           if (modelPath) {
-            loadedModel = state.models.find((m) => m.primaryPath === modelPath) || null;
+            loadedModel =
+              state.models.find((m) => modelPathsMatch(m.primaryPath, modelPath)) || null;
             // S12 fix: If the server reports a model that isn't in our scanned models list
             // (e.g. it was deleted or moved), create a synthetic entry so the UI doesn't break.
             if (!loadedModel) {
@@ -1905,7 +2021,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       const res = await fetch(`/api/chats/${chatId}/prompt-cache`);
       if (res.ok) {
         const promptCacheStats = await res.json();
-        set({ promptCacheStats, errorMessage: null });
+        if (get().currentChatId !== chatId) return;
+        set({ promptCacheStats });
       } else {
         const errorBody = await res.text().catch(() => "");
         get().addNotification(
@@ -1923,10 +2040,17 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   loadModel: async (config: LoadModelRequest): Promise<boolean> => {
+    const loadReqId = ++activeLoadModelRequestId;
+    activeLoadModelController?.abort();
+    const controller = new AbortController();
+    activeLoadModelController = controller;
     const generationWasSuppressed = inboundGenerationSuppressed();
     suppressInboundGeneration();
+    clearQueuedLiveTokenFrames();
     const restoreGenerationFence = () => {
-      if (!generationWasSuppressed) releaseInboundGeneration();
+      if (!generationWasSuppressed && loadReqId === activeLoadModelRequestId) {
+        releaseInboundGeneration();
+      }
     };
     if (useUiStore.getState().rightPanelView === "modelLibrary") {
       useUiStore.getState().setRightPanelView(null);
@@ -1942,9 +2066,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(config),
+        signal: controller.signal,
       });
+      if (loadReqId !== activeLoadModelRequestId) return false;
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: unknown; code?: unknown };
+        if (loadReqId !== activeLoadModelRequestId) return false;
         if (body.code === "LOAD_CANCELLED") {
           set({
             serverStatus: "idle",
@@ -1984,7 +2111,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         return true;
       }
     } catch (e: unknown) {
-      const recovered = await waitForModelLoadAfterDroppedRequest();
+      if (controller.signal.aborted || loadReqId !== activeLoadModelRequestId) {
+        return false;
+      }
+      const recovered = await waitForModelLoadAfterDroppedRequest(loadReqId, controller.signal);
+      if (controller.signal.aborted || loadReqId !== activeLoadModelRequestId) {
+        return false;
+      }
       if (recovered) {
         set({ errorMessage: null, errorActionLabel: null, errorAction: null });
         releaseInboundGeneration();
@@ -2000,11 +2133,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
       restoreGenerationFence();
       return false;
+    } finally {
+      if (activeLoadModelController === controller) {
+        activeLoadModelController = null;
+      }
     }
   },
 
   unloadModel: async () => {
+    activeLoadModelRequestId += 1;
+    activeLoadModelController?.abort();
+    activeLoadModelController = null;
     suppressInboundGeneration();
+    clearQueuedLiveTokenFrames();
     set({
       errorMessage: null,
       isGenerating: false,

@@ -21,6 +21,7 @@ import {
   updateSystemPreset,
   assertWritableLoadPresetConfig,
 } from "../../src/server/persistence/presetRepo";
+import { createDefaultInferenceSampling, createDefaultLoadConfig } from "../../src/shared/defaults";
 import { loadPresetsForModel } from "../../src/shared/presetScope";
 import { modelPathsMatch } from "../../src/shared/templateCapabilities";
 import type { LoadPreset, ModelEntry } from "../../src/shared/types";
@@ -747,5 +748,58 @@ describe("presetRepo", () => {
     const body = (await res.json()) as { error?: string };
     expect(body.error).toContain("content");
     expect((await getSystemPresets()).some((preset) => preset.name === "Notes")).toBe(false);
+  });
+
+  it("allows creating global load presets with empty modelPath and promoting new default presets", async () => {
+    await createLoadPreset({
+      id: "global-default-load",
+      name: "Custom Global Load",
+      modelPath: "",
+      isDefault: true,
+      isReadonly: false,
+      config: createDefaultLoadConfig(""),
+      createdAt: Date.now() + 1000,
+      updatedAt: Date.now() + 1000,
+    });
+    const loadPresets = await getLoadPresets();
+    expect(loadPresets.find((p) => p.id === "global-default-load")?.isDefault).toBe(true);
+    expect(loadPresets.filter((p) => p.isDefault)).toHaveLength(1);
+
+    await createInferencePreset({
+      ...createDefaultInferenceSampling(),
+      id: "custom-default-inf",
+      name: "Custom Default Inf",
+      isDefault: true,
+      createdAt: Date.now() + 1000,
+      updatedAt: Date.now() + 1000,
+    });
+    const infPresets = await getInferencePresets();
+    expect(infPresets.find((p) => p.id === "custom-default-inf")?.isDefault).toBe(true);
+    expect(infPresets.filter((p) => p.isDefault)).toHaveLength(1);
+  });
+
+  it("merges partial config updates and supports null clearing for thinkingTagOverride in updateLoadPreset", async () => {
+    await createLoadPreset({
+      id: "merge-load",
+      name: "Merge Load",
+      modelPath: "/models/a.gguf",
+      isDefault: false,
+      isReadonly: false,
+      config: { ...createDefaultLoadConfig("/models/a.gguf"), contextSize: 8192, threads: 6 },
+      thinkingTagOverride: { openTag: "<thought>", closeTag: "</thought>", enableToken: undefined },
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    await updateLoadPreset("merge-load", {
+      config: { contextSize: 16384 } as any,
+      thinkingTagOverride: null,
+    });
+
+    const updated = (await getLoadPresets()).find((p) => p.id === "merge-load");
+    expect(updated?.config.contextSize).toBe(16384);
+    expect(updated?.config.threads).toBe(6);
+    expect(updated?.config.modelPath).toBe("/models/a.gguf");
+    expect(updated?.thinkingTagOverride).toBeUndefined();
   });
 });

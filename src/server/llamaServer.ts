@@ -29,6 +29,8 @@ let currentThinkingTagOverride: ThinkingTagConfig | undefined;
 let activeTempJinjaPath: string | undefined;
 let currentStatus: LlamaServerStatus = "idle";
 let loadingLock = false;
+/** Active model-load promise so unload/switch can wait for an interrupted load to release the lock. */
+let loadPromise: Promise<number> | null = null;
 /** Set when unload is requested while a model load is still waiting to become ready. */
 let loadCancelRequested = false;
 
@@ -204,8 +206,16 @@ function killProcessTree(pid: number | null, force: boolean): void {
     });
     return;
   }
+  const signal = force ? "SIGKILL" : "SIGTERM";
   try {
-    process.kill(pid, force ? "SIGKILL" : "SIGTERM");
+    // Signal the process group first when llama-server owns its own group on POSIX.
+    process.kill(-pid, signal);
+    return;
+  } catch {
+    // Fall back to signaling the PID directly when it is not a process-group leader.
+  }
+  try {
+    process.kill(pid, signal);
   } catch {
     // Process already exited.
   }
@@ -590,7 +600,7 @@ async function validateBinary(absolutePath: string): Promise<void> {
  *         or if the process exits or stops making progress before it is healthy.
  * @throws {LoadCancelledError} If unload is requested while this load is still waiting to become ready.
  */
-export async function loadModel(
+export function loadModel(
   config: ModelLoadConfig,
   llamaServerBin: string,
   minPort: number,
@@ -598,136 +608,175 @@ export async function loadModel(
   thinkingTagOverride?: ThinkingTagConfig,
 ): Promise<number> {
   if (!Number.isInteger(minPort) || !Number.isInteger(maxPort) || minPort <= 0 || maxPort <= 0) {
-    throw new Error("Configured llama-server port range must use positive integer values.");
+    return Promise.reject(
+      new Error("Configured llama-server port range must use positive integer values."),
+    );
   }
   if (minPort > maxPort) {
-    throw new Error("Configured llama-server port range is invalid: minimum exceeds maximum.");
+    return Promise.reject(
+      new Error("Configured llama-server port range is invalid: minimum exceeds maximum."),
+    );
   }
 
   if (loadingLock) {
-    throw new Error("Model loading in progress. Please wait.");
+    return Promise.reject(new Error("Model loading in progress. Please wait."));
   }
   loadCancelRequested = false;
   loadingLock = true;
   clearBootLogs();
 
-  let tempJinjaPath: string | undefined;
-  try {
-    if (unloadPromise) {
-      await unloadPromise;
-    }
-
-    logInfo("Hardware initialization", {
-      arch: os.arch(),
-      platform: os.platform(),
-      cpus: os.cpus().length,
-      totalMem: os.totalmem(),
-    });
-    await validateBinary(llamaServerBin);
-
-    if (proc) {
-      await unloadModel();
-    }
-
-    setStatus("loading");
-    logInfo("Starting model load sequence", {
-      model: config.modelPath,
-      contextSize: config.contextSize,
-    });
-    const port = await findFreePort(minPort, maxPort);
-    logDebug("Selected free port", port);
-
-    const persistedConfig: ModelLoadConfig = { ...config };
-
-    currentConfig = persistedConfig;
-    currentThinkingTagOverride = thinkingTagOverride;
-    const header = await readModelHeader(persistedConfig.modelPath);
-    if (persistedConfig.mmProjPath) {
-      const { readMmprojBudgetRates } = await import("./mediaBudget");
-      await readMmprojBudgetRates(persistedConfig.mmProjPath);
-    }
-    const architecture = header?.architecture;
-    const args = [...buildArgs(persistedConfig, port, architecture)];
-    const templateToLoad = await resolveChatTemplateForSpawn(
-      persistedConfig,
-      architecture,
-      header ? header.chatTemplate : undefined,
-    );
-    if (templateToLoad !== undefined) {
-      tempJinjaPath = path.join(os.tmpdir(), `llamaforge-chat-template-${Date.now()}.jinja`);
-      await Bun.write(tempJinjaPath, templateToLoad);
-      args.push("--chat-template-file", tempJinjaPath);
-    }
-    activeTempJinjaPath = tempJinjaPath;
-    logInfo("Spawning llama-server", { command: llamaServerBin });
-
-    const fullCmd = [llamaServerBin, ...args];
-    logInfo("Executing llama-server", { command: fullCmd.join(" ") });
-
-    proc = spawn({
-      cmd: fullCmd,
-      stdout: "pipe",
-      stderr: "pipe",
-      stdin: "ignore",
-    });
-    const targetProc = proc;
-    void targetProc.exited.then((exitCode) => {
-      void handleUnexpectedServerExit(targetProc, exitCode);
-    });
-    activeServerPid = targetProc.pid ?? null;
-    if (activeServerPid !== null) {
-      attachChildProcessToParentLifetime(activeServerPid);
-    }
-
-    activePort = port;
-
-    consumeLogs(targetProc.stderr, "server");
-    consumeLogs(targetProc.stdout, "server");
-
-    const isReady = await waitForHealthCheck(targetProc, port);
-    if (!isReady || loadCancelRequested) {
-      const lastError = getBootLogs().slice(-10).join("\n");
-      const cancelled = loadCancelRequested;
-      loadCancelRequested = false;
-      await unloadModel();
-      if (cancelled) {
+  const runLoad = async (): Promise<number> => {
+    let tempJinjaPath: string | undefined;
+    try {
+      if (unloadPromise) {
+        await unloadPromise;
+      }
+      if (loadCancelRequested) {
         throw new LoadCancelledError();
       }
-      logError("Server failed to reach ready state");
-      throw new Error(`llama-server failed to become ready. Last logs:\n${lastError}`);
-    }
 
-    resetTokenCountCache();
-    setStatus("running");
-    logInfo("Model server running", { port, model: config.modelPath });
-
-    const { saveSettings } = await import("./persistence/settingsRepo");
-    await saveSettings({
-      lastLoadConfig: persistedConfig,
-      ...(thinkingTagOverride ? { lastLoadThinkingTagOverride: thinkingTagOverride } : {}),
-    });
-
-    return port;
-  } catch (err) {
-    if (tempJinjaPath) {
-      activeTempJinjaPath = undefined;
-      try {
-        await fs.unlink(tempJinjaPath);
-      } catch {
-        // Temp file may already be gone.
+      logInfo("Hardware initialization", {
+        arch: os.arch(),
+        platform: os.platform(),
+        cpus: os.cpus().length,
+        totalMem: os.totalmem(),
+      });
+      await validateBinary(llamaServerBin);
+      if (loadCancelRequested) {
+        throw new LoadCancelledError();
       }
-    }
-    if (currentStatus !== "running") {
+
       if (proc) {
-        await unloadModel();
-      } else {
-        resetLoadedModelState();
+        await stopCurrentServerProcess();
       }
+      if (loadCancelRequested) {
+        throw new LoadCancelledError();
+      }
+
+      setStatus("loading");
+      logInfo("Starting model load sequence", {
+        model: config.modelPath,
+        contextSize: config.contextSize,
+      });
+      const port = await findFreePort(minPort, maxPort);
+      logDebug("Selected free port", port);
+      if (loadCancelRequested) {
+        throw new LoadCancelledError();
+      }
+
+      const persistedConfig: ModelLoadConfig = { ...config };
+
+      currentConfig = persistedConfig;
+      currentThinkingTagOverride = thinkingTagOverride;
+      const header = await readModelHeader(persistedConfig.modelPath);
+      if (persistedConfig.mmProjPath) {
+        const { readMmprojBudgetRates } = await import("./mediaBudget");
+        await readMmprojBudgetRates(persistedConfig.mmProjPath);
+      }
+      if (loadCancelRequested) {
+        throw new LoadCancelledError();
+      }
+      const architecture = header?.architecture;
+      const args = [...buildArgs(persistedConfig, port, architecture)];
+      const templateToLoad = await resolveChatTemplateForSpawn(
+        persistedConfig,
+        architecture,
+        header ? header.chatTemplate : undefined,
+      );
+      if (loadCancelRequested) {
+        throw new LoadCancelledError();
+      }
+      if (templateToLoad !== undefined) {
+        tempJinjaPath = path.join(os.tmpdir(), `llamaforge-chat-template-${Date.now()}.jinja`);
+        await Bun.write(tempJinjaPath, templateToLoad);
+        args.push("--chat-template-file", tempJinjaPath);
+      }
+      if (loadCancelRequested) {
+        throw new LoadCancelledError();
+      }
+      activeTempJinjaPath = tempJinjaPath;
+      logInfo("Spawning llama-server", { command: llamaServerBin });
+
+      const fullCmd = [llamaServerBin, ...args];
+      logInfo("Executing llama-server", { command: fullCmd.join(" ") });
+
+      proc = spawn({
+        cmd: fullCmd,
+        stdout: "pipe",
+        stderr: "pipe",
+        stdin: "ignore",
+      });
+      const targetProc = proc;
+      void targetProc.exited.then((exitCode) => {
+        void handleUnexpectedServerExit(targetProc, exitCode);
+      });
+      activeServerPid = targetProc.pid ?? null;
+      if (activeServerPid !== null) {
+        attachChildProcessToParentLifetime(activeServerPid);
+      }
+
+      activePort = port;
+
+      consumeLogs(targetProc.stderr, "server");
+      consumeLogs(targetProc.stdout, "server");
+
+      const isReady = await waitForHealthCheck(targetProc, port);
+      if (!isReady || loadCancelRequested) {
+        const lastError = getBootLogs().slice(-10).join("\n");
+        const cancelled = loadCancelRequested;
+        loadCancelRequested = false;
+        await stopCurrentServerProcess();
+        if (cancelled) {
+          throw new LoadCancelledError();
+        }
+        logError("Server failed to reach ready state");
+        throw new Error(`llama-server failed to become ready. Last logs:\n${lastError}`);
+      }
+
+      resetTokenCountCache();
+      setStatus("running");
+      logInfo("Model server running", { port, model: config.modelPath });
+
+      try {
+        const { saveSettings } = await import("./persistence/settingsRepo");
+        await saveSettings({
+          lastLoadConfig: persistedConfig,
+          ...(thinkingTagOverride ? { lastLoadThinkingTagOverride: thinkingTagOverride } : {}),
+        });
+      } catch (persistErr: unknown) {
+        logWarn(
+          "Failed to persist last load configuration after model became ready:",
+          persistErr instanceof Error ? persistErr.message : String(persistErr),
+        );
+      }
+
+      return port;
+    } catch (err) {
+      if (tempJinjaPath) {
+        activeTempJinjaPath = undefined;
+        try {
+          await fs.unlink(tempJinjaPath);
+        } catch {
+          // Temp file may already be gone.
+        }
+      }
+      if (currentStatus !== "running") {
+        if (proc) {
+          await stopCurrentServerProcess();
+        } else {
+          resetLoadedModelState();
+        }
+      }
+      throw err;
+    } finally {
+      loadCancelRequested = false;
+      loadingLock = false;
+      loadPromise = null;
     }
-    throw err;
-  } finally {
-    loadingLock = false;
-  }
+  };
+
+  loadPromise = runLoad();
+  return loadPromise;
 }
 
 /**
@@ -848,10 +897,16 @@ async function handleUnexpectedServerExit(
   }
 }
 
+/** Maximum response bytes buffered by a single TCP `/health` probe. */
+const MAX_HEALTH_PROBE_BYTES = 4096;
+
 /**
  * Performs a quiet HTTP health probe over a raw TCP socket so expected startup
  * connection refusals and 503 responses do not leak noisy console output and so
  * the probe cannot be intercepted by tests that replace `globalThis.fetch`.
+ *
+ * Resolves immediately once the HTTP status line (`\r\n`) arrives so keep-alive
+ * servers never stall the probe until timeout.
  *
  * @param port - Localhost port exposed by the candidate llama-server process.
  * @returns `true` when the health endpoint responds with a 2xx status.
@@ -861,7 +916,8 @@ export function probeHealthEndpoint(port: number): Promise<boolean> {
     let settled = false;
     let opened: { terminate: () => void } | null = null;
     let timeout: ReturnType<typeof setTimeout> | undefined;
-    const finish = (ok: boolean): void => {
+    const decoder = new TextDecoder();
+    const finish = (ok: boolean, socket?: { terminate: () => void } | null): void => {
       if (settled) {
         return;
       }
@@ -870,14 +926,17 @@ export function probeHealthEndpoint(port: number): Promise<boolean> {
         clearTimeout(timeout);
       }
       resolve(ok);
+      try {
+        (socket ?? opened)?.terminate();
+      } catch {
+        // Socket may already be closed.
+      }
     };
 
     let received = "";
     const request = `GET /health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`;
     timeout = setTimeout(() => {
-      const current = opened;
       finish(false);
-      current?.terminate();
     }, 1000);
 
     void Bun.connect({
@@ -892,32 +951,35 @@ export function probeHealthEndpoint(port: number): Promise<boolean> {
           }
           socket.write(request);
         },
-        data(_socket, data) {
-          received += new TextDecoder().decode(data);
+        data(socket, data) {
+          if (settled) {
+            socket.terminate();
+            return;
+          }
+          received += decoder.decode(data, { stream: true });
+          if (received.includes("\r\n") || received.length >= MAX_HEALTH_PROBE_BYTES) {
+            finish(httpStatusIsSuccess(received), socket);
+          }
         },
-        end() {
-          clearTimeout(timeout);
-          finish(httpStatusIsSuccess(received));
+        end(socket) {
+          received += decoder.decode();
+          finish(httpStatusIsSuccess(received), socket);
         },
         close() {
-          clearTimeout(timeout);
-          finish(httpStatusIsSuccess(received));
+          received += decoder.decode();
+          finish(httpStatusIsSuccess(received), null);
         },
-        error() {
-          clearTimeout(timeout);
-          finish(false);
+        error(socket) {
+          finish(false, socket);
         },
-        connectError() {
-          clearTimeout(timeout);
-          finish(false);
+        connectError(socket) {
+          finish(false, socket);
         },
-        timeout() {
-          clearTimeout(timeout);
-          finish(false);
+        timeout(socket) {
+          finish(false, socket);
         },
       },
     }).catch(() => {
-      clearTimeout(timeout);
       finish(false);
     });
   });
@@ -995,6 +1057,9 @@ function handleLogLine(line: string, defaultLevel: ServerLogLevel): void {
   }
 }
 
+/** Maximum characters buffered without a newline while streaming llama-server logs. */
+const MAX_LOG_LINE_BUFFER_CHARS = 64 * 1024;
+
 /**
  * Streams llama-server log output into the WebSocket log broadcast channel.
  *
@@ -1032,6 +1097,10 @@ export async function consumeLogs(
       for (const line of lines) {
         handleLogLine(line, defaultLevel);
       }
+      while (buffer.length > MAX_LOG_LINE_BUFFER_CHARS) {
+        handleLogLine(buffer.slice(0, MAX_LOG_LINE_BUFFER_CHARS), defaultLevel);
+        buffer = buffer.slice(MAX_LOG_LINE_BUFFER_CHARS);
+      }
     }
     buffer += decoder.decode();
     if (buffer.trim()) {
@@ -1041,6 +1110,71 @@ export async function consumeLogs(
     // Ignore stream closed errors
   } finally {
     activeReaders.delete(reader);
+  }
+}
+
+/**
+ * Terminates the currently running llama-server process and cleans up its resources.
+ * Internal helper shared by {@link loadModel} cleanup and {@link requestUnloadModel}
+ * so an in-flight load never deadlocks waiting on itself.
+ *
+ * @returns A promise that resolves when the current process has stopped.
+ */
+async function stopCurrentServerProcess(): Promise<void> {
+  logInfo("Unloading model...");
+  try {
+    const { abortAllGenerations } = await import("./streamProxy");
+    abortAllGenerations("unloaded");
+  } catch (err) {
+    logError("Failed to abort active generations before unload:", err);
+  }
+  const { cancelPendingApprovals } = await import("./tools");
+  cancelPendingApprovals(undefined, "unloaded");
+  if (!proc) {
+    resetLoadedModelState();
+    resetTokenCountCache();
+    const tempPath = activeTempJinjaPath;
+    activeTempJinjaPath = undefined;
+    if (tempPath) {
+      Bun.file(tempPath)
+        .delete()
+        .catch(() => {});
+    }
+    return;
+  }
+
+  const target = proc;
+  const pid = activeServerPid ?? target.pid ?? null;
+  resetLoadedModelState();
+  cancelActiveLogReaders();
+
+  try {
+    if (process.platform === "win32") {
+      killProcessTree(pid, true);
+      for (let i = 0; i < 40 && target.exitCode === null; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    } else {
+      killProcessTree(pid, false);
+      for (let i = 0; i < 60; i++) {
+        if (target.exitCode !== null) break;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      if (target.exitCode === null) {
+        logWarn("Forcing server termination");
+        killProcessTree(pid, true);
+      }
+    }
+  } finally {
+    activeServerPid = null;
+    resetTokenCountCache();
+    const tempPath = activeTempJinjaPath;
+    activeTempJinjaPath = undefined;
+    if (tempPath) {
+      Bun.file(tempPath)
+        .delete()
+        .catch(() => {});
+    }
   }
 }
 
@@ -1056,70 +1190,27 @@ export async function unloadModel(): Promise<void> {
 /**
  * Requests model unload while coalescing concurrent unload attempts into a single promise.
  *
+ * If a model load is still in progress (including before `spawn` has run), flags
+ * cancellation, stops any spawned child, and awaits the in-flight load promise
+ * so callers such as {@link switchModel} never hit a stale `loadingLock`.
+ *
  * @returns A promise that resolves when the active process has been stopped and cleanup is complete.
  */
 export function requestUnloadModel(): Promise<void> {
-  if (currentStatus === "loading") {
+  if (loadingLock || currentStatus === "loading") {
     loadCancelRequested = true;
   }
   if (unloadPromise) {
     return unloadPromise;
   }
 
+  const settledLoad = loadPromise ? loadPromise.catch(() => {}) : null;
   unloadPromise = (async () => {
-    logInfo("Unloading model...");
-    try {
-      const { abortAllGenerations } = await import("./streamProxy");
-      abortAllGenerations("unloaded");
-    } catch (err) {
-      logError("Failed to abort active generations before unload:", err);
-    }
-    const { cancelPendingApprovals } = await import("./tools");
-    cancelPendingApprovals(undefined, "unloaded");
-    if (!proc) {
-      resetLoadedModelState();
-      resetTokenCountCache();
-      const tempPath = activeTempJinjaPath;
-      activeTempJinjaPath = undefined;
-      if (tempPath) {
-        Bun.file(tempPath)
-          .delete()
-          .catch(() => {});
-      }
-      return;
-    }
-
-    const target = proc;
-    const pid = activeServerPid ?? target.pid ?? null;
-    resetLoadedModelState();
-    cancelActiveLogReaders();
-
-    try {
-      if (process.platform === "win32") {
-        killProcessTree(pid, true);
-        for (let i = 0; i < 40 && target.exitCode === null; i++) {
-          await new Promise((resolve) => setTimeout(resolve, 50));
-        }
-      } else {
-        killProcessTree(pid, false);
-        for (let i = 0; i < 60; i++) {
-          if (target.exitCode !== null) break;
-          await new Promise((resolve) => setTimeout(resolve, 250));
-        }
-        if (target.exitCode === null) {
-          logWarn("Forcing server termination");
-          killProcessTree(pid, true);
-        }
-      }
-    } finally {
-      activeServerPid = null;
-      resetTokenCountCache();
-      const tempPath = activeTempJinjaPath;
-      activeTempJinjaPath = undefined;
-      if (tempPath) {
-        Bun.file(tempPath)
-          .delete()
-          .catch(() => {});
+    await stopCurrentServerProcess();
+    if (settledLoad) {
+      await settledLoad;
+      if (proc || currentStatus !== "idle") {
+        await stopCurrentServerProcess();
       }
     }
   })().finally(() => {

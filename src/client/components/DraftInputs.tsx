@@ -351,17 +351,20 @@ export function ParsedTextDraftInput<T>({
   const [draft, setDraft] = useState(committedText);
   const [error, setError] = useState<string | null>(null);
   const focusedRef = useRef(false);
+  const onValidityChangeRef = useRef(onValidityChange);
+  onValidityChangeRef.current = onValidityChange;
 
   useEffect(() => {
     if (!focusedRef.current) {
       setDraft(committedText);
       setError(null);
+      onValidityChangeRef.current?.(true);
     }
   }, [committedText]);
 
   useEffect(() => {
-    return () => onValidityChange?.(true);
-  }, [onValidityChange]);
+    return () => onValidityChangeRef.current?.(true);
+  }, []);
 
   return (
     <div>

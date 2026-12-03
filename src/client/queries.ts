@@ -396,6 +396,6 @@ export function useUpdateSettings() {
  */
 export function useOptimizeHardware() {
   return useMutation({
-    mutationFn: api.optimizeHardware,
+    mutationFn: (modelPath: string) => api.optimizeHardware(modelPath),
   });
 }

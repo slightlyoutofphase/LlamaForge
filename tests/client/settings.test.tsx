@@ -306,4 +306,53 @@ describe("SettingsPanel", () => {
     expect(screen.getByLabelText(/powershell path/i)).toBeDefined();
     expect(screen.queryByRole("button", { name: /browse for/i })).toBeNull();
   });
+
+  it("flushes pending autosave changes immediately when unmounted within 250ms", async () => {
+    let view: ReturnType<typeof render> | undefined;
+    await act(async () => {
+      view = render(<SettingsPanel />);
+    });
+
+    const llamaInput = await screen.findByDisplayValue("/usr/bin/llama-server");
+    await act(async () => {
+      fireEvent.change(llamaInput, { target: { value: "/flushed/on/unmount" } });
+    });
+    expect(updateSettingsMutate).not.toHaveBeenCalled();
+
+    await act(async () => {
+      view?.unmount();
+    });
+
+    expect(updateSettingsMutate).toHaveBeenCalledWith(
+      expect.objectContaining({ llamaServerPath: "/flushed/on/unmount" }),
+      expect.anything(),
+    );
+  });
+
+  it("flushes pending non-path autosave edits before rescanning models", async () => {
+    const rescanModelsSpy = mock().mockResolvedValue(undefined);
+    useAppStore.setState({ rescanModels: rescanModelsSpy });
+
+    await act(async () => {
+      render(<SettingsPanel />);
+    });
+
+    const llamaInput = await screen.findByDisplayValue("/usr/bin/llama-server");
+    const modelsInput = screen.getByDisplayValue("/home/user/models");
+    await act(async () => {
+      fireEvent.change(llamaInput, { target: { value: "/fast/llama-server" } });
+      fireEvent.change(modelsInput, { target: { value: "/fast/models" } });
+      fireEvent.click(screen.getByRole("button", { name: /rescan models/i }));
+    });
+
+    expect(updateSettingsMutate).toHaveBeenCalledWith(
+      expect.objectContaining({ llamaServerPath: "/fast/llama-server" }),
+      expect.anything(),
+    );
+    expect(updateSettingsMutate).toHaveBeenCalledWith(
+      expect.objectContaining({ modelsPath: "/fast/models" }),
+      expect.anything(),
+    );
+    expect(rescanModelsSpy).toHaveBeenCalledTimes(1);
+  });
 });

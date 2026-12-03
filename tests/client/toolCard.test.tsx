@@ -5,7 +5,7 @@
 
 import { afterEach, describe, expect, it, mock } from "bun:test";
 import type { ChatMessage } from "@shared/types";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ToolCard } from "../../src/client/components/chat/ToolCard";
 import { useAppStore } from "../../src/client/store";
 import { asFetch } from "../fixtures";
@@ -166,5 +166,46 @@ describe("ToolCard", () => {
     expect(screen.getByRole("button", { name: /approve/i })).toBeDefined();
     expect(screen.getByText("Awaiting Action")).toBeDefined();
     globalThis.fetch = originalFetch;
+  });
+
+  it("omits editedArguments on plain approval and prevents double clicks while submitting", async () => {
+    let release: () => void = () => {};
+    const calls: Array<{ id: string; args: string | undefined }> = [];
+    const onApprove = mock((id: string, args?: string) => {
+      calls.push({ id, args });
+      return new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    });
+    useAppStore.setState({
+      isWaitingForToolApproval: true,
+      currentChatId: "c1",
+      messages: [assistantMessage],
+    });
+    render(
+      <ToolCard
+        messageId="asst-1"
+        toolCall={{
+          id: "tc-lock",
+          type: "function",
+          function: { name: "calculate", arguments: '{"expression":"2+2"}' },
+        }}
+        onApprove={onApprove}
+        onReject={() => {}}
+      />,
+    );
+
+    const approveBtn = screen.getByRole("button", { name: /approve/i });
+    fireEvent.click(approveBtn);
+    fireEvent.click(approveBtn);
+    expect(onApprove).toHaveBeenCalledTimes(1);
+    expect(calls[0]).toEqual({ id: "tc-lock", args: undefined });
+    expect((approveBtn as HTMLButtonElement).disabled).toBe(true);
+
+    await act(async () => {
+      release();
+      await Promise.resolve();
+    });
+    expect((approveBtn as HTMLButtonElement).disabled).toBe(false);
   });
 });

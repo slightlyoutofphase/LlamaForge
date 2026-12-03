@@ -105,7 +105,10 @@ async function collectHardwareInfo(): Promise<HardwareInfo> {
       }
     } else if (process.platform === "darwin") {
       const hwmem = await execPromise([commandPaths.sysctl, "-n", "hw.memsize"]);
-      totalRamBytes = parseInt(hwmem.trim(), 10);
+      const parsedRam = Number.parseInt(hwmem.trim(), 10);
+      if (Number.isFinite(parsedRam) && parsedRam > 0) {
+        totalRamBytes = parsedRam;
+      }
     }
   } catch {
     // fallback to os.totalmem()
@@ -150,27 +153,25 @@ async function collectHardwareInfo(): Promise<HardwareInfo> {
       // Ignore
     }
 
-    if (!hasNvidia) {
-      // Try rocm-smi
-      try {
-        const output = await execPromise([commandPaths.rocmSmi, "--showmeminfo", "vram", "--json"]);
-        const parsed = JSON.parse(output);
-        for (const key of Object.keys(parsed)) {
-          if (key.startsWith("card")) {
-            const card = parsed[key];
-            const vramUsed = Number.parseFloat(card["VRAM Total Memory (B)"] || "0");
-            if (vramUsed > 0) {
-              gpus.push({
-                name: `AMD Radeon (${key})`,
-                vramBytes: vramUsed,
-                backend: "rocm",
-              });
-            }
+    // Try rocm-smi independently of NVIDIA detection so hybrid NVIDIA+AMD hosts report all GPUs.
+    try {
+      const output = await execPromise([commandPaths.rocmSmi, "--showmeminfo", "vram", "--json"]);
+      const parsed = JSON.parse(output);
+      for (const key of Object.keys(parsed)) {
+        if (key.startsWith("card")) {
+          const card = parsed[key];
+          const vramUsed = Number.parseFloat(card["VRAM Total Memory (B)"] || "0");
+          if (vramUsed > 0) {
+            gpus.push({
+              name: `AMD Radeon (${key})`,
+              vramBytes: vramUsed,
+              backend: "rocm",
+            });
           }
         }
-      } catch {
-        // Ignore
       }
+    } catch {
+      // Ignore
     }
 
     if (!hasNvidia && process.platform === "win32" && gpus.length === 0) {
@@ -214,22 +215,57 @@ async function collectHardwareInfo(): Promise<HardwareInfo> {
   };
 }
 
+/** Default wall-clock limit for each hardware probe subprocess. */
+const HARDWARE_PROBE_TIMEOUT_MS = 8_000;
+
 /**
- * Executes a system command and returns its standard output as text.
+ * Executes a system command with a bounded timeout and returns its standard output as text.
  *
  * @param command - Executable path and arguments to launch.
+ * @param timeoutMs - Wall-clock limit in milliseconds before terminating the process.
  * @returns Captured standard output text.
- * @throws {Error} If the command exits non-zero or the executable cannot be found.
+ * @throws {Error} If the command times out, exits non-zero, or cannot be found.
  */
-async function execPromise(command: string[]): Promise<string> {
+async function execPromise(
+  command: string[],
+  timeoutMs = HARDWARE_PROBE_TIMEOUT_MS,
+): Promise<string> {
   try {
-    const proc = spawn(command, { stdout: "pipe", stderr: "pipe" });
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
+    const proc = spawn(command, { stdout: "pipe", stderr: "pipe", windowsHide: true });
+    let timedOut = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      try {
+        proc.kill();
+      } catch {
+        // Already exited.
+      }
+      killTimer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }, 1000);
+    }, timeoutMs);
+    let stdout: string;
+    let stderr: string;
+    let exitCode: number;
+    try {
+      [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+    } finally {
+      clearTimeout(timeout);
+      if (killTimer) clearTimeout(killTimer);
+    }
 
+    if (timedOut) {
+      throw new Error(`Command ${command[0]} timed out after ${timeoutMs}ms`);
+    }
     if (exitCode !== 0) {
       throw new Error(`Command ${command[0]} exited with code ${exitCode}. Stderr: ${stderr}`);
     }
@@ -240,4 +276,19 @@ async function execPromise(command: string[]): Promise<string> {
     }
     throw e;
   }
+}
+
+/**
+ * Exposes {@link execPromise} for deterministic timeout regression tests.
+ *
+ * @param command - Command and arguments to run.
+ * @param timeoutMs - Timeout in milliseconds.
+ * @returns Captured standard output.
+ * @internal
+ */
+export function __execHardwareCommandForTests(
+  command: string[],
+  timeoutMs: number,
+): Promise<string> {
+  return execPromise(command, timeoutMs);
 }

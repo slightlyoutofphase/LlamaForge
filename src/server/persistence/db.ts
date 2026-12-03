@@ -66,44 +66,59 @@ function migrateChatsParentDeleteSetNull(db: Database): void {
 
   db.exec("PRAGMA foreign_keys = OFF;");
   try {
-    db.exec(`
-      CREATE TABLE chats_new (
-        id          TEXT PRIMARY KEY,
-        name        TEXT NOT NULL DEFAULT 'New Chat',
-        created_at  INTEGER NOT NULL,
-        updated_at  INTEGER NOT NULL,
-        parent_id   TEXT REFERENCES chats_new(id) ON DELETE SET NULL,
-        is_branch   INTEGER NOT NULL DEFAULT 0,
-        model_path  TEXT,
-        system_preset_id TEXT,
-        inference_preset_id TEXT
-      );
-    `);
-    db.exec(`
-      INSERT INTO chats_new (
-        id, name, created_at, updated_at, parent_id, is_branch,
-        model_path, system_preset_id, inference_preset_id
-      )
-      SELECT
-        id, name, created_at, updated_at, parent_id, is_branch,
-        model_path, system_preset_id, inference_preset_id
-      FROM chats;
-    `);
-    db.exec("DROP TABLE chats;");
-    db.exec("ALTER TABLE chats_new RENAME TO chats;");
-    db.exec("CREATE INDEX IF NOT EXISTS idx_chats_created_at ON chats(created_at);");
-    db.exec("CREATE INDEX IF NOT EXISTS idx_chats_updated_at ON chats(updated_at);");
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      db.exec("DROP TABLE IF EXISTS chats_new;");
+      db.exec(`
+        CREATE TABLE chats_new (
+          id          TEXT PRIMARY KEY,
+          name        TEXT NOT NULL DEFAULT 'New Chat',
+          created_at  INTEGER NOT NULL,
+          updated_at  INTEGER NOT NULL,
+          parent_id   TEXT REFERENCES chats_new(id) ON DELETE SET NULL,
+          is_branch   INTEGER NOT NULL DEFAULT 0,
+          model_path  TEXT,
+          system_preset_id TEXT,
+          inference_preset_id TEXT
+        );
+      `);
+      db.exec(`
+        INSERT INTO chats_new (
+          id, name, created_at, updated_at, parent_id, is_branch,
+          model_path, system_preset_id, inference_preset_id
+        )
+        SELECT
+          id, name, created_at, updated_at, parent_id, is_branch,
+          model_path, system_preset_id, inference_preset_id
+        FROM chats;
+      `);
+      db.exec("DROP TABLE chats;");
+      db.exec("ALTER TABLE chats_new RENAME TO chats;");
+      db.exec("CREATE INDEX IF NOT EXISTS idx_chats_created_at ON chats(created_at);");
+      db.exec("CREATE INDEX IF NOT EXISTS idx_chats_updated_at ON chats(updated_at);");
+
+      const violations = db
+        .query<{ table: string; rowid: number; parent: string; fkid: number }, []>(
+          "PRAGMA foreign_key_check",
+        )
+        .all();
+      if (violations.length > 0) {
+        logError("Foreign key check failed after rebuilding chats.parent_id", violations);
+        throw new Error(
+          `Foreign key check failed after rebuilding chats.parent_id (${violations.length} violation(s)).`,
+        );
+      }
+      db.exec("COMMIT;");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback failure when transaction is no longer active.
+      }
+      throw err;
+    }
   } finally {
     db.exec("PRAGMA foreign_keys = ON;");
-  }
-
-  const violations = db
-    .query<{ table: string; rowid: number; parent: string; fkid: number }, []>(
-      "PRAGMA foreign_key_check",
-    )
-    .all();
-  if (violations.length > 0) {
-    logError("Foreign key check failed after rebuilding chats.parent_id", violations);
   }
 }
 
@@ -224,10 +239,21 @@ export function getDb(path?: string): Database {
         `The file may be corrupted. Attempting recovery by creating a fresh database.`,
       err,
     );
-    // Rename the corrupt file so the user can inspect it later
-    const corruptPath = `${resolvedPath}.corrupt.${Date.now()}`;
+    // Rename the corrupt file and any WAL/SHM sidecars so the fresh DB starts cleanly
+    const corruptStamp = Date.now();
+    const corruptPath = `${resolvedPath}.corrupt.${corruptStamp}`;
     try {
       fs.renameSync(resolvedPath, corruptPath);
+      for (const suffix of ["-wal", "-shm"]) {
+        const sidecar = `${resolvedPath}${suffix}`;
+        if (fs.existsSync(sidecar)) {
+          try {
+            fs.renameSync(sidecar, `${corruptPath}${suffix}`);
+          } catch {
+            fs.rmSync(sidecar, { force: true });
+          }
+        }
+      }
       logWarn(`[db] Corrupt database renamed to: ${corruptPath}`);
     } catch (renameErr) {
       logError(`[db] Could not rename corrupt database file:`, renameErr);
@@ -292,6 +318,7 @@ export function getDb(path?: string): Database {
       `Database schema version ${currentVersion} is newer than supported version ${LATEST_DB_VERSION}. ` +
         "Proceeding in read-only compatibility mode.",
     );
+    _db.exec("PRAGMA query_only = ON;");
     return _db;
   }
 
@@ -332,6 +359,7 @@ export function getDb(path?: string): Database {
         // No active transaction (failure happened after COMMIT).
       }
       logError("Database migration failed:", e);
+      resetDb();
       throw e;
     }
   }
@@ -484,6 +512,10 @@ export async function initDb(path?: string): Promise<void> {
   }
 
   const db = getDb(path);
+  const queryOnly = db.query<{ query_only: number }, []>("PRAGMA query_only").get()?.query_only;
+  if (queryOnly === 1) {
+    return;
+  }
   initDbSchema(db);
 
   // Seed default presets if empty

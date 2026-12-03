@@ -122,7 +122,7 @@ describe("optimizer", () => {
     expect(regularConfig.gpuLayers).toBe(32);
 
     // Leave enough KV-cache headroom that GQA and MHA land in different context brackets.
-    // 1GB weights on 6GB VRAM: ~4.5GB KV budget. MHA ~512KB/token → 8192; GQA ~128KB/token → 32768.
+    // Full GPU offload selects q8_0 KV (~1.0625 bytes/elem): MHA ~272KB/token → 16384; GQA ~68KB/token → 32768.
     const constrainedGpu: HardwareInfo = {
       ...mockHardware,
       gpus: [{ name: "Potato", vramBytes: 6 * 1024 * 1024 * 1024, backend: "cuda" }],
@@ -135,8 +135,52 @@ describe("optimizer", () => {
     const tinyMhaConfig = optimizeLoadConfig(constrainedGpu, { ...mockMeta, ...compactWeights });
 
     expect(tinyGqaConfig.contextSize).toBe(32768);
-    expect(tinyMhaConfig.contextSize).toBe(8192);
+    expect(tinyMhaConfig.contextSize).toBe(16384);
     expect(tinyGqaConfig.contextSize ?? 0).toBeGreaterThan(tinyMhaConfig.contextSize ?? 0);
+  });
+
+  it("clamps contextSize below 2048 under tight headroom and never exceeds model contextLength", () => {
+    const tinyContextModel: GgufDisplayMetadata = {
+      ...mockMeta,
+      contextLength: 1024,
+    };
+    const smallCtxConfig = optimizeLoadConfig(mockHardware, tinyContextModel);
+    expect(smallCtxConfig.contextSize).toBeLessThanOrEqual(1024);
+
+    const tightCpuHost: HardwareInfo = {
+      cpuThreads: 8,
+      totalRamBytes: 7.2 * 1024 * 1024 * 1024,
+      gpus: [],
+    };
+    const tightConfig = optimizeLoadConfig(tightCpuHost, {
+      ...mockMeta,
+      fileSizeBytes: 5 * 1024 * 1024 * 1024,
+      contextLength: 8192,
+    });
+    expect(tightConfig.contextSize).toBeLessThan(2048);
+    expect(tightConfig.contextSize).toBeGreaterThanOrEqual(512);
+  });
+
+  it("uses explicit attentionKeyLength and attentionValueLength when sizing KV cache", () => {
+    const constrainedGpu: HardwareInfo = {
+      ...mockHardware,
+      gpus: [{ name: "Mid GPU", vramBytes: 6 * 1024 * 1024 * 1024, backend: "cuda" }],
+    };
+    const standardMeta: GgufDisplayMetadata = {
+      ...mockMeta,
+      fileSizeBytes: 1 * 1024 * 1024 * 1024,
+      contextLength: 65536,
+      attentionHeadCount: 32,
+      attentionHeadCountKv: 32,
+    };
+    const wideHeadMeta: GgufDisplayMetadata = {
+      ...standardMeta,
+      attentionKeyLength: 512,
+      attentionValueLength: 512,
+    };
+    const standardConfig = optimizeLoadConfig(constrainedGpu, standardMeta);
+    const wideConfig = optimizeLoadConfig(constrainedGpu, wideHeadMeta);
+    expect(wideConfig.contextSize ?? 0).toBeLessThan(standardConfig.contextSize ?? 0);
   });
 
   it("correctly enables mlock when file size is strictly less than half of total RAM", () => {

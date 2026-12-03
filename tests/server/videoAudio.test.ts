@@ -306,4 +306,22 @@ describe("videoAudio", () => {
     expect(second).toBe(audioPath);
     expect(probed).toBe(1);
   });
+
+  it("extracts via a temporary file and leaves no partial final WAV when extraction fails", async () => {
+    const videoPath = path.join(tmpDir, "partial.mp4");
+    await Bun.write(videoPath, "video");
+    const { audioPath } = videoAudioSidecarPaths(videoPath);
+    let receivedOutputPath = "";
+    __setVideoAudioProbe(async () => true);
+    __setVideoAudioExtract(async (_input, output) => {
+      receivedOutputPath = output;
+      await Bun.write(output, "corrupt-partial");
+      return false;
+    });
+
+    expect(await resolveVideoAudioSidecar(videoPath)).toBeNull();
+    expect(receivedOutputPath).not.toBe(audioPath);
+    expect(await Bun.file(audioPath).exists()).toBe(false);
+    expect(await Bun.file(receivedOutputPath).exists()).toBe(false);
+  });
 });

@@ -132,4 +132,56 @@ describe("HardwareOptimizationModal", () => {
       (screen.getByRole("button", { name: /apply settings/i }) as HTMLButtonElement).disabled,
     ).toBe(true);
   });
+
+  it("shows model-path guidance without issuing a POST when modelPath is blank and dismisses on Escape", async () => {
+    const fetchSpy = mock(() => Promise.resolve(new Response("{}", { status: 200 })));
+    globalThis.fetch = asFetch(fetchSpy);
+    const onClose = mock();
+
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <HardwareOptimizationModal modelPath="   " onApply={() => {}} onClose={onClose} />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(
+      screen.getByText(/Enter a primary GGUF model path before running hardware optimization/i),
+    ).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts in-flight optimization requests on unmount", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    globalThis.fetch = asFetch(
+      mock((_input, init) => {
+        capturedSignal = init?.signal ?? undefined;
+        return new Promise<Response>(() => undefined);
+      }),
+    );
+
+    let view: ReturnType<typeof render> | undefined;
+    await act(async () => {
+      view = render(
+        <QueryClientProvider client={queryClient}>
+          <HardwareOptimizationModal
+            modelPath="/models/slow.gguf"
+            onApply={() => {}}
+            onClose={() => {}}
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(capturedSignal?.aborted).toBe(false);
+    await act(async () => {
+      view?.unmount();
+    });
+    expect(capturedSignal?.aborted).toBe(true);
+  });
 });

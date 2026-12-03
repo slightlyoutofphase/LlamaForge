@@ -166,6 +166,10 @@ export interface GgufDisplayMetadata {
   attentionHeadCount: number | undefined;
   /** Number of key/value attention heads, if separate from the main attention heads. */
   attentionHeadCountKv: number | undefined;
+  /** Per-head key dimension from `${arch}.attention.key_length`, when explicitly present. */
+  attentionKeyLength?: number | undefined;
+  /** Per-head value dimension from `${arch}.attention.value_length`, when explicitly present. */
+  attentionValueLength?: number | undefined;
   /** Number of transformer blocks or layers. */
   blockCount: number | undefined;
   /** Size of the feed-forward network layer. */
@@ -343,6 +347,10 @@ export interface WsTokenFrame {
   delta: string;
   /** Optional thinking trace delta content. */
   thinkingDelta?: string | undefined;
+  /** Character length of accumulated visible content immediately before `delta`. */
+  contentOffset?: number | undefined;
+  /** Character length of accumulated thinking content immediately before `thinkingDelta`. */
+  thinkingOffset?: number | undefined;
   /** Optional number of cached tokens in this delta. */
   tokensCached?: number;
   /** Optional prompt token count associated with this packet. */
@@ -792,11 +800,16 @@ export interface LoadPreset {
 /**
  * Partial load-preset write.
  *
- * `chatTemplateOverride: null` clears a saved Jinja override. Omitting the key
- * leaves the stored override unchanged. A string replaces it.
+ * `chatTemplateOverride: null` clears a saved Jinja override, and
+ * `thinkingTagOverride: null` clears a saved thinking-tag override. Omitting
+ * either key leaves the stored value unchanged.
  */
-export type LoadPresetUpdate = Omit<Partial<LoadPreset>, "chatTemplateOverride"> & {
-  chatTemplateOverride?: string | null;
+export type LoadPresetUpdate = Omit<
+  Partial<LoadPreset>,
+  "chatTemplateOverride" | "thinkingTagOverride"
+> & {
+  chatTemplateOverride?: string | null | undefined;
+  thinkingTagOverride?: ThinkingTagConfig | null | undefined;
 };
 
 /**

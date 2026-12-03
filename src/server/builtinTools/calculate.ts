@@ -78,7 +78,14 @@ let tail: Promise<void> = Promise.resolve();
  * @returns URL passed to the Bun `Worker` constructor.
  */
 export function resolveCalculateWorkerUrl(moduleUrl: string = import.meta.url): URL {
-  if (moduleUrl.endsWith(".ts")) {
+  let pathname = moduleUrl;
+  try {
+    pathname = new URL(moduleUrl).pathname;
+  } catch {
+    // Non-URL fallback string; inspect raw path without query/hash.
+    pathname = moduleUrl.split(/[?#]/)[0] ?? moduleUrl;
+  }
+  if (pathname.endsWith(".ts")) {
     return new URL("./calculateWorker.ts", moduleUrl);
   }
   return new URL("./builtinTools/calculateWorker.js", moduleUrl);
@@ -239,7 +246,11 @@ function startWorker(): CalculatorWorker {
     if (active?.worker !== created) {
       return;
     }
-    failActive(new Error(TIMEOUT_MESSAGE));
+    const detail =
+      typeof event.message === "string" && event.message.trim().length > 0
+        ? event.message.trim()
+        : "Calculator worker crashed.";
+    failActive(new Error(detail));
   };
   active = session;
   return session;

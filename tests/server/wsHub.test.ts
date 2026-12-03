@@ -382,6 +382,7 @@ describe("wsHub", () => {
     const close = mock(() => {});
     const ws = {
       send: mock(() => -1),
+      getBufferedAmount: mock(() => 1024),
       close,
       ping: mock(() => {}),
     } as unknown as ServerWebSocket<unknown>;
@@ -390,5 +391,30 @@ describe("wsHub", () => {
     broadcast({ type: "token", delta: "x" } as never);
     expect(close).not.toHaveBeenCalled();
     removeConnection(ws);
+  });
+
+  it("drops closed sockets when send returns 0 and wedged sockets exceeding buffered limit", () => {
+    const closeDead = mock(() => {});
+    const deadWs = {
+      send: mock(() => 0),
+      close: closeDead,
+      ping: mock(() => {}),
+    } as unknown as ServerWebSocket<unknown>;
+
+    addConnection(deadWs);
+    broadcast({ type: "token", delta: "x" } as never);
+    expect(closeDead).toHaveBeenCalledWith(1001, "Socket closed");
+
+    const closeWedged = mock(() => {});
+    const wedgedWs = {
+      send: mock(() => -1),
+      getBufferedAmount: mock(() => 5 * 1024 * 1024),
+      close: closeWedged,
+      ping: mock(() => {}),
+    } as unknown as ServerWebSocket<unknown>;
+
+    addConnection(wedgedWs);
+    broadcast({ type: "token", delta: "y" } as never);
+    expect(closeWedged).toHaveBeenCalledWith(1001, "Backpressure limit exceeded");
   });
 });

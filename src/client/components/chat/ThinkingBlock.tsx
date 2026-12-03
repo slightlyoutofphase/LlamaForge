@@ -4,13 +4,68 @@
  */
 
 import { ChevronDown, ChevronRight, Loader2 } from "lucide-react";
-import { memo, useEffect, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import { memo, useEffect, useRef, useState } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { thinkingHeaderLabel } from "../../../shared/generationMetrics";
 import { normalizeThinkingTrace, THINKING_TRACE_BODY_CLASS } from "../../../shared/thinkingDisplay";
+
+const THINKING_REMARK_PLUGINS = [remarkGfm, remarkMath];
+const THINKING_REHYPE_PLUGINS = [rehypeKatex];
+const LIVE_THINKING_THROTTLE_MS = 200;
+
+const THINKING_MARKDOWN_COMPONENTS: Components = {
+  a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+  img: ({ node: _node, src, alt, ...props }) => {
+    if (typeof src === "string" && src.startsWith("/api/attachments/")) {
+      return <img {...props} src={src} alt={alt ?? ""} referrerPolicy="no-referrer" />;
+    }
+    return (
+      <span
+        data-testid="blocked-external-image"
+        className="inline-block rounded border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-2 py-0.5 text-xs font-mono text-[var(--color-text-muted)]">
+        {alt ? `[External image blocked: ${alt}]` : "[External image blocked]"}
+      </span>
+    );
+  },
+};
+
+/**
+ * Throttles rapid live thinking updates while streaming and flushes immediately once finished.
+ *
+ * @param value - Latest thinking trace text.
+ * @param intervalMs - Minimum milliseconds between renders while live.
+ * @param enabled - Whether throttling is active.
+ * @returns Text to feed into the Markdown renderer.
+ */
+function useThrottledThinking(value: string, intervalMs: number, enabled: boolean): string {
+  const [shown, setShown] = useState(value);
+  const latest = useRef(value);
+  const lastFlush = useRef(0);
+  latest.current = value;
+
+  useEffect(() => {
+    if (!enabled) {
+      setShown(value);
+      return;
+    }
+    const elapsed = Date.now() - lastFlush.current;
+    if (lastFlush.current === 0 || elapsed >= intervalMs) {
+      lastFlush.current = Date.now();
+      setShown(value);
+      return;
+    }
+    const handle = setTimeout(() => {
+      lastFlush.current = Date.now();
+      setShown(latest.current);
+    }, intervalMs - elapsed);
+    return () => clearTimeout(handle);
+  }, [value, intervalMs, enabled]);
+
+  return enabled ? shown : value;
+}
 
 /**
  * Properties for the ThinkingBlock component.
@@ -33,7 +88,10 @@ interface ThinkingBlockProps {
 const ThinkingTraceBody = memo(function ThinkingTraceBody({ content }: { content: string }) {
   return (
     <div data-testid="thinking-trace" className={THINKING_TRACE_BODY_CLASS}>
-      <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
+      <ReactMarkdown
+        remarkPlugins={THINKING_REMARK_PLUGINS}
+        rehypePlugins={THINKING_REHYPE_PLUGINS}
+        components={THINKING_MARKDOWN_COMPONENTS}>
         {normalizeThinkingTrace(content)}
       </ReactMarkdown>
     </div>
@@ -79,8 +137,17 @@ function ThinkingElapsedLabel({
  * @param props - The component properties: {@link ThinkingBlockProps}.
  * @returns The rendered React element.
  */
-export function ThinkingBlock({ content, isLive, durationMs }: ThinkingBlockProps) {
+export const ThinkingBlock = memo(function ThinkingBlock({
+  content,
+  isLive,
+  durationMs,
+}: ThinkingBlockProps) {
   const [isExpanded, setIsExpanded] = useState(false);
+  const throttledContent = useThrottledThinking(
+    content,
+    LIVE_THINKING_THROTTLE_MS,
+    Boolean(isLive),
+  );
 
   useEffect(() => {
     setIsExpanded(Boolean(isLive));
@@ -107,9 +174,9 @@ export function ThinkingBlock({ content, isLive, durationMs }: ThinkingBlockProp
 
       {isExpanded && (
         <div className="p-3 pt-1 border-t border-[var(--color-border)] text-[var(--color-text-secondary)] font-mono opacity-80 overflow-auto max-h-[400px]">
-          <ThinkingTraceBody content={content} />
+          <ThinkingTraceBody content={throttledContent} />
         </div>
       )}
     </div>
   );
-}
+});

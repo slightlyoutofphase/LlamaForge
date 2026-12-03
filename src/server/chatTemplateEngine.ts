@@ -144,6 +144,29 @@ export function parseThinkTags(
 }
 
 /**
+ * Computes the longest trailing substring of `raw` that is a strict prefix
+ * of any candidate open delimiter so streaming never leaks a partial tag.
+ *
+ * @param raw - Accumulated assistant text.
+ * @param candidateTags - Open delimiters to protect against partial emission.
+ * @returns Character count to hold back from the end of `raw`.
+ */
+function longestTrailingTagPrefix(raw: string, candidateTags: readonly string[]): number {
+  let longest = 0;
+  for (const tag of candidateTags) {
+    if (!tag || tag.length <= 1) continue;
+    const maxLen = Math.min(tag.length - 1, raw.length);
+    for (let i = maxLen; i > longest; i--) {
+      if (raw.endsWith(tag.substring(0, i))) {
+        longest = i;
+        break;
+      }
+    }
+  }
+  return longest;
+}
+
+/**
  * Parses thinking tags with the configured delimiters, then the other built-in
  * pair if those delimiters miss a trace that is actually present.
  *
@@ -166,12 +189,27 @@ export function parseThinkTagsWithFallback(
   const primary = parseThinkTags(raw, openTag, closeTag, options);
   if (primary.thinking || primary.isThinking) return primary;
 
-  for (const alt of [GEMMA4_THINKING_CONFIG, DEFAULT_THINKING_CONFIG]) {
+  const fallbackConfigs = [GEMMA4_THINKING_CONFIG, DEFAULT_THINKING_CONFIG];
+  for (const alt of fallbackConfigs) {
     if (alt.openTag === openTag && alt.closeTag === closeTag) continue;
     if (!raw.includes(alt.openTag)) continue;
     const parsed = parseThinkTags(raw, alt.openTag, alt.closeTag, options);
     if (parsed.thinking || parsed.isThinking) return parsed;
   }
+
+  if (options?.final !== true && openTag && closeTag) {
+    const heldBack = longestTrailingTagPrefix(raw, [
+      openTag,
+      ...fallbackConfigs.map((cfg) => cfg.openTag),
+    ]);
+    if (heldBack > 0) {
+      const heldContent = raw.substring(0, Math.max(0, raw.length - heldBack));
+      if (heldContent.length < primary.content.length) {
+        return { content: heldContent, thinking: "", isThinking: false };
+      }
+    }
+  }
+
   return primary;
 }
 
@@ -295,7 +333,9 @@ export function inferNativeReasoningReuse(
   if (storedSource === "native") return true;
   if (storedSource === "tags") return false;
   if (!thinkingContent) return false;
-  return parseThinkTags(rawContent, openTag, closeTag).thinking.length === 0;
+  return (
+    parseThinkTagsWithFallback(rawContent, openTag, closeTag, { final: true }).thinking.length === 0
+  );
 }
 
 /**
@@ -344,16 +384,20 @@ export function shouldReconstructPreservedAssistantContent(options: {
   openTag: string;
 }): boolean {
   if (!options.preserveThinking || options.sendReasoningContent) return false;
-  return options.openTag.includes("<think>");
+  const trimmed = options.openTag.trim();
+  if (!trimmed) return false;
+  return !trimmed.startsWith("<|channel>");
 }
 
 /**
  * Rebuilds tagged assistant text so templates that extract thinking from
- * `content` (Qwen / froggeric) can replay traces when `preserve_thinking` is
- * on, without setting `reasoning_content` on historical turns.
+ * `content` (Qwen / froggeric / custom tags) can replay traces when `preserve_thinking`
+ * is on, without setting `reasoning_content` on historical turns.
  *
- * Prefers persisted `rawContent` when it already contains the open tag.
- * Otherwise wraps `thinkingContent` in the model's open/close tags.
+ * Prefers persisted `rawContent` only when thinking was extracted from tags and
+ * `rawContent` actually parses a non-empty thinking block; native traces whose
+ * prose incidentally mentions the open tag are always wrapped so reasoning is
+ * never lost.
  *
  * @param message - Persisted assistant fields used to rebuild the body.
  * @param thinkingConfig - Open/close tags for the loaded model.
@@ -364,11 +408,17 @@ export function reconstructPreservedAssistantContent(
     content: string;
     rawContent: string;
     thinkingContent?: string | undefined;
+    thinkingSource?: "native" | "tags" | undefined;
   },
   thinkingConfig: Pick<ThinkingTagConfig, "openTag" | "closeTag">,
 ): string {
   const { openTag, closeTag } = thinkingConfig;
-  if (openTag && message.rawContent.includes(openTag)) {
+  if (
+    message.thinkingSource !== "native" &&
+    openTag &&
+    closeTag &&
+    parseThinkTags(message.rawContent, openTag, closeTag, { final: true }).thinking.length > 0
+  ) {
     return message.rawContent;
   }
   if (message.thinkingContent && openTag && closeTag) {

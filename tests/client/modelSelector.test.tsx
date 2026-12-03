@@ -687,4 +687,148 @@ describe("ModelSelector Component", () => {
       thinkingTagOverride: preset.thinkingTagOverride,
     });
   });
+
+  it("exposes Unload in ModelLibraryPanel and disables Unload while generating in both views", async () => {
+    const unloadSpy = mock(async () => {});
+    useAppStore.setState({
+      models: [],
+      unloadModel: unloadSpy,
+      serverStatus: "running",
+      isGenerating: true,
+      isWaitingForToolApproval: false,
+    });
+
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <ModelSelector />
+        </QueryClientProvider>,
+      );
+    });
+    const selectorUnload = screen.getByRole("button", {
+      name: /Unload Active System/i,
+    }) as HTMLButtonElement;
+    expect(selectorUnload.disabled).toBe(true);
+    fireEvent.click(selectorUnload);
+    expect(unloadSpy).not.toHaveBeenCalled();
+
+    cleanup();
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <ModelLibraryPanel />
+        </QueryClientProvider>,
+      );
+    });
+    const libraryUnloadDisabled = screen.getByRole("button", {
+      name: /^Unload$/i,
+    }) as HTMLButtonElement;
+    expect(libraryUnloadDisabled.disabled).toBe(true);
+
+    await act(async () => {
+      useAppStore.setState({ isGenerating: false });
+    });
+    const libraryUnloadEnabled = screen.getByRole("button", {
+      name: /^Unload$/i,
+    }) as HTMLButtonElement;
+    expect(libraryUnloadEnabled.disabled).toBe(false);
+    fireEvent.click(libraryUnloadEnabled);
+    expect(unloadSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("notifies and keeps MultimodalGuardModal open when creating a replacement chat fails", async () => {
+    const modelPath = "D:/models/text-only.gguf";
+    const loadSpy = mock().mockResolvedValue(true);
+    global.fetch = asFetch(
+      mock((input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/presets/load")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify([
+                {
+                  id: "text-preset",
+                  name: "Text Preset",
+                  modelPath,
+                  isDefault: true,
+                  isReadonly: false,
+                  config: createDefaultLoadConfig(modelPath),
+                  createdAt: 1,
+                  updatedAt: 1,
+                },
+              ]),
+              { headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        if (url.includes("/api/chats") && init?.method === "POST") {
+          return Promise.resolve(new Response("disk full", { status: 500 }));
+        }
+        return Promise.resolve(new Response("[]"));
+      }),
+    );
+
+    useAppStore.setState({
+      models: [
+        {
+          publisher: "lab",
+          modelName: "Text Only",
+          primaryPath: modelPath,
+          metadata: ggufDisplayMetadata({
+            name: "Text Only",
+            hasVisionEncoder: false,
+            hasAudioEncoder: false,
+          }),
+        },
+      ],
+      messages: [
+        {
+          id: "m1",
+          chatId: "c1",
+          role: "user",
+          content: "describe",
+          rawContent: "describe",
+          createdAt: 1,
+          position: 0,
+          attachments: [
+            {
+              id: "a1",
+              messageId: "m1",
+              fileName: "photo.png",
+              mimeType: "image/png",
+              filePath: "c1/m1/photo.png",
+              createdAt: 1,
+            },
+          ],
+        },
+      ],
+      loadModel: loadSpy,
+      serverStatus: "idle",
+      loadedModel: null,
+      isGenerating: false,
+      notifications: [],
+    });
+
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <ModelLibraryPanel />
+        </QueryClientProvider>,
+      );
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: /Text Only/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Text Preset/i }));
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Start New Chat/i }));
+    });
+
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(loadSpy).not.toHaveBeenCalled();
+    expect(
+      useAppStore.getState().notifications.some((n) => n.message.includes("Failed to create chat")),
+    ).toBe(true);
+  });
 });

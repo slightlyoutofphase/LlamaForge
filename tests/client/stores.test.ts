@@ -1486,4 +1486,250 @@ describe("stores logic", () => {
     expect(stored.at(-1)).toBe("[info] newest");
     expect(stored[1]).toBe("line-501");
   });
+
+  it("preserves repeated substrings during offset-based buffered token replay and restores generationId", async () => {
+    const originalWebSocket = globalThis.WebSocket;
+    class MockWebSocket {
+      static OPEN = 1;
+      static CLOSED = 3;
+      static CONNECTING = 0;
+      static instance: MockWebSocket | null = null;
+      readyState = MockWebSocket.OPEN;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onopen: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      send = mock(() => {});
+      close = mock(() => {
+        this.readyState = MockWebSocket.CLOSED;
+      });
+      constructor() {
+        MockWebSocket.instance = this;
+      }
+    }
+    globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket;
+
+    try {
+      act(() => {
+        useAppStore.setState({ currentChatId: "chat-other", messages: [] });
+        useAppStore.getState().connectWs();
+      });
+
+      // Buffer tokens for chat-bg where "100" + "000" would be corrupted by suffix-prefix heuristic.
+      act(() => {
+        MockWebSocket.instance?.onmessage?.({
+          data: JSON.stringify({
+            type: "token",
+            chatId: "chat-bg",
+            messageId: "a1",
+            generationId: "gen-bg-1",
+            delta: "000",
+            contentOffset: 3,
+          }),
+        });
+      });
+
+      globalThis.fetch = asFetch(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/chats/chat-bg/context-usage")) {
+          return new Response(JSON.stringify({ usedTokens: 10, contextSize: 4096 }), {
+            status: 200,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            id: "chat-bg",
+            name: "BG",
+            messages: [
+              {
+                id: "a1",
+                chatId: "chat-bg",
+                role: "assistant",
+                content: "100",
+                rawContent: "100",
+                position: 0,
+                createdAt: 1,
+              },
+            ],
+            totalMessages: 1,
+          }),
+          { status: 200 },
+        );
+      });
+
+      await act(async () => {
+        await useAppStore.getState().loadChat("chat-bg");
+      });
+
+      const state = useAppStore.getState();
+      expect(state.messages[0]?.content).toBe("100000");
+      expect(state.isGenerating).toBe(true);
+      expect(state.currentGenerationId).toBe("gen-bg-1");
+    } finally {
+      globalThis.WebSocket = originalWebSocket;
+    }
+  });
+
+  it("triggers fetchServerStatus on WS status transition and re-resolves loadedModel across path formats", async () => {
+    const originalWebSocket = globalThis.WebSocket;
+    class MockWebSocket {
+      static OPEN = 1;
+      static CLOSED = 3;
+      static CONNECTING = 0;
+      static instance: MockWebSocket | null = null;
+      readyState = MockWebSocket.OPEN;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onopen: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      send = mock(() => {});
+      close = mock(() => {
+        this.readyState = MockWebSocket.CLOSED;
+      });
+      constructor() {
+        MockWebSocket.instance = this;
+      }
+    }
+    globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket;
+
+    let statusFetches = 0;
+    globalThis.fetch = asFetch(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/server/status") {
+        statusFetches += 1;
+        return new Response(
+          JSON.stringify({
+            status: "running",
+            config: { ...testLoadConfig, modelPath: "D:\\Models\\Llama.gguf" },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/models") {
+        return new Response(
+          JSON.stringify([
+            {
+              publisher: "Meta",
+              modelName: "Llama",
+              primaryPath: "d:/models/llama.gguf",
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    try {
+      act(() => {
+        useAppStore.setState({ serverStatus: "idle", loadedModel: null, models: [] });
+        useAppStore.getState().connectWs();
+      });
+
+      await act(async () => {
+        MockWebSocket.instance?.onmessage?.({
+          data: JSON.stringify({ type: "server_status", status: "loading" }),
+        });
+        await Bun.sleep(10);
+      });
+      expect(statusFetches).toBeGreaterThanOrEqual(1);
+
+      await act(async () => {
+        await useAppStore.getState().fetchModels();
+      });
+      expect(useAppStore.getState().loadedModel?.publisher).toBe("Meta");
+    } finally {
+      globalThis.WebSocket = originalWebSocket;
+    }
+  });
+
+  it("suppresses late tokens after stopGeneration, resets state on unloadChat, and keeps totalMessages symmetric on send failure", async () => {
+    const originalWebSocket = globalThis.WebSocket;
+    class MockWebSocket {
+      static OPEN = 1;
+      static CLOSED = 3;
+      static CONNECTING = 0;
+      static instance: MockWebSocket | null = null;
+      readyState = MockWebSocket.OPEN;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onopen: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      send = mock(() => {});
+      close = mock(() => {
+        this.readyState = MockWebSocket.CLOSED;
+      });
+      constructor() {
+        MockWebSocket.instance = this;
+      }
+    }
+    globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket;
+
+    try {
+      act(() => {
+        useAppStore.setState({
+          currentChatId: "c1",
+          messages: [
+            {
+              id: "a1",
+              chatId: "c1",
+              role: "assistant",
+              content: "hi",
+              rawContent: "hi",
+              position: 0,
+              createdAt: 1,
+            },
+          ],
+          totalMessages: 1,
+          isGenerating: true,
+          currentGenerationId: "g1",
+          promptCacheStats: { totalEvaluated: 10, totalCached: 5 },
+        });
+        useAppStore.getState().connectWs();
+      });
+
+      act(() => {
+        useAppStore.getState().stopGeneration();
+      });
+      expect(useAppStore.getState().isGenerating).toBe(false);
+      expect(useAppStore.getState().currentGenerationId).toBeNull();
+
+      // Late token after stopGeneration must be ignored.
+      act(() => {
+        MockWebSocket.instance?.onmessage?.({
+          data: JSON.stringify({
+            type: "token",
+            chatId: "c1",
+            messageId: "a1",
+            generationId: "g1",
+            delta: " late",
+          }),
+        });
+      });
+      expect(useAppStore.getState().messages[0]?.content).toBe("hi");
+      expect(useAppStore.getState().isGenerating).toBe(false);
+
+      // Failed send decrements totalMessages back to 1.
+      globalThis.fetch = asFetch(async () => new Response(null, { status: 500 }));
+      await act(async () => {
+        await expect(useAppStore.getState().sendMessage("fail")).rejects.toThrow();
+      });
+      expect(useAppStore.getState().totalMessages).toBe(1);
+
+      // unloadChat clears isGenerating, currentGenerationId, and promptCacheStats.
+      act(() => {
+        useAppStore.setState({
+          isGenerating: true,
+          currentGenerationId: "g2",
+          promptCacheStats: { totalEvaluated: 10, totalCached: 5 },
+        });
+        useAppStore.getState().unloadChat();
+      });
+      expect(useAppStore.getState().isGenerating).toBe(false);
+      expect(useAppStore.getState().currentGenerationId).toBeNull();
+      expect(useAppStore.getState().promptCacheStats).toBeNull();
+    } finally {
+      globalThis.WebSocket = originalWebSocket;
+    }
+  });
 });

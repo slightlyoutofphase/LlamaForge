@@ -42,22 +42,6 @@ export function resetTokenCountCache(): void {
   tokenizerEpoch += 1;
 }
 
-/**
- * Rough group size used only to choose a starting cut.
- *
- * The number that decides whether the prompt fits is always
- * {@link countTemplatedPromptTokens}. This hint is not returned to callers.
- *
- * @param group - Messages that must be kept or dropped together.
- * @returns A positive size hint.
- */
-function estimateGroupTokens(group: readonly ChatMessage[]): number {
-  let tokens = 1;
-  for (const message of group) {
-    tokens += message.content.length + sumMessageVirBudget(message);
-  }
-  return tokens;
-}
 const DEFAULT_CTX_SIZE = 4096;
 const DEFAULT_RESERVED_TOKENS = 512;
 const MIN_RESERVED_TOKENS = 128;
@@ -313,11 +297,40 @@ function cloneMessage(message: ChatMessage): ChatMessage {
 /**
  * Computes the reserved completion-token budget that must remain free in the context window.
  *
+ * When `maxTokens` meets or exceeds the context window (a common default where
+ * `maxTokens` is an output ceiling rather than a literal full-window reservation),
+ * the reservation is clamped so the prompt budget stays strictly positive and
+ * overflow checks are never silently disabled.
+ *
  * @param maxTokens - Requested generation token budget.
- * @returns Reserved prompt budget after enforcing the minimum floor.
+ * @param ctxSize - Normalized context window size.
+ * @returns Reserved completion budget strictly less than `ctxSize` (when `ctxSize > 1`).
  */
-function getReservedTokens(maxTokens: number): number {
-  return Math.max(MIN_RESERVED_TOKENS, normalizeMaxTokens(maxTokens));
+function getReservedTokens(maxTokens: number, ctxSize: number): number {
+  const requested = Math.max(MIN_RESERVED_TOKENS, normalizeMaxTokens(maxTokens));
+  if (requested >= ctxSize) {
+    return Math.min(MIN_RESERVED_TOKENS, Math.floor(ctxSize / 2));
+  }
+  return Math.min(requested, Math.max(0, ctxSize - 1));
+}
+
+/**
+ * Formats an overflow policy identifier for user-facing error messages.
+ *
+ * @param policy - Active context overflow policy.
+ * @returns Human-readable policy label.
+ */
+function formatOverflowPolicyLabel(
+  policy: "StopAtLimit" | "TruncateMiddle" | "RollingWindow",
+): string {
+  switch (policy) {
+    case "TruncateMiddle":
+      return "Truncate Middle";
+    case "RollingWindow":
+      return "Rolling Window";
+    default:
+      return "Stop At Limit";
+  }
 }
 
 /**
@@ -425,23 +438,21 @@ export async function truncateMessages(
     return getPromptTokens([...subset], port, tokenOptions, indexes);
   };
 
+  const normalizedCtxSize = normalizeCtxSize(ctxSize);
+  const reservedTokens = getReservedTokens(maxTokens, normalizedCtxSize);
+  const maxPromptTokens = Math.max(1, normalizedCtxSize - reservedTokens);
+
   if (overflowPolicy === "StopAtLimit") {
-    const reservedTokens = getReservedTokens(maxTokens);
-    const maxPromptTokens = normalizeCtxSize(ctxSize) - reservedTokens;
-    if (maxPromptTokens > 0) {
-      const currentTokens = await countSubset(rawMessages);
-      if (currentTokens > maxPromptTokens) {
-        throw new ContextOverflowError();
-      }
+    const currentTokens = await countSubset(rawMessages);
+    if (currentTokens > maxPromptTokens) {
+      throw new ContextOverflowError(
+        `Conversation exceeds the context window (Stop At Limit). Counted ${currentTokens} tokens against a ${maxPromptTokens} token prompt budget.`,
+      );
     }
     return rawMessages;
   }
 
   const messages = [...rawMessages].map(cloneMessage);
-  const normalizedCtxSize = normalizeCtxSize(ctxSize);
-  const reservedTokens = getReservedTokens(maxTokens);
-  const maxPromptTokens = normalizedCtxSize - reservedTokens;
-  if (maxPromptTokens <= 0) return messages;
 
   let currentTokens = await countSubset(messages);
   if (currentTokens <= maxPromptTokens) return messages;
@@ -449,26 +460,6 @@ export async function truncateMessages(
   const protectedPrefix = getProtectedPrefixLength(messages, roleSystemPrompt);
   const keepLastCount = 1;
   const groups = groupMessagesAtomically(messages);
-
-  /**
-   * Estimates the token cost of the groups that would remain after a cut.
-   *
-   * Prefix sums are taken from the groups still present, so a later pass does not
-   * reuse sums from groups that have already been removed.
-   *
-   * @param startGroupIndex - First group that may be removed.
-   * @param removeCount - How many groups to drop from that point.
-   * @returns Estimated tokens, including constant request overhead.
-   */
-  const estimateRemaining = (startGroupIndex: number, removeCount: number): number => {
-    const estimates = groups.map((group) => estimateGroupTokens(group));
-    const prefix: number[] = [0];
-    for (const estimate of estimates) prefix.push((prefix.at(-1) ?? 0) + estimate);
-    const afterIndex = Math.min(groups.length, startGroupIndex + removeCount);
-    const keptBefore = prefix[startGroupIndex] ?? 0;
-    const keptAfter = (prefix[groups.length] ?? 0) - (prefix[afterIndex] ?? 0);
-    return keptBefore + keptAfter;
-  };
 
   const removeGroupsUntilFit = async (
     startGroupIndex: number,
@@ -484,25 +475,40 @@ export async function truncateMessages(
     );
     if (maxK <= 0) return;
 
-    let removeCount = maxK;
-    for (let count = 1; count <= maxK; count++) {
-      if (estimateRemaining(startGroupIndex, count) <= maxPromptTokens) {
-        removeCount = count;
-        break;
+    const subsetAfterRemoving = (count: number): ChatMessage[] => [
+      ...groups.slice(0, startGroupIndex).flat(),
+      ...groups.slice(startGroupIndex + count).flat(),
+    ];
+
+    let low = 1;
+    let high = maxK;
+    let bestCount: number | null = null;
+    let bestTokens = currentTokens;
+    let tokensAtMaxK: number | null = null;
+
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2);
+      const tokens = await countSubset(subsetAfterRemoving(mid));
+      if (mid === maxK) {
+        tokensAtMaxK = tokens;
+      }
+      if (tokens <= maxPromptTokens) {
+        bestCount = mid;
+        bestTokens = tokens;
+        high = mid - 1;
+      } else {
+        low = mid + 1;
       }
     }
-    groups.splice(startGroupIndex, removeCount);
 
-    currentTokens = await countSubset(groups.flat());
-    while (currentTokens > maxPromptTokens) {
-      const nextLastRemovable =
-        keepLastCount > 0 ? Math.max(startGroupIndex, groups.length - 1) - 1 : groups.length - 1;
-      const canDrop =
-        startGroupIndex <= nextLastRemovable && groups.length - 1 >= minRemainingGroups;
-      if (!canDrop || startGroupIndex >= groups.length) break;
-      groups.splice(startGroupIndex, 1);
-      currentTokens = await countSubset(groups.flat());
+    if (bestCount !== null) {
+      groups.splice(startGroupIndex, bestCount);
+      currentTokens = bestTokens;
+      return;
     }
+
+    groups.splice(startGroupIndex, maxK);
+    currentTokens = tokensAtMaxK ?? (await countSubset(groups.flat()));
   };
 
   if (overflowPolicy === "TruncateMiddle") {
@@ -528,7 +534,7 @@ export async function truncateMessages(
 
   if (currentTokens > maxPromptTokens) {
     throw new ContextOverflowError(
-      `Conversation exceeds the context window (Stop At Limit). counted ${currentTokens} tokens against a ${maxPromptTokens} token prompt budget.`,
+      `Conversation exceeds the context window (${formatOverflowPolicyLabel(overflowPolicy)}). Counted ${currentTokens} tokens against a ${maxPromptTokens} token prompt budget.`,
     );
   }
 

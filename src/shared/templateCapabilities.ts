@@ -68,11 +68,11 @@ export function modelPathsMatch(left: string | undefined, right: string | undefi
  * Picks the Jinja template that should control `preserve_thinking` availability.
  *
  * Preference order:
- * 1. The template actually loaded into llama-server (`chatTemplateContent`)
- * 2. A load-preset override that contains `preserve_thinking` (so pasting a
- *    current template enables the control even when another preset matches first)
- * 3. The load preset that produced the running config, then any override
- * 4. The GGUF-embedded chat template
+ * 1. The template actually loaded into llama-server (`loadedTemplate`) — authoritative
+ *    whenever non-empty so unrelated load presets cannot misreport server capabilities.
+ * 2. The load preset that produced the running config (`loadedPresetId`), then any
+ *    matching preset override when no loaded template was supplied.
+ * 3. The GGUF-embedded chat template.
  *
  * @param options - Loaded config, scanned model, and load presets.
  * @returns The effective template and its provenance, or `null` when none exist.
@@ -89,9 +89,9 @@ export function resolveChatTemplateForCapabilities(options: {
   }>;
 }): ResolvedChatTemplate | null {
   const loaded = options.loadedTemplate?.trim();
-  if (loaded && /\bpreserve_thinking\b/.test(loaded)) {
+  if (loaded) {
     const provenance: ChatTemplateProvenance =
-      options.ggufTemplate && loaded === options.ggufTemplate ? "gguf" : "loaded";
+      options.ggufTemplate && loaded === options.ggufTemplate.trim() ? "gguf" : "loaded";
     return { template: loaded, provenance };
   }
 
@@ -101,32 +101,26 @@ export function resolveChatTemplateForCapabilities(options: {
   const byId = options.loadedPresetId
     ? matching.find((preset) => preset.id === options.loadedPresetId)
     : undefined;
+
+  if (typeof byId?.chatTemplateOverride === "string" && byId.chatTemplateOverride.trim()) {
+    return { template: byId.chatTemplateOverride, provenance: "override" };
+  }
+
   const withPreserveThinking = matching.find(
     (preset) =>
       typeof preset.chatTemplateOverride === "string" &&
-      /\bpreserve_thinking\b/.test(preset.chatTemplateOverride),
+      /\bpreserve_thinking\b/.test(stripJinjaComments(preset.chatTemplateOverride)),
   );
   if (withPreserveThinking?.chatTemplateOverride) {
     return { template: withPreserveThinking.chatTemplateOverride, provenance: "override" };
   }
 
-  const override =
-    (typeof byId?.chatTemplateOverride === "string" && byId.chatTemplateOverride.trim()
-      ? byId.chatTemplateOverride
-      : undefined) ||
-    matching.find(
-      (preset) =>
-        typeof preset.chatTemplateOverride === "string" && preset.chatTemplateOverride.trim(),
-    )?.chatTemplateOverride;
-
-  if (typeof override === "string" && override.trim()) {
-    return { template: override, provenance: "override" };
-  }
-
-  if (loaded) {
-    const provenance: ChatTemplateProvenance =
-      options.ggufTemplate && loaded === options.ggufTemplate ? "gguf" : "loaded";
-    return { template: loaded, provenance };
+  const fallbackOverride = matching.find(
+    (preset) =>
+      typeof preset.chatTemplateOverride === "string" && preset.chatTemplateOverride.trim(),
+  )?.chatTemplateOverride;
+  if (fallbackOverride) {
+    return { template: fallbackOverride, provenance: "override" };
   }
 
   const gguf = options.ggufTemplate?.trim();
@@ -270,14 +264,15 @@ export function analyzeTemplateCapabilities(templateStr: string): TemplateCapabi
     return null;
   }
 
-  const hasPreserveThinking = /\bpreserve_thinking\b/.test(templateStr);
+  const source = stripJinjaComments(templateStr);
+  const hasPreserveThinking = /\bpreserve_thinking\b/.test(source);
 
   if (!hasPreserveThinking) {
     return null;
   }
 
   // Pattern 1: explicit default filter, e.g. preserve_thinking | default(false)
-  const defaultFilterMatch = templateStr.match(
+  const defaultFilterMatch = source.match(
     /preserve_thinking\s*\|\s*default\s*\(\s*(true|false)\s*\)/i,
   );
   if (defaultFilterMatch?.[1]) {
@@ -289,7 +284,7 @@ export function analyzeTemplateCapabilities(templateStr: string): TemplateCapabi
 
   // Pattern 2: undefined treated as true, e.g.
   // "preserve_thinking is undefined or preserve_thinking is true"
-  const undefinedTrueMatch = templateStr.match(
+  const undefinedTrueMatch = source.match(
     /preserve_thinking\s+is\s+undefined\s+or\s+preserve_thinking\s+is\s+true/i,
   );
   if (undefinedTrueMatch) {
@@ -298,7 +293,7 @@ export function analyzeTemplateCapabilities(templateStr: string): TemplateCapabi
 
   // Pattern 3: defined check without explicit true default, e.g.
   // "preserve_thinking is defined and preserve_thinking"
-  const definedCheckMatch = templateStr.match(
+  const definedCheckMatch = source.match(
     /preserve_thinking\s+is\s+defined\s+and\s+preserve_thinking/i,
   );
   if (definedCheckMatch) {

@@ -69,6 +69,7 @@ type Kernel32 = {
 let kernel32: Kernel32 | null = null;
 let consoleCallback: JSCallback | null = null;
 let jobHandle: unknown = null;
+let forceExitTriggered = false;
 
 /**
  * Loads kernel32 once. Non-Windows platforms never call this.
@@ -118,6 +119,10 @@ function isLiveHandle(handle: unknown): boolean {
  */
 function ensureKillOnCloseJob(): unknown {
   if (isLiveHandle(jobHandle)) return jobHandle;
+  if (process.arch !== "x64" && process.arch !== "arm64") {
+    logDebug("[windowsLifetime] Skipping JobObject struct layout on non-64-bit arch", process.arch);
+    return null;
+  }
   const lib = loadKernel32();
   if (!lib) return null;
   const job = lib.symbols.CreateJobObjectW(null, null);
@@ -173,22 +178,35 @@ export function attachChildProcessToParentLifetime(pid: number): void {
 }
 
 /**
- * Registers a Windows console-control handler that force-exits on window close.
+ * Registers a Windows console-control handler and eagerly initializes the
+ * kill-on-close Win32 Job Object.
  *
- * The callback is retained for the process lifetime so the FFI trampoline is
- * not garbage-collected. Ctrl+C is not consumed here.
+ * Note on Bun FFI `threadsafe: true` callbacks: Windows invokes the
+ * `HandlerRoutine` on a dedicated OS control thread, and Bun marshals
+ * `threadsafe: true` callbacks asynchronously onto the JS event loop (so the
+ * native trampoline returns before JS finishes). Therefore:
+ * 1. The Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) is the
+ *    authoritative synchronous kernel guarantee that `llama-server` dies
+ *    whenever this process terminates, even under forced console closure.
+ * 2. The console-control callback provides best-effort JS-thread teardown
+ *    (`onForceExit`), guarded against duplicate invocations.
  *
- * @param onForceExit - Synchronous shutdown. It must kill child processes and exit.
+ * @param onForceExit - Shutdown hook invoked on console close/logoff/shutdown.
  * @returns No return value.
  */
 export function installWindowsConsoleCloseHandler(onForceExit: () => void): void {
   if (process.platform !== "win32") return;
+  // Initialize the kill-on-close Job Object eagerly at startup so child
+  // termination never depends solely on the asynchronous FFI console callback.
+  ensureKillOnCloseJob();
   if (consoleCallback) return;
   const lib = loadKernel32();
   if (!lib) return;
   consoleCallback = new JSCallback(
     (ctrlType: number) => {
       if (!consoleControlForcesExit(ctrlType)) return 0;
+      if (forceExitTriggered) return 1;
+      forceExitTriggered = true;
       try {
         onForceExit();
       } catch (err) {

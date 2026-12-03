@@ -77,4 +77,21 @@ describe("attachmentServe", () => {
     );
     expect(missing.headers.get("Content-Disposition")).toContain('filename="test_vid.mp4"');
   });
+
+  it("returns 416 for unsatisfiable Range headers, encodes non-ASCII names, and forces attachment for SVG", async () => {
+    const file = Bun.file(TEST_VID_PATH);
+    const unsatisfiable = await serveAttachmentFile(
+      TEST_VID_PATH,
+      new Request("http://localhost/test_vid.mp4", { headers: { Range: "bytes=99999999-" } }),
+    );
+    expect(unsatisfiable.status).toBe(416);
+    expect(unsatisfiable.headers.get("Content-Range")).toBe(`bytes */${file.size}`);
+
+    expect(isInlineMediaMime("image/svg+xml")).toBe(false);
+    expect(attachmentContentDisposition("diagram.svg", "image/svg+xml")).toContain("attachment");
+
+    const unicodeDisposition = attachmentContentDisposition("café\\report.pdf", "application/pdf");
+    expect(unicodeDisposition).toContain('filename="caf_report.pdf"');
+    expect(unicodeDisposition).toContain("filename*=UTF-8''caf%C3%A9report.pdf");
+  });
 });

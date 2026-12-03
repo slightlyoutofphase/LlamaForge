@@ -3,12 +3,13 @@
  * Tests for draft inputs that wait to parse until the text is complete.
  */
 
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, mock } from "bun:test";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import {
   formatStopStrings,
   NumberDraftInput,
+  ParsedTextDraftInput,
   parseSequenceBreakers,
   parseStopStrings,
   parseTensorSplit,
@@ -118,5 +119,46 @@ describe("NumberDraftInput", () => {
     fireEvent.change(input, { target: { value: "-2" } });
     fireEvent.blur(input);
     expect(input.value).toBe("-2");
+  });
+});
+
+describe("ParsedTextDraftInput", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("resets validity to true when committedText updates after an invalid blur", () => {
+    const onValidityChange = mock();
+    const { rerender } = render(
+      <ParsedTextDraftInput
+        id="tensorSplit"
+        committedText="1,1"
+        parse={parseTensorSplit}
+        onCommit={() => {}}
+        onValidityChange={onValidityChange}
+      />,
+    );
+
+    const input = screen.getByRole("textbox") as HTMLInputElement;
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "3,,1" } });
+    fireEvent.blur(input);
+
+    expect(onValidityChange).toHaveBeenLastCalledWith(false);
+    expect(screen.getByRole("alert")).toBeTruthy();
+
+    rerender(
+      <ParsedTextDraftInput
+        id="tensorSplit"
+        committedText="2,2"
+        parse={parseTensorSplit}
+        onCommit={() => {}}
+        onValidityChange={onValidityChange}
+      />,
+    );
+
+    expect(input.value).toBe("2,2");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(onValidityChange).toHaveBeenLastCalledWith(true);
   });
 });

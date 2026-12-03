@@ -10,7 +10,9 @@
 import type { ServerWebSocket } from "bun";
 import type { GenerationAbortReason } from "./generationRegistry";
 import { logError } from "./logger";
-import { getConnectionCount, recordActivity } from "./wsHub";
+import { abortAllGenerations, abortGeneration } from "./streamProxy";
+import { cancelPendingApprovals } from "./tools";
+import { getConnectionCount, hasConnection, recordActivity } from "./wsHub";
 
 /**
  * Reads a JSON object field as a string.
@@ -25,21 +27,14 @@ function readString(record: Record<string, unknown>, key: string): string | null
 }
 
 /**
- * Aborts every active generation when no browser socket remains.
- *
- * The connection count is checked again after the dynamic import so a socket
- * that connected while the module was loading does not lose its stream.
+ * Aborts every active generation synchronously when no browser socket remains.
  *
  * @param reason - Why the generations are stopping.
- * @returns A promise that resolves once the abort has been requested.
+ * @returns No return value.
  */
-async function abortIfNoClients(reason: GenerationAbortReason): Promise<void> {
-  if (getConnectionCount() !== 0) return;
-  const { abortAllGenerations } = await import("./streamProxy");
+function abortIfNoClients(reason: GenerationAbortReason): void {
   if (getConnectionCount() !== 0) return;
   abortAllGenerations(reason);
-  const { cancelPendingApprovals } = await import("./tools");
-  if (getConnectionCount() !== 0) return;
   cancelPendingApprovals(undefined, reason === "unloaded" ? "unloaded" : "disconnected");
 }
 
@@ -80,14 +75,12 @@ export async function dispatchClientFrame(
   const frame = parsed as Record<string, unknown>;
   if (frame["type"] === "heartbeat") return;
   if (frame["type"] === "session_close") {
-    // The closing tab is still in the connection set. Another open tab must
-    // keep its generation; only the last tab stops inference.
-    if (getConnectionCount() > 1) return;
-    const { abortAllGenerations } = await import("./streamProxy");
-    if (getConnectionCount() > 1) return;
+    // Only stop inference when no other browser tab is connected.
+    // Check synchronously with static imports so a concurrent reconnect cannot race.
+    const count = getConnectionCount();
+    const isSoleClient = count === 0 || (count === 1 && hasConnection(ws));
+    if (!isSoleClient) return;
     abortAllGenerations("disconnected");
-    const { cancelPendingApprovals } = await import("./tools");
-    if (getConnectionCount() > 1) return;
     cancelPendingApprovals(undefined, "disconnected");
     return;
   }
@@ -95,7 +88,6 @@ export async function dispatchClientFrame(
     const chatId = readString(frame, "chatId");
     if (!chatId) return;
     const generationId = readString(frame, "generationId");
-    const { abortGeneration } = await import("./streamProxy");
     if (generationId) abortGeneration(generationId, "cancelled");
     // The follow-up after a tool call uses a new generation id. Stop must
     // reach that generation even when the client still has the previous id.
@@ -113,5 +105,5 @@ export async function dispatchClientFrame(
  * @returns A promise that resolves once the empty-client check has finished.
  */
 export async function handleClientSocketClosed(): Promise<void> {
-  await abortIfNoClients("disconnected");
+  abortIfNoClients("disconnected");
 }

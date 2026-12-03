@@ -227,6 +227,43 @@ describe("chatTemplateEngine", () => {
         isThinking: false,
       });
     });
+
+    it("holds back trailing partial prefixes of fallback tags during streaming", () => {
+      const state = {
+        fullRawContent: "",
+        prevContent: "",
+        prevThinking: "",
+        usedNativeReasoning: false,
+      };
+      const step1 = applyAssistantStreamDelta(state, "<|chan", "", "<think>", "</think>");
+      expect(step1.contentDelta).toBe("");
+      expect(step1.thinkingDelta).toBe("");
+
+      const step2 = applyAssistantStreamDelta(
+        state,
+        "nel>thought\nplan",
+        "",
+        "<think>",
+        "</think>",
+      );
+      expect(step2.contentDelta).toBe("");
+      expect(step2.thinkingDelta).toBe("plan");
+      expect(step2.isThinking).toBe(true);
+
+      const step3 = applyAssistantStreamDelta(state, "<channel|>done", "", "<think>", "</think>");
+      expect(step3.contentDelta).toBe("done");
+      expect(step3.isThinking).toBe(false);
+    });
+
+    it("flushes held-back fallback prefixes when final is true", () => {
+      expect(
+        parseThinkTagsWithFallback("hello <|chan", "<think>", "</think>", { final: true }),
+      ).toEqual({
+        content: "hello <|chan",
+        thinking: "",
+        isThinking: false,
+      });
+    });
   });
 
   describe("applyAssistantStreamDelta", () => {
@@ -365,6 +402,17 @@ describe("chatTemplateEngine", () => {
         inferNativeReasoningReuse("plan", "<think>plan</think>answer", "<think>", "</think>"),
       ).toBe(false);
     });
+
+    it("recognizes fallback-tag traces in rawContent as tag-extracted rather than native", () => {
+      expect(
+        inferNativeReasoningReuse(
+          "plan",
+          "<|channel>thought\nplan<channel|>answer",
+          "<think>",
+          "</think>",
+        ),
+      ).toBe(false);
+    });
   });
 
   describe("shouldSendAssistantReasoningContent", () => {
@@ -422,6 +470,16 @@ describe("chatTemplateEngine", () => {
         }),
       ).toBe(false);
     });
+
+    it("reconstructs custom non-Gemma tag overrides", () => {
+      expect(
+        shouldReconstructPreservedAssistantContent({
+          preserveThinking: true,
+          sendReasoningContent: false,
+          openTag: "<reasoning>",
+        }),
+      ).toBe(true);
+    });
   });
 
   describe("reconstructPreservedAssistantContent", () => {
@@ -436,6 +494,20 @@ describe("chatTemplateEngine", () => {
           { openTag: "<think>", closeTag: "</think>" },
         ),
       ).toBe("<think>plan</think>answer");
+    });
+
+    it("wraps native thinking even when rawContent prose mentions the open tag", () => {
+      expect(
+        reconstructPreservedAssistantContent(
+          {
+            content: "Use <think> tags for reasoning.",
+            rawContent: "Use <think> tags for reasoning.",
+            thinkingContent: "hidden plan",
+            thinkingSource: "native",
+          },
+          { openTag: "<think>", closeTag: "</think>" },
+        ),
+      ).toBe("<think>\nhidden plan\n</think>\nUse <think> tags for reasoning.");
     });
 
     it("wraps a native thinking trace when rawContent has no tags", () => {

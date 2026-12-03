@@ -183,7 +183,7 @@ describe("E2E application shell", () => {
     expect(statusBar.textContent).toContain("Context:");
     expect(statusBar.textContent).toContain("System RAM:");
     expect(statusBar.textContent).toContain("VRAM:");
-    expect(statusBar.textContent).toContain("0.5 GB");
+    expect(statusBar.textContent).toContain("0.5 GiB");
   });
 
   it("updates context occupancy when switching conversations", async () => {

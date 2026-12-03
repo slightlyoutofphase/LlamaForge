@@ -12,7 +12,8 @@ import {
 import { getActiveGenerationChatIds } from "./generationRegistry";
 import { getServerStatus } from "./llamaServer";
 import { logError } from "./logger";
-import { getChat, updateChat } from "./persistence/chatRepo";
+import { getChat } from "./persistence/chatRepo";
+import { getDb } from "./persistence/db";
 import { broadcast } from "./wsHub";
 
 const activeAutonames = new Set<string>();
@@ -102,14 +103,17 @@ export function cleanAutonameTitle(raw: string): string {
 /**
  * Removes residual thinking-tag wrappers from an autoname completion.
  *
+ * When the model emits only an unclosed thinking block with no visible title,
+ * returns an empty string rather than falling back to raw thinking prose.
+ *
  * @param raw - Raw model output.
  * @returns Visible title text with thinking spans stripped.
  */
 function stripThinkingFromTitle(raw: string): string {
   let text = raw;
   for (const config of [DEFAULT_THINKING_CONFIG, GEMMA4_THINKING_CONFIG]) {
-    const parsed = parseThinkTags(text, config.openTag, config.closeTag);
-    if (parsed.content.trim()) {
+    const parsed = parseThinkTags(text, config.openTag, config.closeTag, { final: true });
+    if (parsed.thinking || parsed.isThinking) {
       text = parsed.content;
     }
   }
@@ -140,8 +144,8 @@ export async function triggerAutoname(chatId: string): Promise<void> {
       return;
     }
 
-    const server = getServerStatus();
-    if (server.status !== "running" || !server.port) return;
+    const initialServer = getServerStatus();
+    if (initialServer.status !== "running" || !initialServer.port) return;
     if (controller.signal.aborted) return;
 
     if (!(await waitForIdleInferenceSlot(controller.signal))) {
@@ -151,6 +155,10 @@ export async function triggerAutoname(chatId: string): Promise<void> {
       return;
     }
     if (controller.signal.aborted) return;
+
+    // Re-read server status after waiting for the inference slot so we never hit a stale port.
+    const server = getServerStatus();
+    if (server.status !== "running" || !server.port) return;
 
     const userMsg = latestChat.messages.find((m) => m.role === "user");
     const asstMsg = latestChat.messages.find((m) => m.role === "assistant");
@@ -207,10 +215,16 @@ Assistant: ${asstContent}`,
         (typeof firstChoice?.["text"] === "string" ? firstChoice["text"] : undefined) ??
         (typeof payload["content"] === "string" ? payload["content"] : "") ??
         "";
-      const title = cleanAutonameTitle(stripThinkingFromTitle(String(rawTitle)));
+      const strippedTitle = stripThinkingFromTitle(String(rawTitle));
+      if (!strippedTitle) return;
+      const title = cleanAutonameTitle(strippedTitle);
       if (controller.signal.aborted) return;
 
-      await updateChat(chatId, { name: title });
+      // Conditional update ensures a user rename performed while autoname was in flight is preserved.
+      const updateResult = getDb()
+        .prepare("UPDATE chats SET name = ?, updated_at = ? WHERE id = ? AND name = 'New Chat'")
+        .run(title, Date.now(), chatId);
+      if (updateResult.changes === 0) return;
 
       broadcast({
         type: "autoname_result",

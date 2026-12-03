@@ -1087,4 +1087,38 @@ describe("MessageBubble Component", () => {
     expect(onEdit).not.toHaveBeenCalled();
     expect(screen.queryByTestId("message-edit-textarea")).toBeNull();
   });
+
+  it("hardens markdown links, blocks external images, and keeps streaming cursor outside markdown", () => {
+    const msg: ChatMessage = {
+      id: "a-safe-md",
+      chatId: "c1",
+      role: "assistant",
+      content:
+        "See [docs](https://example.com) and ![tracker](https://evil.example/pixel.png) and ```js\nconst x = 1;\n```",
+      rawContent:
+        "See [docs](https://example.com) and ![tracker](https://evil.example/pixel.png) and ```js\nconst x = 1;\n```",
+      position: 22,
+      createdAt: 22,
+    };
+
+    const view = render(
+      <MessageBubble
+        message={msg}
+        isStreaming={true}
+        onEdit={() => {}}
+        onBranch={() => {}}
+        onRegenerate={() => {}}
+        onContinue={() => {}}
+        onDelete={() => {}}
+      />,
+    );
+
+    const link = screen.getByRole("link", { name: "docs" });
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(view.container.querySelector('img[src*="evil.example"]')).toBeNull();
+    expect(screen.getByTestId("blocked-external-image").textContent).toContain("tracker");
+    expect(screen.getByTestId("streaming-cursor")).toBeTruthy();
+    expect(view.container.querySelector("code")?.textContent).not.toContain("\u2588");
+  });
 });

@@ -6,8 +6,7 @@
 import { modelOptionLabel, presetMenuLabels } from "../../../shared/presetNames";
 import { loadPresetsForModel, pickLoadPresetForModel } from "../../../shared/presetScope";
 import { metadataHasToolCalling } from "../../../shared/templateCapabilities";
-import type { ChatMessage, LoadModelRequest, LoadPreset } from "../../../shared/types";
-import { useNavigate } from "@tanstack/react-router";
+import type { LoadPreset } from "../../../shared/types";
 import { clsx } from "clsx";
 import {
   Activity,
@@ -18,14 +17,14 @@ import {
   RefreshCw,
   Search,
   Settings,
+  Square,
   X,
 } from "lucide-react";
-import { useRef, useState } from "react";
-import { planModelLoad } from "../../loadRequest";
-import { logError } from "../../logger";
-import { useCreateChat, useLoadPresets, useSettings } from "../../queries";
+import { useState } from "react";
+import { useLoadPresets, useSettings } from "../../queries";
 import { useAppStore } from "../../store";
 import { useUiStore } from "../../uiStore";
+import { useGuardedModelLoad } from "../../useGuardedModelLoad";
 import { MultimodalGuardModal } from "./MultimodalGuardModal";
 
 /**
@@ -36,7 +35,7 @@ import { MultimodalGuardModal } from "./MultimodalGuardModal";
  */
 export function ModelLibraryPanel() {
   const models = useAppStore((s) => s.models);
-  const loadModel = useAppStore((s) => s.loadModel);
+  const unloadModel = useAppStore((s) => s.unloadModel);
   const loadedModel = useAppStore((s) => s.loadedModel);
   const serverStatus = useAppStore((s) => s.serverStatus);
   const isGenerating = useAppStore((s) => s.isGenerating);
@@ -45,17 +44,12 @@ export function ModelLibraryPanel() {
   const { setRightPanelView } = useUiStore();
   const { data: loadPresets, isPending: loadPresetsPending } = useLoadPresets();
   const { data: settings } = useSettings();
-  const createChatMut = useCreateChat();
-  const navigate = useNavigate();
   const [search, setSearch] = useState("");
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const [guardModal, setGuardModal] = useState<{
-    reason: "vision" | "audio" | "both";
-    messages: ChatMessage[];
-    configToLoad: LoadModelRequest;
-  } | null>(null);
-  const [isCreatingChat, setIsCreatingChat] = useState(false);
-  const createChatLockRef = useRef(false);
+  const { guardModal, isCreatingChat, requestModelLoad, handleStartNewChat, dismissGuardModal } =
+    useGuardedModelLoad({
+      onAfterNewChatSwitch: () => setRightPanelView(null),
+    });
 
   const catalog = models.filter((model) => !model.metadata?.isDraftModel);
   const filteredModels = catalog.filter((model) => {
@@ -65,6 +59,7 @@ export function ModelLibraryPanel() {
 
   const selectedModel = models.find((m) => m.primaryPath === selectedPath);
   const requestInFlight = isGenerating || isWaitingForToolApproval || serverStatus === "loading";
+  const unloadDisabled = isGenerating || isWaitingForToolApproval;
 
   /**
    * Loads the selected model using the chosen preset after multimodal compatibility checks.
@@ -74,45 +69,17 @@ export function ModelLibraryPanel() {
    */
   const handleLoad = (preset: LoadPreset) => {
     if (!selectedModel || requestInFlight || serverStatus !== "idle" || loadPresetsPending) return;
-
-    const plan = planModelLoad(selectedModel, preset, useAppStore.getState().messages);
-    if (plan.kind === "guard") {
-      setGuardModal({
-        reason: plan.reason,
-        messages: plan.messages,
-        configToLoad: plan.request,
-      });
-      return;
-    }
-
-    loadModel(plan.request);
+    void requestModelLoad(selectedModel, preset);
   };
 
   /**
-   * Creates a replacement chat before switching to a model that is incompatible with current attachments.
+   * Unloads the active model when no generation or tool approval is in flight.
    *
-   * @returns A promise that resolves once the replacement chat flow completes.
+   * @returns No return value.
    */
-  const handleStartNewChat = async () => {
-    if (isCreatingChat || createChatLockRef.current) return;
-    createChatLockRef.current = true;
-    setIsCreatingChat(true);
-    try {
-      const chat = await createChatMut.mutateAsync({ name: "New Chat (Model Switch)" });
-      if (chat?.id) {
-        navigate({ to: "/chat/$chatId", params: { chatId: chat.id } });
-      }
-      if (guardModal) {
-        loadModel(guardModal.configToLoad);
-      }
-    } catch (error) {
-      logError("New chat creation failed:", error);
-    } finally {
-      createChatLockRef.current = false;
-      setIsCreatingChat(false);
-      setGuardModal(null);
-      setRightPanelView(null);
-    }
+  const handleUnload = () => {
+    if (serverStatus !== "running" || unloadDisabled) return;
+    void unloadModel();
   };
 
   return (
@@ -125,8 +92,24 @@ export function ModelLibraryPanel() {
           </p>
         </div>
         <div className="flex items-center gap-1">
+          {serverStatus === "running" && (
+            <button
+              type="button"
+              disabled={unloadDisabled}
+              onClick={handleUnload}
+              title={
+                unloadDisabled
+                  ? "Stop generation before unloading the active model"
+                  : "Unload active model"
+              }
+              className="flex items-center gap-1.5 px-2.5 py-1.5 mr-1 bg-red-900/40 text-red-400 rounded-lg hover:bg-red-900/60 transition-colors text-xs font-medium border border-red-900/50 disabled:opacity-40 disabled:cursor-not-allowed">
+              <Square size={12} fill="currentColor" />
+              <span>Unload</span>
+            </button>
+          )}
           <button
             type="button"
+            aria-label="Rescan model directory"
             title="Rescan model directory"
             onClick={() => void rescanModels()}
             className="p-1.5 hover:bg-[var(--color-border)] rounded-lg transition-colors text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]">
@@ -134,6 +117,7 @@ export function ModelLibraryPanel() {
           </button>
           <button
             type="button"
+            aria-label="Close model library"
             onClick={() => setRightPanelView(null)}
             className="p-1.5 hover:bg-[var(--color-border)] rounded-lg transition-colors">
             <X size={18} />
@@ -313,7 +297,7 @@ export function ModelLibraryPanel() {
 
       {guardModal && (
         <MultimodalGuardModal
-          onClose={() => setGuardModal(null)}
+          onClose={dismissGuardModal}
           onNewChat={handleStartNewChat}
           isNewChatDisabled={isCreatingChat}
           reason={guardModal.reason}

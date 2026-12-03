@@ -31,17 +31,31 @@ describe("toolRegistry", () => {
     shutdownCalculateWorker();
   });
 
-  it("lists built-in tools and the in-repo echo_text user tool", async () => {
-    const tools = await listAvailableTools();
-    const names = tools.map((tool) => tool.name);
-    expect(names).toContain("get_datetime");
-    expect(names).toContain("calculate");
-    expect(names).toContain("echo_text");
+  it("does not automatically scan cwd/tools unless explicitly configured via LLAMAFORGE_TOOLS_DIR", async () => {
+    const defaultTools = await listAvailableTools();
+    const defaultNames = defaultTools.map((tool) => tool.name);
+    expect(defaultNames).toContain("get_datetime");
+    expect(defaultNames).toContain("calculate");
+    expect(defaultNames).not.toContain("echo_text");
 
-    const echo = tools.find((tool) => tool.name === "echo_text");
-    expect(echo?.source).toBe("user");
-    expect(echo?.fileName).toBe("echo_text.ts");
-    expect("execute" in (echo ?? {})).toBe(false);
+    const prevEnv = process.env["LLAMAFORGE_TOOLS_DIR"];
+    process.env["LLAMAFORGE_TOOLS_DIR"] = path.resolve(process.cwd(), "tools");
+    try {
+      const optedInTools = await listAvailableTools();
+      const names = optedInTools.map((tool) => tool.name);
+      expect(names).toContain("echo_text");
+
+      const echo = optedInTools.find((tool) => tool.name === "echo_text");
+      expect(echo?.source).toBe("user");
+      expect(echo?.fileName).toBe("echo_text.ts");
+      expect("execute" in (echo ?? {})).toBe(false);
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env["LLAMAFORGE_TOOLS_DIR"];
+      } else {
+        process.env["LLAMAFORGE_TOOLS_DIR"] = prevEnv;
+      }
+    }
   });
 
   it("loads and executes a user TypeScript tool from an isolated directory", async () => {
