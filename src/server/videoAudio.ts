@@ -19,7 +19,6 @@ import {
 import type { AppSettings } from "../shared/types";
 import { logInfo, logWarn } from "./logger";
 import { loadSettings } from "./persistence/settingsRepo";
-import { resolveFfmpegPath } from "./videoFrames";
 
 export {
   EXTRACTED_AUDIO_SUFFIX,
@@ -32,6 +31,7 @@ const PROBE_TIMEOUT_MS = 10_000;
 const EXTRACT_TIMEOUT_MS = 120_000;
 const VERSION_TIMEOUT_MS = 4_000;
 
+let cachedFfmpegPath: string | null | undefined;
 let cachedFfprobePath: string | null | undefined;
 /** Epoch milliseconds until a remembered ffprobe miss may be searched again. */
 let ffprobeMissUntil = 0;
@@ -258,6 +258,7 @@ export function __setVideoAudioExtract(impl: VideoAudioExtractFn | null): void {
  * @internal
  */
 export function __resetVideoAudioState(): void {
+  cachedFfmpegPath = undefined;
   cachedFfprobePath = undefined;
   ffprobeMissUntil = 0;
   ffprobeTestMode = "real";
@@ -443,6 +444,33 @@ async function extractVideoAudioTrack(inputPath: string, outputPath: string): Pr
 }
 
 /**
+ * Resolves an ffmpeg executable from PATH or the llama-server directory.
+ *
+ * A missing executable is not cached, so installing ffmpeg is picked up on the next video.
+ *
+ * @param settings - Application settings that may include a llama-server path.
+ * @returns Absolute or PATH-resolved ffmpeg command, or `null` when unavailable.
+ */
+async function resolveFfmpegPath(settings: AppSettings): Promise<string | null> {
+  if (cachedFfmpegPath) return cachedFfmpegPath;
+
+  const exe = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
+  const candidates: string[] = ["ffmpeg", exe];
+  if (settings.llamaServerPath) {
+    candidates.push(path.join(path.dirname(settings.llamaServerPath), exe));
+  }
+
+  for (const candidate of candidates) {
+    if (await commandSupportsVersion(candidate)) {
+      cachedFfmpegPath = candidate;
+      return candidate;
+    }
+  }
+
+  return null;
+}
+
+/**
  * Resolves an ffprobe executable next to ffmpeg or on PATH.
  *
  * A missing executable is remembered for 60 seconds, so installing ffprobe is picked up
@@ -577,21 +605,6 @@ async function runTimedCommand(cmd: string[], timeoutMs: number): Promise<TimedC
   } catch {
     return { exitCode: null, stdout: "", stderr: "" };
   }
-}
-
-/**
- * Exposes {@link runTimedCommand} for deterministic timeout and SIGKILL-escalation tests.
- *
- * @param cmd - Executable and arguments.
- * @param timeoutMs - Timeout in milliseconds.
- * @returns Captured command result.
- * @internal
- */
-export function __runTimedVideoAudioCommandForTests(
-  cmd: string[],
-  timeoutMs: number,
-): Promise<TimedCommandResult> {
-  return runTimedCommand(cmd, timeoutMs);
 }
 
 /**

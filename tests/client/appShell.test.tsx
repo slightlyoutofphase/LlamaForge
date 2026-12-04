@@ -184,9 +184,6 @@ describe("App shell settings", () => {
     useAppStore.setState({
       ...defaultAppState,
       serverStatus: "loading",
-      loadProgress: 42,
-      loadProgressPhase: "loading_weights",
-      loadProgressDetail: "Loading tensor blocks",
     });
 
     await renderApp();
@@ -275,5 +272,26 @@ describe("App shell settings", () => {
           ),
       ).toBe(true);
     });
+  });
+
+  it("invalidates chat list on chats-invalidate without firing redundant context-usage refresh", async () => {
+    const refreshContextSpy = mock().mockResolvedValue(undefined);
+    useAppStore.setState({
+      ...defaultAppState,
+      refreshContextUsage: refreshContextSpy,
+    });
+    const invalidateSpy = mock(queryClient.invalidateQueries.bind(queryClient));
+    queryClient.invalidateQueries = invalidateSpy as typeof queryClient.invalidateQueries;
+
+    await renderApp();
+    refreshContextSpy.mockClear();
+    invalidateSpy.mockClear();
+
+    window.dispatchEvent(new CustomEvent("llamaforge:chats-invalidate"));
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["chats"] });
+    expect(refreshContextSpy).not.toHaveBeenCalled();
+
+    window.dispatchEvent(new CustomEvent("llamaforge:presets-invalidate"));
+    expect(refreshContextSpy).toHaveBeenCalledTimes(1);
   });
 });

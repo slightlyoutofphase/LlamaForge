@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import type { Attachment, ChatMessage } from "@shared/types";
 import {
   ContextOverflowError,
+  countTemplatedPromptTokens,
   getTokenizerEpoch,
   getTokens,
   resetTokenCountCache,
@@ -25,6 +26,17 @@ describe("overflow logic", () => {
         content?: string;
         messages?: unknown;
       };
+      if (url.includes("/v1/chat/completions/input_tokens")) {
+        const serialized = JSON.stringify(body);
+        const tokenCount = Math.max(1, Math.ceil(serialized.length / 3.5));
+        return new Response(
+          JSON.stringify({ object: "response.input_tokens", input_tokens: tokenCount }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
       if (url.includes("/apply-template")) {
         return new Response(JSON.stringify({ prompt: JSON.stringify(body) }), {
           status: 200,
@@ -145,6 +157,16 @@ describe("overflow logic", () => {
     const fetchMock = mock().mockImplementation(
       async (input: RequestInfo | URL, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body ?? "{}")) as { content?: string };
+        if (String(input).includes("/v1/chat/completions/input_tokens")) {
+          const tokenCount = Math.max(1, Math.ceil(JSON.stringify(body).length / 4));
+          return new Response(
+            JSON.stringify({ object: "response.input_tokens", input_tokens: tokenCount }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
         if (String(input).includes("/apply-template")) {
           return new Response(JSON.stringify({ prompt: JSON.stringify(body) }), {
             status: 200,
@@ -164,12 +186,18 @@ describe("overflow logic", () => {
     const second = await getTokens(msgs, 8080);
 
     expect(first).toBe(second);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("tokenizes again after the token-count cache is reset", async () => {
     const msgs = [mockMsg("user", "reset me")];
     const fetchMock = mock().mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/v1/chat/completions/input_tokens")) {
+        return new Response(JSON.stringify({ object: "response.input_tokens", input_tokens: 3 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       if (String(input).includes("/apply-template")) {
         return new Response(JSON.stringify({ prompt: "reset me" }), {
           status: 200,
@@ -189,7 +217,7 @@ describe("overflow logic", () => {
     const second = await getTokens(msgs, 8080);
 
     expect(first).toBe(second);
-    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(getTokenizerEpoch()).toBe(epoch + 1);
   });
 
@@ -241,6 +269,16 @@ describe("overflow logic", () => {
     const fetchMock = mock().mockImplementation(
       async (input: RequestInfo | URL, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body ?? "{}")) as { content?: string };
+        if (String(input).includes("/v1/chat/completions/input_tokens")) {
+          const tokenCount = Math.max(1, JSON.stringify(body).length * 2);
+          return new Response(
+            JSON.stringify({ object: "response.input_tokens", input_tokens: tokenCount }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
         if (String(input).includes("/apply-template")) {
           return new Response(JSON.stringify({ prompt: JSON.stringify(body) }), {
             status: 200,
@@ -352,6 +390,14 @@ describe("overflow logic", () => {
         content?: string;
         messages?: Array<{ content?: string }>;
       };
+      if (String(input).includes("/v1/chat/completions/input_tokens")) {
+        const joined = (body.messages ?? []).map((m) => m.content ?? "").join("|");
+        const tokens = Math.max(1, Math.ceil(joined.length / 8));
+        return new Response(
+          JSON.stringify({ object: "response.input_tokens", input_tokens: tokens }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
       if (String(input).includes("/apply-template")) {
         return new Response(
           JSON.stringify({ prompt: (body.messages ?? []).map((m) => m.content ?? "").join("|") }),
@@ -380,6 +426,12 @@ describe("overflow logic", () => {
     // 1000-token prompt on 4096 ctxSize: must fit for BOTH maxTokens=4095 and maxTokens=4096
     // because smooth capping reserves at most 2048 (leaving 2048 prompt tokens), never 4095 (leaving 1).
     globalThis.fetch = asFetch(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/v1/chat/completions/input_tokens")) {
+        return new Response(
+          JSON.stringify({ object: "response.input_tokens", input_tokens: 1000 }),
+          { status: 200 },
+        );
+      }
       if (String(input).includes("/apply-template")) {
         return new Response(JSON.stringify({ prompt: "fixed" }), { status: 200 });
       }
@@ -414,5 +466,81 @@ describe("overflow logic", () => {
     const result = await truncateMessages([...msgs], "RollingWindow", 1024, 512, 8080);
     expect(result.map((m) => m.role)).toEqual(["system", "user", "assistant", "tool"]);
     expect(result[1]?.content).toBe("ACTIVE USER");
+  });
+
+  it("strips media parts during text-only input_tokens counting when mediaTokens are pre-measured", async () => {
+    const capturedBodies: Array<{ messages?: Array<{ role: string; content: unknown }> }> = [];
+    globalThis.fetch = asFetch(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toContain("/v1/chat/completions/input_tokens");
+      capturedBodies.push(
+        JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: Array<{ role: string; content: unknown }>;
+        },
+      );
+      return new Response(JSON.stringify({ object: "response.input_tokens", input_tokens: 24 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    resetTokenCountCache();
+
+    const total = await countTemplatedPromptTokens({
+      port: 8080,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "input_audio", input_audio: { url: "file://a.wav" } },
+            { type: "input_video", input_video: { url: "file://v.mp4" } },
+            { type: "image_url", image_url: { url: "file://i.png" } },
+            { type: "text", text: "describe this clip" },
+          ],
+        },
+      ],
+      mediaTokens: 12680,
+      stripMediaParts: true,
+    });
+
+    expect(total).toBe(24 + 12680);
+    expect(capturedBodies.at(-1)?.messages).toEqual([
+      {
+        role: "user",
+        content: "describe this clip",
+      },
+    ]);
+  });
+
+  it("falls back to /apply-template and /tokenize when /v1/chat/completions/input_tokens returns 404", async () => {
+    const calledPaths: string[] = [];
+    globalThis.fetch = asFetch(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calledPaths.push(new URL(url).pathname);
+      if (url.includes("/v1/chat/completions/input_tokens")) {
+        return new Response("Not Found", { status: 404 });
+      }
+      if (url.includes("/apply-template")) {
+        return new Response(JSON.stringify({ prompt: "rendered fallback prompt" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ tokens: [1, 2, 3, 4, 5] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    resetTokenCountCache();
+
+    const tokens = await countTemplatedPromptTokens({
+      port: 8080,
+      messages: [{ role: "user", content: "legacy server" }],
+      mediaTokens: 560,
+    });
+    expect(tokens).toBe(565);
+    expect(calledPaths).toEqual([
+      "/v1/chat/completions/input_tokens",
+      "/apply-template",
+      "/tokenize",
+    ]);
   });
 });

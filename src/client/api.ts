@@ -249,23 +249,6 @@ export async function updateMessage(
 }
 
 /**
- * Deletes a message and all subsequent messages in a chat session.
- *
- * @param chatId - The unique UUID of the chat.
- * @param messageId - The unique UUID of the message.
- * @returns A promise that resolves when complete.
- */
-export async function deleteMessage(chatId: string, messageId: string): Promise<void> {
-  const res = await request(
-    `/api/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`,
-    {
-      method: "DELETE",
-    },
-  );
-  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to delete message"));
-}
-
-/**
  * Deletes a chat session.
  *
  * @param id - The ID of the chat.
@@ -318,38 +301,19 @@ export async function continueChat(id: string): Promise<{ messageId: string }> {
 }
 
 /**
- * Exports a chat history in the requested format.
+ * Triggers manual AI title generation for a chat session.
  *
- * @param id - The chat ID.
- * @param format - The export format (json or markdown).
- * @returns A promise resolving to the formatted content string.
+ * @param chatId - The unique UUID of the chat to name.
+ * @returns A promise resolving to the updated title payload.
+ * @throws {Error} If no model is running, the chat has no reply yet, or naming fails.
  */
-export async function exportChat(
-  id: string,
-  format: "json" | "markdown" = "json",
-): Promise<string> {
-  const res = await request(`/api/chats/${encodeURIComponent(id)}/export`, {
+export async function autonameChat(chatId: string): Promise<{ success: boolean; name?: string }> {
+  const res = await request("/api/autoname", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ format }),
+    body: JSON.stringify({ chatId }),
   });
-  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to export chat"));
-  return res.text();
-}
-
-/**
- * Imports a chat session from a JSON string.
- *
- * @param content - The JSON string content.
- * @returns A promise resolving to the ID of the newly created chat.
- */
-export async function importChat(content: string): Promise<{ id: string }> {
-  const res = await request("/api/chats/import", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ content }),
-  });
-  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to import chat"));
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to generate chat title"));
   return res.json();
 }
 

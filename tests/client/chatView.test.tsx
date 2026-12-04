@@ -912,4 +912,36 @@ describe("ChatView preset menus", () => {
     );
     expect(systemMenu.className).not.toContain("w-48");
   });
+
+  it("renders live prefill progress and transitions to predicted token count above the composer", async () => {
+    useAppStore.setState({
+      isGenerating: true,
+      generationStats: {
+        tokensCached: 256,
+        promptTokens: 12696,
+        tokensEvaluated: 12696,
+        promptProgressProcessed: 4096,
+        promptProgressTotal: 12696,
+        contextSize: 32768,
+      },
+    });
+
+    await renderChatView(ChatView);
+    expect(screen.getByText(/Prompt: 4,096 \/ 12,696 tokens/)).toBeTruthy();
+    expect(screen.getByText(/Tokens Cached: 256/)).toBeTruthy();
+
+    await act(async () => {
+      useAppStore.setState({
+        generationStats: {
+          tokensCached: 256,
+          promptTokens: 12696,
+          tokensEvaluated: 12696,
+          totalPredicted: 17,
+          contextSize: 32768,
+        },
+      });
+    });
+    expect(screen.getByText(/Predicted: 17 tokens/)).toBeTruthy();
+    expect(screen.queryByText(/Prompt: 4,096 \/ 12,696 tokens/)).toBeNull();
+  });
 });

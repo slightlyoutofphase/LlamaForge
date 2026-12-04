@@ -30,16 +30,6 @@ export interface GpuProcessUsage {
 }
 
 /**
- * Parses a `tasklist /FO CSV /NH` line into a working-set size in bytes.
- *
- * @param csvLine - One CSV row emitted by Windows `tasklist`.
- * @returns Working-set bytes, or `null` when the row cannot be parsed.
- */
-export function parseTasklistWorkingSetBytes(csvLine: string): number | null {
-  return parseTasklistRow(csvLine)?.workingSetBytes ?? null;
-}
-
-/**
  * Parses a Windows `tasklist /FO CSV /NH` row into image name, PID, and working set.
  *
  * @param csvLine - One CSV row emitted by Windows `tasklist`.
@@ -121,21 +111,6 @@ export function isLlamaServerProcessName(processName: string | undefined): boole
   if (!processName) return false;
   const base = path.basename(processName.replace(/\\/g, "/"));
   return LLAMA_SERVER_NAME_PATTERN.test(base);
-}
-
-/**
- * Parses `nvidia-smi --query-compute-apps=pid,used_gpu_memory` CSV into per-PID bytes.
- *
- * @param csv - Raw nvidia-smi CSV (noheader, optionally with units).
- * @returns Map of process ID to used GPU memory in bytes.
- */
-export function parseNvidiaSmiComputeApps(csv: string): Map<number, number> {
-  const usage = new Map<number, number>();
-  for (const row of parseNvidiaSmiComputeAppRows(csv)) {
-    if (row.memoryBytes === null) continue;
-    usage.set(row.pid, (usage.get(row.pid) ?? 0) + row.memoryBytes);
-  }
-  return usage;
 }
 
 /**

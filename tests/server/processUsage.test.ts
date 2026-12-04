@@ -15,11 +15,9 @@ import {
   isLlamaServerProcessName,
   parseGpuMemoryBytes,
   parseNvidiaSmiComputeAppRows,
-  parseNvidiaSmiComputeApps,
   parseNvidiaSmiProcessTable,
   parseProcStatusRssBytes,
   parseTasklistRow,
-  parseTasklistWorkingSetBytes,
   parseWindowsGpuProcessMemory,
   parseWindowsProcessSnapshot,
   shouldSkipLiveProcessSample,
@@ -29,7 +27,6 @@ import {
 describe("processUsage parsers", () => {
   it("parses Windows tasklist working-set bytes", () => {
     const line = `"llama-server.exe","43210","Console","1","1,234,567 K"`;
-    expect(parseTasklistWorkingSetBytes(line)).toBe(1234567 * 1024);
     expect(parseTasklistRow(line)).toEqual({
       imageName: "llama-server.exe",
       pid: 43210,
@@ -45,14 +42,6 @@ describe("processUsage parsers", () => {
       "VmSize:  1000000 kB",
     ].join("\n");
     expect(parseProcStatusRssBytes(status)).toBe(204800 * 1024);
-  });
-
-  it("attributes nvidia-smi compute-app memory to matching PIDs only", () => {
-    const csv = ["43210, 512", "99, 2048", "not-a-pid, 1"].join("\n");
-    const usage = parseNvidiaSmiComputeApps(csv);
-    expect(usage.get(43210)).toBe(512 * 1024 * 1024);
-    expect(usage.get(99)).toBe(2048 * 1024 * 1024);
-    expect(usage.has(NaN)).toBe(false);
   });
 
   it("parses compute-app rows with process names and N/A memory", () => {

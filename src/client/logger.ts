@@ -18,16 +18,6 @@ try {
 }
 
 /**
- * Enables or disables client-side logging output.
- *
- * @param silent - Whether console output and UI log buffering should be suppressed.
- * @returns No return value.
- */
-export function setSilent(silent: boolean) {
-  isSilent = silent;
-}
-
-/**
  * Formats arbitrary log arguments into the single string stored in the UI log buffer.
  *
  * @param args - Additional log arguments supplied alongside the primary message.

@@ -11,7 +11,6 @@ import { shutdownCalculateWorker } from "../../src/server/builtinTools/calculate
 import {
   __setUserToolDirectories,
   getExecutableTool,
-  getToolDefinition,
   isLlamaForgeTool,
   listAvailableTools,
 } from "../../src/server/toolRegistry";
@@ -80,7 +79,8 @@ describe("toolRegistry", () => {
     const tool = await getExecutableTool("add_one");
     expect(tool).toBeDefined();
     expect(await tool?.execute({ n: 41 })).toEqual({ result: 42 });
-    expect(await getToolDefinition("add_one")).toEqual({
+    const listed = (await listAvailableTools()).find((item) => item.name === "add_one");
+    expect(listed).toMatchObject({
       name: "add_one",
       description: "Adds one to n.",
       parameters: {

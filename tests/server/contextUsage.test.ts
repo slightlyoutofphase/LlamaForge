@@ -5,11 +5,11 @@
 
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { __resetContextUsageCache, getChatContextUsage } from "../../src/server/contextUsage";
+import * as llamaServer from "../../src/server/llamaServer";
 import * as overflow from "../../src/server/overflow";
-import { createDefaultInferenceSampling } from "../../src/shared/defaults";
-import { addMessage, createChat, updateChat } from "../../src/server/persistence/chatRepo";
+import { addMessage, createChat } from "../../src/server/persistence/chatRepo";
 import { initDb, resetDb } from "../../src/server/persistence/db";
-import { createInferencePreset, createSystemPreset } from "../../src/server/persistence/presetRepo";
+import { testLoadConfig } from "../fixtures";
 
 describe("contextUsage", () => {
   beforeEach(async () => {
@@ -29,18 +29,9 @@ describe("contextUsage", () => {
     expect(usage?.contextSize).toBeNull();
   });
 
-  it("includes the system prompt and all messages when switching chats", async () => {
-    const system = {
-      id: "sys-usage",
-      name: "Usage System",
-      content: "SYSTEM PROMPT FOR CONTEXT",
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-    await createSystemPreset(system);
+  it("reports zero occupancy before any completion and returns persisted metrics occupancy per chat", async () => {
     const first = await createChat("First");
     const second = await createChat("Second");
-    await updateChat(first.id, { systemPresetId: system.id });
 
     await addMessage({
       id: "m1",
@@ -52,73 +43,70 @@ describe("contextUsage", () => {
       createdAt: Date.now(),
     });
     await addMessage({
+      id: "m1-reply",
+      chatId: first.id,
+      role: "assistant",
+      content: "hi there",
+      rawContent: "hi there",
+      position: 1,
+      createdAt: Date.now(),
+      metrics: {
+        predictedTokens: 42,
+        tokensPerSecond: 35,
+        promptTokens: 1200,
+        promptTokensPerSecond: 180,
+        cachedPromptTokens: 200,
+        evaluatedPromptTokens: 1200,
+      },
+    });
+    await addMessage({
       id: "m2",
       chatId: second.id,
       role: "user",
-      content: "x",
-      rawContent: "x",
+      content: "no reply yet",
+      rawContent: "no reply yet",
       position: 0,
       createdAt: Date.now(),
     });
 
     const firstUsage = await getChatContextUsage(first.id);
     const secondUsage = await getChatContextUsage(second.id);
-    expect(firstUsage?.usedTokens).toBe(0);
+    // evaluatedPromptTokens (1200, already including 200 cached) + predictedTokens (42) = 1242
+    expect(firstUsage?.usedTokens).toBe(1242);
     expect(secondUsage?.usedTokens).toBe(0);
     expect(await getChatContextUsage("missing")).toBeNull();
   });
 
-  it("includes tool definitions when the chat's inference preset enables tools", async () => {
-    const toolDescription = "Look up a library fact. ".repeat(80);
-    await createInferencePreset({
-      ...createDefaultInferenceSampling(),
-      id: "tools-usage",
-      name: "Tools Usage",
-      isDefault: false,
-      toolCallsEnabled: true,
-      tools: [
-        {
-          name: "lookup_library",
-          description: toolDescription,
-          parameters: {
-            type: "object",
-            properties: {
-              query: { type: "string", description: toolDescription },
-            },
-          },
+  it("includes the running model contextSize alongside persisted occupancy", async () => {
+    const statusSpy = spyOn(llamaServer, "getServerStatus").mockReturnValue({
+      status: "running",
+      port: 8080,
+      config: testLoadConfig("/models/test.gguf", { contextSize: 32768 }),
+    });
+    try {
+      const chat = await createChat("Running Context");
+      await addMessage({
+        id: "r1",
+        chatId: chat.id,
+        role: "assistant",
+        content: "done",
+        rawContent: "done",
+        position: 0,
+        createdAt: 1,
+        metrics: {
+          predictedTokens: 100,
+          tokensPerSecond: 40,
+          promptTokens: 8000,
+          promptTokensPerSecond: 200,
+          cachedPromptTokens: 0,
+          evaluatedPromptTokens: 8000,
         },
-      ],
-      createdAt: 1,
-      updatedAt: 1,
-    });
-
-    const plain = await createChat("Plain");
-    const withTools = await createChat("With Tools");
-    await updateChat(withTools.id, { inferencePresetId: "tools-usage" });
-    const text = "hello";
-    await addMessage({
-      id: "plain-user",
-      chatId: plain.id,
-      role: "user",
-      content: text,
-      rawContent: text,
-      position: 0,
-      createdAt: 1,
-    });
-    await addMessage({
-      id: "tools-user",
-      chatId: withTools.id,
-      role: "user",
-      content: text,
-      rawContent: text,
-      position: 0,
-      createdAt: 1,
-    });
-
-    const plainUsage = await getChatContextUsage(plain.id);
-    const toolUsage = await getChatContextUsage(withTools.id);
-    expect(toolUsage?.usedTokens).toBe(0);
-    expect(plainUsage?.usedTokens).toBe(0);
+      });
+      const usage = await getChatContextUsage(chat.id);
+      expect(usage).toEqual({ usedTokens: 8100, contextSize: 32768 });
+    } finally {
+      statusSpy.mockRestore();
+    }
   });
 
   it("reuses a context-usage result until the transcript changes", async () => {

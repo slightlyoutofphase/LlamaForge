@@ -116,17 +116,6 @@ function parseOriginUrl(origin: string | null): URL | null {
 }
 
 /**
- * Reads the hostname from an Origin header value.
- *
- * @param origin - Raw Origin header, such as `http://127.0.0.1:3000`.
- * @returns The origin hostname, or `null` when the header is missing or not a valid URL.
- */
-export function parseOriginHostname(origin: string | null): string | null {
-  const parsed = parseOriginUrl(origin);
-  return parsed ? normalizeHostname(parsed.hostname) : null;
-}
-
-/**
  * Reads the hostname the request was addressed to.
  *
  * Checks the explicit `Host` header first when present, falling back to `req.url`.

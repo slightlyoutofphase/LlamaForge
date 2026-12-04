@@ -352,32 +352,3 @@ export async function buildApiMessages(
 
   return apiMessages;
 }
-
-/**
- * Serializes the prompt fields that occupy the context window.
- *
- * Sampling fields are omitted. Messages, tools, the response schema, and thinking
- * kwargs are included in the same order the send path tokenizes.
- *
- * @param apiMessages - OpenAI-style messages about to be sent.
- * @param extras - Tools, response format, and thinking kwargs for the same request.
- * @returns JSON text passed to the tokenizer.
- */
-export function serializePromptForTokens(
-  apiMessages: readonly ChatCompletionMessage[],
-  extras: {
-    /** Tool definitions, omitted when tools are off. */
-    tools?: PromptTool[] | undefined;
-    /** Structured-output schema, omitted when that mode is off. */
-    responseFormat?: PromptResponseFormat | undefined;
-    /** Thinking kwargs included with every completion. */
-    thinking: PromptThinkingConfig;
-  },
-): string {
-  return JSON.stringify({
-    messages: apiMessages,
-    ...(extras.tools ? { tools: extras.tools } : {}),
-    ...(extras.responseFormat ? { response_format: extras.responseFormat } : {}),
-    ...extras.thinking,
-  });
-}

@@ -352,17 +352,43 @@ export interface WsTokenFrame {
   /** Character length of accumulated thinking content immediately before `thinkingDelta`. */
   thinkingOffset?: number | undefined;
   /** Optional number of cached tokens in this delta. */
-  tokensCached?: number;
+  tokensCached?: number | undefined;
   /** Optional prompt token count associated with this packet. */
-  promptTokens?: number;
+  promptTokens?: number | undefined;
   /** Optional current context size in tokens. */
-  contextSize?: number;
+  contextSize?: number | undefined;
+  /** Exact cumulative predicted tokens reported by llama-server (`timings.predicted_n`). */
+  predictedTokens?: number | undefined;
+  /** Live token generation speed in tokens/second (`timings.predicted_per_second`). */
+  tokensPerSecond?: number | undefined;
   /**
    * Wall-clock thinking duration once the think block has closed.
    * Present on later token frames so the thought bubble can freeze its timer
    * while the visible answer is still streaming.
    */
   thinkingDurationMs?: number | undefined;
+}
+
+/**
+ * Live prompt-evaluation progress frame emitted while llama-server prefills text and media tokens.
+ */
+export interface WsPromptProgressFrame {
+  /** Packet type identifier for prompt-evaluation progress events. */
+  type: "prompt_progress";
+  /** Chat session identifier. */
+  chatId: string;
+  /** Message identifier for the pending assistant response. */
+  messageId: string;
+  /** Optional generation session identifier. */
+  generationId?: string | undefined;
+  /** Number of prompt tokens evaluated so far. */
+  processed: number;
+  /** Total number of prompt tokens in this completion request. */
+  total: number;
+  /** Number of prompt tokens reused from KV cache. */
+  cache: number;
+  /** Loaded context window size in tokens. */
+  contextSize?: number | undefined;
 }
 
 /**
@@ -525,20 +551,6 @@ export interface WsMessageFrame {
 }
 
 /**
- * Progress update frame broadcast during model loading to give clients real-time feedback.
- */
-export interface WsLoadProgressFrame {
-  /** Packet type identifier for load-progress events. */
-  type: "load_progress";
-  /** Current loading phase. */
-  phase: "spawning" | "loading_weights" | "offloading" | "initializing" | "ready";
-  /** Estimated progress percentage (0–100). */
-  progress: number;
-  /** Optional human-readable detail about the current step. */
-  detail?: string | undefined;
-}
-
-/**
  * Unified type representing all potential messages a server may emit natively across connected websocket channels.
  */
 export interface WsPresetsUpdatedFrame {
@@ -561,6 +573,7 @@ export interface WsHeartbeatFrame {
 
 export type WsFrame =
   | WsTokenFrame
+  | WsPromptProgressFrame
   | WsStopFrame
   | WsErrorFrame
   | WsLogFrame
@@ -569,64 +582,8 @@ export type WsFrame =
   | WsToolCallFrame
   | WsToolApprovalStateFrame
   | WsMessageFrame
-  | WsLoadProgressFrame
   | WsPresetsUpdatedFrame
   | WsHeartbeatFrame;
-
-/**
- * Upstream message representation where clients explicitly demand a stop to an actively executing generation session.
- */
-export interface WsCancelFrame {
-  /** Packet type identifier for a cancel request. */
-  type: "cancel";
-  /** Chat session identifier. */
-  chatId: string;
-  /** Optional message identifier to cancel. */
-  messageId?: string | undefined;
-  /** Optional generation session identifier to cancel. */
-  generationId?: string | undefined;
-}
-
-/**
- * Client submission to explicit interactive tool call queries responding synchronously.
- */
-export interface WsToolApprovalFrame {
-  /** Packet type identifier for tool approval. */
-  type: "tool_approval";
-  /** Chat session identifier. */
-  chatId: string;
-  /** Message identifier associated with the approval. */
-  messageId: string;
-  /** Tool call identifier that is being approved or rejected. */
-  toolCallId: string;
-  /** Whether the tool call is approved. */
-  approved: boolean;
-  /** Optional edited tool arguments supplied by the user. */
-  editedArguments?: string | undefined;
-}
-
-/**
- * Unified type representing structural inputs parsed over websockets directly to backend servers.
- */
-/**
- * Client notice that this browser session is going away and in-flight
- * generations should stop with it.
- */
-export interface WsSessionCloseFrame {
-  /** Packet type identifier for an intentional client disconnect. */
-  type: "session_close";
-}
-
-/**
- * Client keepalive. The server records it as proof the page is still reading.
- */
-export interface WsClientHeartbeatFrame {
-  /** Packet type identifier for a client keepalive. */
-  type: "heartbeat";
-}
-
-export type WsClientFrame =
-  WsCancelFrame | WsToolApprovalFrame | WsSessionCloseFrame | WsClientHeartbeatFrame;
 
 /**
  * Configuration payload enabling explicitly formatted JSON definitions mapping functions for standard LLM tool calling contexts.
@@ -692,8 +649,6 @@ export interface StructuredOutputConfig {
   enabled: boolean;
   /** Schema used to validate structured output. */
   schema: Record<string, unknown>;
-  /** Optional grammar string guiding the structured output format. */
-  grammar: string | undefined;
 }
 
 /**

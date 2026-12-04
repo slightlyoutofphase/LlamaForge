@@ -6,7 +6,7 @@
  */
 
 import { createDefaultInferenceSampling } from "../shared/defaults";
-import { contextOccupancyTokens } from "../shared/generationMetrics";
+import { contextOccupancyTokens, readPromptCacheCounts } from "../shared/generationMetrics";
 import { resolveInferencePreset } from "../shared/inferencePresetResolve";
 import type { ChatMessage, WsStopFrame } from "../shared/types";
 import { cancelActiveAutoname } from "./autoname";
@@ -620,6 +620,8 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
       const sseParser = new SseEventParser();
       const accumulatedToolCalls: Array<ToolCallAccumulatorSlot | undefined> = [];
       let lastFlushTime = Date.now();
+      let lastProgressBroadcastAt = 0;
+      let hasReceivedGenerationOutput = false;
       let shouldRecurseToolCalls = false;
 
       try {
@@ -637,9 +639,42 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
           let shouldStop = false;
 
           for (const parsed of events) {
+            const progress = parsed.prompt_progress;
+            if (
+              progress &&
+              typeof progress.total === "number" &&
+              Number.isFinite(progress.total) &&
+              progress.total > 0
+            ) {
+              const processed =
+                typeof progress.processed === "number" && Number.isFinite(progress.processed)
+                  ? Math.max(0, Math.floor(progress.processed))
+                  : 0;
+              const total = Math.max(0, Math.floor(progress.total));
+              const cache =
+                typeof progress.cache === "number" && Number.isFinite(progress.cache)
+                  ? Math.max(0, Math.floor(progress.cache))
+                  : 0;
+              const now = Date.now();
+              if (processed === 0 || processed >= total || now - lastProgressBroadcastAt >= 100) {
+                lastProgressBroadcastAt = now;
+                broadcast({
+                  type: "prompt_progress",
+                  chatId,
+                  messageId: assistantMessageId,
+                  generationId,
+                  processed,
+                  total,
+                  cache,
+                  contextSize: ctxSize,
+                });
+              }
+            }
+
             const choice = parsed.choices?.[0];
             const tcDelta = choice?.delta?.tool_calls;
             if (tcDelta) {
+              hasReceivedGenerationOutput = true;
               accumulateToolCallDeltas(accumulatedToolCalls, tcDelta);
             }
 
@@ -660,12 +695,36 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
               );
 
               if (contentDelta || thinkingDelta) {
+                hasReceivedGenerationOutput = true;
                 const contentOffset = contentDelta
                   ? Math.max(0, streamState.prevContent.length - contentDelta.length)
                   : undefined;
                 const thinkingOffset = thinkingDelta
                   ? Math.max(0, streamState.prevThinking.length - thinkingDelta.length)
                   : undefined;
+                const liveCacheCounts = parsed.timings
+                  ? readPromptCacheCounts(parsed.timings)
+                  : null;
+                const livePromptTokens =
+                  liveCacheCounts && liveCacheCounts.evaluatedPromptTokens > 0
+                    ? liveCacheCounts.evaluatedPromptTokens
+                    : promptTokensCount;
+                const liveTokensCached =
+                  liveCacheCounts && liveCacheCounts.cachedPromptTokens > 0
+                    ? liveCacheCounts.cachedPromptTokens
+                    : undefined;
+                const livePredictedTokens =
+                  typeof parsed.timings?.predicted_n === "number" &&
+                  Number.isFinite(parsed.timings.predicted_n) &&
+                  parsed.timings.predicted_n > 0
+                    ? Math.floor(parsed.timings.predicted_n)
+                    : undefined;
+                const liveTokensPerSecond =
+                  typeof parsed.timings?.predicted_per_second === "number" &&
+                  Number.isFinite(parsed.timings.predicted_per_second) &&
+                  parsed.timings.predicted_per_second > 0
+                    ? parsed.timings.predicted_per_second
+                    : undefined;
                 broadcast({
                   type: "token",
                   chatId,
@@ -675,8 +734,15 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
                   thinkingDelta: thinkingDelta || undefined,
                   ...(contentOffset !== undefined ? { contentOffset } : {}),
                   ...(thinkingOffset !== undefined ? { thinkingOffset } : {}),
-                  promptTokens: promptTokensCount,
+                  ...(liveTokensCached !== undefined ? { tokensCached: liveTokensCached } : {}),
+                  promptTokens: livePromptTokens,
                   contextSize: ctxSize,
+                  ...(livePredictedTokens !== undefined
+                    ? { predictedTokens: livePredictedTokens }
+                    : {}),
+                  ...(liveTokensPerSecond !== undefined
+                    ? { tokensPerSecond: liveTokensPerSecond }
+                    : {}),
                   ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
                 });
               }
@@ -736,7 +802,9 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
           }
 
           if (shouldStop || done) break;
-          resetInactivityTimer();
+          if (hasReceivedGenerationOutput) {
+            resetInactivityTimer();
+          }
         }
 
         if (!finalizer.isTerminal()) {

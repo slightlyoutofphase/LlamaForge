@@ -56,6 +56,10 @@ export interface GenerationStats {
   tokensEvaluated?: number;
   /** Prompt token count for the current generation. */
   promptTokens?: number;
+  /** Prompt tokens processed so far during active prefill (`prompt_progress`). */
+  promptProgressProcessed?: number | undefined;
+  /** Total prompt tokens scheduled for active prefill (`prompt_progress`). */
+  promptProgressTotal?: number | undefined;
   /** Loaded context window size in tokens. */
   contextSize?: number;
   /** Output decode throughput in tokens per second. */
@@ -208,13 +212,6 @@ export interface ServerLifecycleSlice {
   hardware: HardwareInfo | null;
   /** Lifecycle state of the llama-server process. */
   serverStatus: LlamaServerStatus;
-  /** Current load progress percentage while the server is starting. */
-  loadProgress: number;
-  /** Current load phase while the server is starting. */
-  loadProgressPhase:
-    "spawning" | "loading_weights" | "offloading" | "initializing" | "ready" | null;
-  /** Human-readable detail for the current load step. */
-  loadProgressDetail: string | null;
   /** List of all models found in the models directory. */
   models: ModelEntry[];
   /** Reference to the currently loaded model, if any. */

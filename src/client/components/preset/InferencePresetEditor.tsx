@@ -999,7 +999,6 @@ export function InferencePresetEditor() {
                   ...localState.structuredOutput,
                   enabled: e.target.checked,
                   schema: localState.structuredOutput?.schema || {},
-                  grammar: localState.structuredOutput?.grammar,
                 })
               }
               className="accent-[var(--color-accent)]"
@@ -1019,7 +1018,6 @@ export function InferencePresetEditor() {
                 updateField("structuredOutput", {
                   enabled: true,
                   schema: schema.schema,
-                  grammar: localState.structuredOutput?.grammar,
                 });
               }}>
               <CodeMirror

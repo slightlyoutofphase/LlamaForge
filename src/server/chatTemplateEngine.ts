@@ -1,13 +1,11 @@
 /**
  * @packageDocumentation
- * Thinking-tag parsing and template-capability re-exports used during streaming.
+ * Thinking-tag parsing and detection utilities used during streaming.
  */
 
 import { DEFAULT_THINKING_CONFIG, GEMMA4_THINKING_CONFIG } from "../shared/thinkingTags";
 import type { ThinkingTagConfig } from "../shared/types";
 
-export { analyzeTemplateCapabilities } from "../shared/templateCapabilities";
-export type { TemplateCapabilityInfo } from "../shared/templateCapabilities";
 export {
   DEFAULT_THINKING_CONFIG,
   detectThinkingConfig,
@@ -16,7 +14,8 @@ export {
 
 /**
  * Whether `endIndex` in `raw` is a valid end-of-open-tag boundary.
- * Rejects matches such as `<|channel>thoughtful` when the open tag is `<|channel>thought`.
+ * Rejects word continuations such as `<|channel>thoughtful` when the open tag is `<|channel>thought`,
+ * while allowing whitespace, EOF, close tags, punctuation (`:`, `.`), digits, or uppercase starts.
  *
  * @param raw - Accumulated assistant text.
  * @param endIndex - Index immediately after a candidate open tag.
@@ -26,12 +25,15 @@ export {
 function isOpenTagBoundary(raw: string, endIndex: number, closeTag: string): boolean {
   if (endIndex >= raw.length) return true;
   if (closeTag && raw.startsWith(closeTag, endIndex)) return true;
-  const next = raw[endIndex];
-  if (next !== undefined && /\s/.test(next)) return true;
   const lastTagChar = raw[endIndex - 1];
   // Tags that end in punctuation (`<think>`) may be followed by content immediately.
-  // Tags that end in a letter (`<|channel>thought`) must not match `thoughtful`.
-  return lastTagChar !== undefined && /[^A-Za-z0-9]/.test(lastTagChar);
+  if (lastTagChar !== undefined && /[^A-Za-z0-9]/.test(lastTagChar)) return true;
+  const next = raw[endIndex];
+  if (next === undefined) return true;
+  // Tags that end in a letter (`<|channel>thought`) must not match word continuations
+  // like `thoughtful` or `thought_2`, while whitespace, punctuation (`:`), digits, or
+  // an uppercase sentence start (`The...`) immediately after the tag are valid boundaries.
+  return !/[a-z_]/.test(next);
 }
 
 /**
@@ -346,7 +348,7 @@ function advanceIncrementalTagParser(
         }
 
         const after = parser.pending.slice(endIdx);
-        if (/^\s/.test(after) || (pair.closeTag && after.startsWith(pair.closeTag))) {
+        if (isOpenTagBoundary(parser.pending, endIdx, pair.closeTag)) {
           bestDefinite = { idx, pair };
           break;
         }

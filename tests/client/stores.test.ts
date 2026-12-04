@@ -2308,4 +2308,151 @@ describe("stores logic", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("tracks live prompt_progress and server-provided predictedTokens and coalesces concurrent fetchServerStatus calls", async () => {
+    const originalWebSocket = globalThis.WebSocket;
+    const originalFetch = globalThis.fetch;
+    class MockWebSocket {
+      static OPEN = 1;
+      static CLOSED = 3;
+      static CONNECTING = 0;
+      static instance: MockWebSocket | null = null;
+      readyState = MockWebSocket.OPEN;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onopen: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      send() {}
+      close() {
+        this.readyState = MockWebSocket.CLOSED;
+      }
+      constructor() {
+        MockWebSocket.instance = this;
+      }
+    }
+    globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket;
+
+    let statusFetchCount = 0;
+    let releaseStatus!: () => void;
+    const statusGate = new Promise<void>((resolve) => {
+      releaseStatus = resolve;
+    });
+
+    globalThis.fetch = asFetch(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/server/status")) {
+        statusFetchCount += 1;
+        await statusGate;
+        return new Response(
+          JSON.stringify({
+            status: "running",
+            port: 8080,
+            config: testLoadConfig("/models/test.gguf"),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/server/load")) {
+        return new Response(JSON.stringify({ status: "running" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ usedTokens: 0, contextSize: 4096 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    try {
+      act(() => {
+        useAppStore.setState({
+          serverStatus: "loading",
+          loadedModel: null,
+          loadedConfig: null,
+          currentChatId: "c-live",
+          messages: [
+            {
+              id: "a-live",
+              chatId: "c-live",
+              role: "assistant",
+              content: "",
+              rawContent: "",
+              position: 0,
+              createdAt: 1,
+            },
+          ],
+          isGenerating: true,
+          generationStats: null,
+        });
+        useAppStore.getState().connectWs();
+      });
+
+      // Concurrent status refresh from WS server_status: "running" + loadModel completion coalesces to 1 fetch.
+      act(() => {
+        MockWebSocket.instance?.onmessage?.({
+          data: JSON.stringify({ type: "server_status", status: "running" }),
+        });
+      });
+      const secondStatus = useAppStore.getState().fetchServerStatus();
+      releaseStatus();
+      await secondStatus;
+      expect(statusFetchCount).toBe(1);
+
+      // Live prompt_progress frame updates prefill counters without fabricating totalPredicted.
+      act(() => {
+        MockWebSocket.instance?.onmessage?.({
+          data: JSON.stringify({
+            type: "prompt_progress",
+            chatId: "c-live",
+            messageId: "a-live",
+            generationId: "gen-1",
+            processed: 4096,
+            total: 12696,
+            cache: 128,
+            contextSize: 32768,
+          }),
+        });
+      });
+      expect(useAppStore.getState().generationStats).toEqual({
+        tokensCached: 128,
+        tokensEvaluated: 12696,
+        promptTokens: 12696,
+        promptProgressProcessed: 4096,
+        promptProgressTotal: 12696,
+        contextSize: 32768,
+      });
+
+      // Live token frame with server-reported predictedTokens updates totalPredicted and clears prefill progress.
+      act(() => {
+        MockWebSocket.instance?.onmessage?.({
+          data: JSON.stringify({
+            type: "token",
+            chatId: "c-live",
+            messageId: "a-live",
+            generationId: "gen-1",
+            delta: "Hello",
+            promptTokens: 12696,
+            tokensCached: 128,
+            predictedTokens: 1,
+            tokensPerSecond: 38.4,
+            contextSize: 32768,
+          }),
+        });
+      });
+      expect(useAppStore.getState().generationStats).toEqual(
+        expect.objectContaining({
+          tokensCached: 128,
+          promptTokens: 12696,
+          tokensEvaluated: 12696,
+          totalPredicted: 1,
+          tokensPerSecond: 38.4,
+          contextSize: 32768,
+        }),
+      );
+      expect(useAppStore.getState().generationStats?.promptProgressTotal).toBeUndefined();
+    } finally {
+      globalThis.WebSocket = originalWebSocket;
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

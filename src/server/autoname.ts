@@ -25,6 +25,37 @@ const AUTONAME_REQUEST_TIMEOUT_MS = 10_000;
 let autonameStartDelayMs = 2000;
 
 /**
+ * Error thrown by manual {@link triggerAutoname} calls when preconditions fail
+ * or the model does not return a usable title.
+ */
+export class AutonameError extends Error {
+  /** HTTP status code associated with this autoname failure. */
+  readonly statusCode: number;
+
+  /**
+   * @param message - Human-readable error message safe to display in the UI.
+   * @param statusCode - HTTP status code returned by `POST /api/autoname`.
+   */
+  constructor(message: string, statusCode: number) {
+    super(message);
+    this.name = "AutonameError";
+    this.statusCode = statusCode;
+  }
+}
+
+/**
+ * Options controlling {@link triggerAutoname} behavior.
+ */
+export interface TriggerAutonameOptions {
+  /**
+   * When `true` (manual user click via `POST /api/autoname`), allows renaming
+   * chats that already have a title, skips the post-generation delay, and
+   * throws {@link AutonameError} on precondition or model failures.
+   */
+  manual?: boolean | undefined;
+}
+
+/**
  * Serializes concurrent autoname requests so multiple chats never compete for
  * llama-server's single inference slot at the same time.
  *
@@ -147,14 +178,21 @@ async function waitForIdleInferenceSlot(signal: AbortSignal): Promise<boolean> {
  * @returns The cleaned title, or `Untitled Chat` when nothing remains.
  */
 export function cleanAutonameTitle(raw: string): string {
-  let title = raw.replace(/^(?:title|summary|topic)\b\s*(?:(?:is|of|for|about)\s+)?:?\s*/i, "");
-  title = title.replace(/^["'\-\s]+|["'\-\s]+$/g, "");
-  if (title.length > 50) title = title.substring(0, 50);
-  return title || "Untitled Chat";
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  for (const line of lines) {
+    let title = line.replace(/^(?:title|summary|topic)\b\s*(?:(?:is|of|for|about)\s+)?:?\s*/i, "");
+    title = title.replace(/^["'\-\s]+|["'\-\s]+$/g, "");
+    if (title.length > 50) title = title.substring(0, 50);
+    if (title) return title;
+  }
+  return "Untitled Chat";
 }
 
 /**
- * Removes residual thinking-tag wrappers from an autoname completion.
+ * Removes residual thinking-tag wrappers and orphaned close tags from an autoname completion.
  *
  * When the model emits only an unclosed thinking block with no visible title,
  * returns an empty string rather than falling back to raw thinking prose.
@@ -175,52 +213,146 @@ function stripThinkingFromTitle(raw: string): string {
       text = parsed.content;
     }
   }
+  // If the prompt template already opened a thinking channel or reasoning_budget=0 forced
+  // an immediate close tag, discard everything up through the last orphaned closing delimiter.
+  for (const config of configs) {
+    if (!config.closeTag) continue;
+    const closeIdx = text.lastIndexOf(config.closeTag);
+    if (closeIdx !== -1) {
+      text = text.slice(closeIdx + config.closeTag.length);
+    }
+  }
+  // Guard against an unclosed Gemma channel prefix followed immediately by lowercase text.
+  const residualChannelIdx = text.indexOf(GEMMA4_THINKING_CONFIG.openTag);
+  if (residualChannelIdx !== -1) {
+    text = text.slice(0, residualChannelIdx);
+  }
   return text.trim();
 }
 
 /**
  * Generates an automatic title for a chat based on its first exchange and updates the database.
  *
+ * Automatic invocations (default) wait briefly, only rename chats still named `"New Chat"`,
+ * and swallow transient errors. Manual invocations (`{ manual: true }`) skip the startup delay,
+ * allow regenerating an existing chat title while still preserving concurrent user edits, and
+ * throw {@link AutonameError} so callers can report clear feedback.
+ *
  * @param chatId - The unique ID of the chat to rename.
- * @returns A promise that resolves when the rename operation (and broadcast) is complete.
+ * @param options - Optional execution flags (pass `{ manual: true }` from `POST /api/autoname`).
+ * @returns The new chat title when updated, or `null` when skipped.
  */
-export async function triggerAutoname(chatId: string): Promise<void> {
+export async function triggerAutoname(
+  chatId: string,
+  options?: TriggerAutonameOptions,
+): Promise<string | null> {
+  const manual = options?.manual === true;
   const chat = await getChat(chatId);
-  if (chat?.name !== "New Chat" || !chat.messages || chat.messages.length < 2) return;
+  if (!chat) {
+    if (manual) throw new AutonameError("Chat not found.", 404);
+    return null;
+  }
+  if (!manual && chat.name !== "New Chat") return null;
+  if (!chat.messages || chat.messages.length < 2) {
+    if (manual) {
+      throw new AutonameError("Send a message and receive a reply before generating a title.", 400);
+    }
+    return null;
+  }
 
-  if (activeAutonames.has(chatId)) return;
+  const initialUserMsg =
+    chat.messages.find((m) => m.role === "user" && m.content.trim().length > 0) ??
+    chat.messages.find((m) => m.role === "user");
+  const initialAsstMsg = chat.messages.find(
+    (m) => m.role === "assistant" && m.content.trim().length > 0,
+  );
+  if (!initialUserMsg || !initialAsstMsg) {
+    if (manual) {
+      throw new AutonameError("Send a message and receive a reply before generating a title.", 400);
+    }
+    return null;
+  }
+
+  if (manual) {
+    const serverCheck = getServerStatus();
+    if (serverCheck.status !== "running" || !serverCheck.port) {
+      throw new AutonameError("Load a model before generating a chat title.", 409);
+    }
+    if (getActiveGenerationChatIds().size > 0) {
+      throw new AutonameError(
+        "Wait for the current response to finish before generating a title.",
+        409,
+      );
+    }
+  }
+
+  if (activeAutonames.has(chatId)) {
+    if (manual) {
+      throw new AutonameError("Title generation is already in progress for this chat.", 409);
+    }
+    return null;
+  }
   activeAutonames.add(chatId);
   const controller = new AbortController();
   autonameControllers.add(controller);
 
   let releaseAutonameSlot: (() => void) | null = null;
   try {
-    await waitForAbortOrDelay(autonameStartDelayMs, controller.signal);
-    if (controller.signal.aborted) return;
-
-    releaseAutonameSlot = await acquireAutonameSlot(controller.signal);
-    if (!releaseAutonameSlot || controller.signal.aborted) return;
-
-    const latestChat = await getChat(chatId);
-    if (latestChat?.name !== "New Chat" || !latestChat.messages) {
-      return;
+    if (!manual) {
+      await waitForAbortOrDelay(autonameStartDelayMs, controller.signal);
+      if (controller.signal.aborted) return null;
     }
 
-    const initialServer = getServerStatus();
-    if (initialServer.status !== "running" || !initialServer.port) return;
-    if (controller.signal.aborted) return;
+    releaseAutonameSlot = await acquireAutonameSlot(controller.signal);
+    if (!releaseAutonameSlot || controller.signal.aborted) {
+      if (manual) throw new AutonameError("Title generation was cancelled.", 409);
+      return null;
+    }
 
-    if (!(await waitForIdleInferenceSlot(controller.signal))) {
+    const latestChat = await getChat(chatId);
+    if (!latestChat?.messages) {
+      if (manual) throw new AutonameError("Chat not found.", 404);
+      return null;
+    }
+    if (!manual && latestChat.name !== "New Chat") {
+      return null;
+    }
+    const expectedName = manual ? latestChat.name : "New Chat";
+
+    const initialServer = getServerStatus();
+    if (initialServer.status !== "running" || !initialServer.port) {
+      if (manual) throw new AutonameError("Load a model before generating a chat title.", 409);
+      return null;
+    }
+    if (controller.signal.aborted) {
+      if (manual) throw new AutonameError("Title generation was cancelled.", 409);
+      return null;
+    }
+
+    if (manual) {
+      if (getActiveGenerationChatIds().size > 0) {
+        throw new AutonameError(
+          "Wait for the current response to finish before generating a title.",
+          409,
+        );
+      }
+    } else if (!(await waitForIdleInferenceSlot(controller.signal))) {
       if (!controller.signal.aborted) {
         logError("Autoname skipped because llama-server stayed busy");
       }
-      return;
+      return null;
     }
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted) {
+      if (manual) throw new AutonameError("Title generation was cancelled.", 409);
+      return null;
+    }
 
     // Re-read server status after waiting for the inference slot so we never hit a stale port.
     const server = getServerStatus();
-    if (server.status !== "running" || !server.port) return;
+    if (server.status !== "running" || !server.port) {
+      if (manual) throw new AutonameError("Load a model before generating a chat title.", 409);
+      return null;
+    }
 
     const userMsg =
       latestChat.messages.find((m) => m.role === "user" && m.content.trim().length > 0) ??
@@ -228,7 +360,15 @@ export async function triggerAutoname(chatId: string): Promise<void> {
     const asstMsg = latestChat.messages.find(
       (m) => m.role === "assistant" && m.content.trim().length > 0,
     );
-    if (!userMsg || !asstMsg) return;
+    if (!userMsg || !asstMsg) {
+      if (manual) {
+        throw new AutonameError(
+          "Send a message and receive a reply before generating a title.",
+          400,
+        );
+      }
+      return null;
+    }
 
     const userContent = sanitizeTranscriptSnippet(
       userMsg.content.length > 500 ? `${userMsg.content.slice(0, 500)}...` : userMsg.content,
@@ -261,10 +401,11 @@ Examples: "Python array sorting", "Recipe for cake", "Debugging React hook".
         n_predict: 24,
         temperature: 0.1,
         top_k: 1,
-        stop: ["\n", "</transcript>", "User:", "Assistant:", "Task:"],
+        stop: ["</transcript>", "User:", "Assistant:", "Task:"],
         stream: false,
         chat_template_kwargs: { enable_thinking: false },
         reasoning_format: "none",
+        reasoning_budget: 0,
       }),
     });
 
@@ -286,27 +427,54 @@ Examples: "Python array sorting", "Recipe for cake", "Debugging React hook".
         (typeof payload["content"] === "string" ? payload["content"] : "") ??
         "";
       const strippedTitle = stripThinkingFromTitle(String(rawTitle));
-      if (!strippedTitle) return;
+      if (!strippedTitle) {
+        if (manual) {
+          throw new AutonameError("The model did not produce a usable title.", 422);
+        }
+        return null;
+      }
       const title = cleanAutonameTitle(strippedTitle);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) {
+        if (manual) throw new AutonameError("Title generation was cancelled.", 409);
+        return null;
+      }
 
       // Conditional update ensures a user rename performed while autoname was in flight is preserved.
       const updateResult = getDb()
-        .prepare("UPDATE chats SET name = ?, updated_at = ? WHERE id = ? AND name = 'New Chat'")
-        .run(title, Date.now(), chatId);
-      if (updateResult.changes === 0) return;
+        .prepare("UPDATE chats SET name = ?, updated_at = ? WHERE id = ? AND name = ?")
+        .run(title, Date.now(), chatId, expectedName);
+      if (updateResult.changes === 0) return null;
 
       broadcast({
         type: "autoname_result",
         chatId,
         name: title,
       } as WsAutonameFrame);
+      return title;
     } else {
       logError(`Autoname completion failed with status ${res.status}`);
+      if (manual) {
+        throw new AutonameError(
+          `Failed to generate title (model server returned ${res.status}).`,
+          502,
+        );
+      }
+      return null;
     }
   } catch (e) {
-    if (controller.signal.aborted) return;
-    logError("Autonaming failed:", e instanceof Error ? e.message : String(e));
+    if (e instanceof AutonameError) {
+      throw e;
+    }
+    if (controller.signal.aborted) {
+      if (manual) throw new AutonameError("Title generation was cancelled.", 409);
+      return null;
+    }
+    const detail = e instanceof Error ? e.message : String(e);
+    logError("Autonaming failed:", detail);
+    if (manual) {
+      throw new AutonameError(`Failed to generate title: ${detail}`, 502);
+    }
+    return null;
   } finally {
     releaseAutonameSlot?.();
     autonameControllers.delete(controller);

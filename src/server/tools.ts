@@ -1,29 +1,10 @@
 /**
  * @packageDocumentation
- * JSON Schema to GBNF compiler and tool calling utilities.
+ * Tool-call approval lifecycle and sandboxed tool execution utilities.
  */
 
-/**
- * Converts JSON Schema to GBNF (Grammar-Based Network Format) using json2gbnf.
- */
-import json2gbnf from "json2gbnf";
 import { logError } from "./logger";
 import { getExecutableTool } from "./toolRegistry";
-
-/**
- * Converts a JSON Schema object into a GBNF grammar string for constrained model output.
- *
- * @param schema - The JSON Schema defining the expected output structure.
- * @returns The compiled GBNF grammar string.
- */
-export function generateGrammarFromSchema(schema: Record<string, unknown>): string {
-  try {
-    return json2gbnf(schema);
-  } catch (error) {
-    logError("Failed to compile JSON schema to GBNF", error);
-    return "";
-  }
-}
 
 type PendingToolApproval = {
   chatId: string;
@@ -58,7 +39,6 @@ const DEFAULT_TOOL_EXECUTION_TIMEOUT_MS = 30_000;
 
 const pendingApprovals = new Map<string, PendingToolApproval>();
 let toolApprovalTimeoutMs = 120_000;
-let defaultToolExecutionTimeoutMs = DEFAULT_TOOL_EXECUTION_TIMEOUT_MS;
 
 /**
  * Builds the composite map key scoping a pending approval to its owning chat.
@@ -102,17 +82,6 @@ function settlePendingApproval(key: string, decision: ToolApprovalDecision): boo
  */
 export function __setToolApprovalTimeoutMs(timeoutMs: number): void {
   toolApprovalTimeoutMs = timeoutMs;
-}
-
-/**
- * Overrides the default in-process tool execution timeout for tests.
- *
- * @param timeoutMs - Timeout in milliseconds (`0` disables the timeout).
- * @returns No return value.
- * @internal
- */
-export function __setToolExecutionTimeoutMs(timeoutMs: number): void {
-  defaultToolExecutionTimeoutMs = timeoutMs;
 }
 
 /**
@@ -309,7 +278,7 @@ export async function executeTool(
   }
 
   const timeoutMs =
-    options?.timeoutMs !== undefined ? options.timeoutMs : defaultToolExecutionTimeoutMs;
+    options?.timeoutMs !== undefined ? options.timeoutMs : DEFAULT_TOOL_EXECUTION_TIMEOUT_MS;
   const toolAbortController = new AbortController();
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   let onExternalAbort: (() => void) | undefined;

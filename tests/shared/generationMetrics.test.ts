@@ -7,7 +7,6 @@ import { describe, expect, it } from "bun:test";
 import {
   buildMessageMetrics,
   contextOccupancyTokens,
-  draftAcceptancePercent,
   formatDurationSeconds,
   formatStopReasonLabel,
   formatThoughtDuration,
@@ -62,9 +61,6 @@ describe("generationMetrics", () => {
     expect(metrics.draftTokensAccepted).toBe(45);
     expect(metrics.cachedPromptTokens).toBe(3);
     expect(metrics.evaluatedPromptTokens).toBe(10);
-    expect(draftAcceptancePercent(timings({ draft_n: 80, draft_n_accepted: 45 }))).toBeCloseTo(
-      56.25,
-    );
   });
 
   it("formats LM Studio-style duration and stop-reason labels", () => {

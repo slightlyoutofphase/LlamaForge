@@ -10,14 +10,17 @@ import {
   Download,
   Edit2,
   FileUp,
+  Loader2,
   MessageSquare,
   Plus,
   Search,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
 import type React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { autonameChat } from "../../api";
 import { responseErrorMessage } from "../../http";
 import { logError } from "../../logger";
 import { useCreateChat, useDeleteChat, useInfiniteChats, useUpdateChat } from "../../queries";
@@ -39,8 +42,10 @@ export function ChatSidebar() {
   const [editValue, setEditValue] = useState("");
   const [sortBy, setSortBy] = useState<"date" | "name">("date");
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [pendingAutonameId, setPendingAutonameId] = useState<string | null>(null);
   const createLockRef = useRef(false);
   const deleteLockRef = useRef(false);
+  const autonameLockRef = useRef(false);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -67,6 +72,10 @@ export function ChatSidebar() {
   const unreadChatIds = useAppStore((state) => state.unreadChatIds);
   const clearUnreadChat = useAppStore((state) => state.clearUnreadChat);
   const currentChatId = useAppStore((state) => state.currentChatId);
+  const serverStatus = useAppStore((state) => state.serverStatus);
+  const isGenerating = useAppStore((state) => state.isGenerating);
+  const isWaitingForToolApproval = useAppStore((state) => state.isWaitingForToolApproval);
+  const patchCurrentChatMetadata = useAppStore((state) => state.patchCurrentChatMetadata);
   const addNotification = useAppStore((state) => state.addNotification);
 
   /**
@@ -99,6 +108,45 @@ export function ChatSidebar() {
       addNotification(err instanceof Error ? err.message : "Failed to create chat.", "error");
     } finally {
       createLockRef.current = false;
+    }
+  };
+
+  /**
+   * Triggers manual AI title generation for a chat row.
+   *
+   * @param id - Chat identifier to rename with the running model.
+   * @param e - Mouse event from the generate-title button.
+   * @returns A promise that resolves once the autoname request settles.
+   */
+  const handleAutoname = async (id: string, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (
+      autonameLockRef.current ||
+      serverStatus !== "running" ||
+      isGenerating ||
+      isWaitingForToolApproval
+    ) {
+      return;
+    }
+
+    autonameLockRef.current = true;
+    setPendingAutonameId(id);
+    try {
+      const result = await autonameChat(id);
+      if (result.name && useAppStore.getState().currentChatId === id) {
+        patchCurrentChatMetadata({ name: result.name });
+      }
+      await queryClient.invalidateQueries({ queryKey: ["chats"] });
+    } catch (err: unknown) {
+      logError("Failed to generate chat title", err);
+      addNotification(
+        err instanceof Error ? err.message : "Failed to generate chat title.",
+        "error",
+      );
+    } finally {
+      autonameLockRef.current = false;
+      setPendingAutonameId(null);
     }
   };
 
@@ -445,7 +493,40 @@ export function ChatSidebar() {
                   )}
                 </div>
                 {editingId !== c.id && (
-                  <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
+                  <div
+                    className={`flex items-center gap-1 transition-opacity ${
+                      pendingAutonameId === c.id
+                        ? "opacity-100"
+                        : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                    }`}>
+                    <button
+                      type="button"
+                      aria-label="Generate title"
+                      onClick={(e) => void handleAutoname(c.id, e)}
+                      disabled={
+                        pendingAutonameId !== null ||
+                        serverStatus !== "running" ||
+                        isGenerating ||
+                        isWaitingForToolApproval
+                      }
+                      className="p-1.5 hover:bg-[var(--color-surface)] rounded-lg text-[var(--color-text-muted)] hover:text-[var(--color-accent)] disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-[var(--color-text-muted)]"
+                      title={
+                        pendingAutonameId === c.id
+                          ? "Generating title..."
+                          : pendingAutonameId !== null
+                            ? "Wait for title generation to finish"
+                            : serverStatus !== "running"
+                              ? "Load a model to generate a title"
+                              : isGenerating || isWaitingForToolApproval
+                                ? "Wait for generation to finish"
+                                : "Generate title"
+                      }>
+                      {pendingAutonameId === c.id ? (
+                        <Loader2 size={14} className="animate-spin" />
+                      ) : (
+                        <Sparkles size={14} />
+                      )}
+                    </button>
                     <button
                       type="button"
                       aria-label="Rename"

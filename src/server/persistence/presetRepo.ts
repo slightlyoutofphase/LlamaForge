@@ -1028,10 +1028,6 @@ function insertInferencePresetInTransaction(preset: InferencePreset): void {
   if (!updatedAt) updatedAt = createdAt;
   name = allocateUniqueName(name, listPresetNames("inference_presets"));
 
-  if (config.structuredOutput) {
-    config.structuredOutput = { ...config.structuredOutput, grammar: undefined };
-  }
-
   const configJson = JSON.stringify(config);
   if (isDefault) {
     db.prepare(
@@ -1088,14 +1084,6 @@ export async function updateInferencePreset(
     } = updates;
 
     const newConfig = { ...currentConfig, ...configUpdates };
-
-    if (
-      newConfig.structuredOutput &&
-      typeof newConfig.structuredOutput === "object" &&
-      newConfig.structuredOutput !== null
-    ) {
-      newConfig.structuredOutput = { ...newConfig.structuredOutput, grammar: undefined };
-    }
 
     const takenInferenceNames = listPresetNames("inference_presets", id);
     const newName = resolveStoredPresetName(

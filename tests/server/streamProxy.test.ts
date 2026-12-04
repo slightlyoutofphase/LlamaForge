@@ -149,7 +149,18 @@ function tokenizeJsonResponse(): Response {
 }
 
 /**
- * Mocks llama-server fetch so `/tokenize` never consumes the chat-completions SSE body.
+ * Returns whether a mocked fetch target is llama-server's chat input-token counter.
+ *
+ * @param input - Fetch URL or Request.
+ * @returns `true` when the prompt counter should receive `{ object, input_tokens }`.
+ */
+function isInputTokensRequest(input: RequestInfo): boolean {
+  const url = typeof input === "string" ? input : input.url;
+  return url.includes("/v1/chat/completions/input_tokens");
+}
+
+/**
+ * Mocks llama-server fetch so token counting never consumes the chat-completions SSE body.
  *
  * @param completions - Handler for `/v1/chat/completions` (and any other non-tokenize URL).
  * @returns A Bun mock suitable for {@link asFetch}.
@@ -158,6 +169,12 @@ function llamaFetch(
   completions: (input: RequestInfo, init?: RequestInit) => Response | Promise<Response>,
 ): ReturnType<typeof mock> {
   return mock().mockImplementation(async (input: RequestInfo, init?: RequestInit) => {
+    if (isInputTokensRequest(input)) {
+      return new Response(JSON.stringify({ object: "response.input_tokens", input_tokens: 3 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     if (isApplyTemplateRequest(input)) {
       return new Response(JSON.stringify({ prompt: "rendered prompt" }), {
         status: 200,
@@ -1878,6 +1895,12 @@ describe("streamProxy", () => {
   it("stops cleanly when a tool approval is rejected", async () => {
     const fetchMock = mock().mockImplementation(async (input: RequestInfo) => {
       const url = typeof input === "string" ? input : input.url;
+      if (url.includes("/v1/chat/completions/input_tokens")) {
+        return new Response(JSON.stringify({ object: "response.input_tokens", input_tokens: 3 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       if (url.includes("/apply-template")) {
         return new Response(JSON.stringify({ prompt: "rendered prompt" }), {
           status: 200,
@@ -1992,6 +2015,12 @@ describe("streamProxy", () => {
     let completionCalls = 0;
     const fetchMock = mock().mockImplementation(async (input: RequestInfo) => {
       const url = typeof input === "string" ? input : input.url;
+      if (url.includes("/v1/chat/completions/input_tokens")) {
+        return new Response(JSON.stringify({ object: "response.input_tokens", input_tokens: 3 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       if (url.includes("/apply-template")) {
         return new Response(JSON.stringify({ prompt: "rendered prompt" }), {
           status: 200,
@@ -2073,6 +2102,12 @@ describe("streamProxy", () => {
     let chatCompletionFetchCount = 0;
     const fetchMock = mock().mockImplementation(async (input: RequestInfo) => {
       const url = typeof input === "string" ? input : input.url;
+      if (url.includes("/v1/chat/completions/input_tokens")) {
+        return new Response(JSON.stringify({ object: "response.input_tokens", input_tokens: 3 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       if (url.includes("/apply-template")) {
         return new Response(JSON.stringify({ prompt: "rendered prompt" }), {
           status: 200,
@@ -2193,6 +2228,18 @@ describe("streamProxy", () => {
     const stream = buildSSEStream([chatDelta("trimmed"), chatStop()]);
     const fetchMock = mock().mockImplementation(async (input: RequestInfo, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.url;
+      if (url.includes("/v1/chat/completions/input_tokens")) {
+        tokenizeFetchCount += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as unknown;
+        const tokenCount = Math.max(1, Math.ceil(JSON.stringify(body).length / 4));
+        return new Response(
+          JSON.stringify({ object: "response.input_tokens", input_tokens: tokenCount }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
       if (url.includes("/apply-template")) {
         const applied = JSON.parse(String(init?.body ?? "{}")) as unknown;
         return new Response(JSON.stringify({ prompt: JSON.stringify(applied) }), {
@@ -2271,7 +2318,6 @@ describe("streamProxy", () => {
           },
           required: ["result"],
         },
-        grammar: undefined,
       },
       contextOverflowPolicy: "TruncateMiddle",
       thinkingEnabled: true,
@@ -3072,5 +3118,175 @@ describe("streamProxy", () => {
     await settlePromise;
     expect(settled).toBe(true);
     expect(getActiveGenerations().size).toBe(0);
+  });
+
+  it("enables return_progress and timings_per_token and broadcasts live prompt_progress and per-token metrics", async () => {
+    const wsHub = await import("../../src/server/wsHub");
+    const frames: Array<Record<string, unknown>> = [];
+    const broadcastSpy = spyOn(wsHub, "broadcast").mockImplementation((frame) => {
+      frames.push(frame as unknown as Record<string, unknown>);
+    });
+
+    try {
+      const stream = buildSSEStream([
+        // Prefill progress chunks with null content (matches llama-server return_progress: true).
+        {
+          choices: [{ delta: { content: null } }],
+          prompt_progress: { total: 12696, cache: 200, processed: 2048, time_ms: 400 },
+        },
+        {
+          choices: [{ delta: { content: null } }],
+          prompt_progress: { total: 12696, cache: 200, processed: 12696, time_ms: 2400 },
+        },
+        // Early empty think framing chunk should not emit a bogus predicted token frame.
+        { choices: [{ delta: { content: "<think></think>" } }] },
+        // Real token chunks with per-token timings.
+        {
+          choices: [{ delta: { content: "Hello" } }],
+          timings: {
+            cache_n: 200,
+            prompt_n: 12496,
+            predicted_n: 1,
+            predicted_per_second: 42.5,
+          },
+        },
+        {
+          choices: [{ delta: { content: " world" } }],
+          timings: {
+            cache_n: 200,
+            prompt_n: 12496,
+            predicted_n: 2,
+            predicted_per_second: 45.0,
+          },
+        },
+        chatStop(),
+      ]);
+
+      const completionBodies: Array<Record<string, unknown>> = [];
+      globalThis.fetch = asFetch(
+        llamaFetch(async (_input: RequestInfo, init?: RequestInit) => {
+          if (init?.body) {
+            completionBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+          }
+          return sseResponse(stream);
+        }),
+      );
+
+      const chat = await createChat("Live Progress Test");
+      await proxyCompletion({ chatId: chat.id, content: "hi", attachments: [] });
+      await waitForGenerationIdle();
+
+      const completionBody = completionBodies.at(-1);
+      expect(completionBody?.["return_progress"]).toBe(true);
+      expect(completionBody?.["timings_per_token"]).toBe(true);
+
+      const progressFrames = frames.filter((frame) => frame["type"] === "prompt_progress");
+      expect(progressFrames.length).toBeGreaterThanOrEqual(2);
+      expect(progressFrames[0]).toEqual(
+        expect.objectContaining({
+          type: "prompt_progress",
+          chatId: chat.id,
+          processed: 2048,
+          total: 12696,
+          cache: 200,
+        }),
+      );
+      expect(progressFrames[progressFrames.length - 1]).toEqual(
+        expect.objectContaining({
+          type: "prompt_progress",
+          processed: 12696,
+          total: 12696,
+        }),
+      );
+
+      const tokenFrames = frames.filter((frame) => frame["type"] === "token");
+      expect(tokenFrames).toHaveLength(2);
+      expect(tokenFrames[0]).toEqual(
+        expect.objectContaining({
+          delta: "Hello",
+          predictedTokens: 1,
+          promptTokens: 12696,
+          tokensCached: 200,
+          tokensPerSecond: 42.5,
+        }),
+      );
+      expect(tokenFrames[1]).toEqual(
+        expect.objectContaining({
+          delta: " world",
+          predictedTokens: 2,
+          promptTokens: 12696,
+          tokensCached: 200,
+          tokensPerSecond: 45.0,
+        }),
+      );
+    } finally {
+      broadcastSpy.mockRestore();
+    }
+  });
+
+  it("logs context budget checks without claiming truncation unless history is actually dropped", async () => {
+    const logger = await import("../../src/server/logger");
+    const debugMessages: string[] = [];
+    const infoMessages: string[] = [];
+    const debugSpy = spyOn(logger, "logDebug").mockImplementation((msg: string) => {
+      debugMessages.push(msg);
+    });
+    const infoSpy = spyOn(logger, "logInfo").mockImplementation((msg: string) => {
+      infoMessages.push(msg);
+    });
+
+    try {
+      const chat = await createChat("No Truncation Log Test");
+      await proxyCompletion({ chatId: chat.id, content: "short first prompt", attachments: [] });
+      await waitForGenerationIdle();
+
+      expect(debugMessages).toContain("Checking context window budget");
+      expect(debugMessages).not.toContain("Truncating message history");
+      expect(infoMessages).not.toContain("Truncated message history to fit context window");
+
+      // Now force an actual truncation and confirm the truncation info log fires.
+      debugMessages.length = 0;
+      infoMessages.length = 0;
+      globalThis.fetch = asFetch(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("/v1/chat/completions/input_tokens")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as unknown;
+          const count = Math.max(1, Math.ceil(JSON.stringify(body).length / 4));
+          return new Response(
+            JSON.stringify({ object: "response.input_tokens", input_tokens: count }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return sseResponse(buildSSEStream([chatDelta("ok"), chatStop()]));
+      });
+      await addMessage({
+        id: Bun.randomUUIDv7(),
+        chatId: chat.id,
+        role: "user",
+        content: "HUGE ".repeat(5000),
+        rawContent: "HUGE ".repeat(5000),
+        position: 2,
+        createdAt: Date.now(),
+      });
+      await addMessage({
+        id: Bun.randomUUIDv7(),
+        chatId: chat.id,
+        role: "assistant",
+        content: "REPLY ".repeat(5000),
+        rawContent: "REPLY ".repeat(5000),
+        position: 3,
+        createdAt: Date.now(),
+      });
+
+      await proxyCompletion({ chatId: chat.id, content: "latest", attachments: [] });
+      await waitForGenerationIdle();
+
+      expect(debugMessages).toContain("Checking context window budget");
+      expect(infoMessages).toContain("Truncated message history to fit context window");
+    } finally {
+      debugSpy.mockRestore();
+      infoSpy.mockRestore();
+    }
   });
 });

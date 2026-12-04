@@ -9,7 +9,6 @@ import calculateTool, {
   resolveCalculateWorkerUrl,
   shutdownCalculateWorker,
 } from "../../src/server/builtinTools/calculate";
-import { generateGrammarFromSchema } from "../../src/server/tools";
 
 describe("tools", () => {
   afterEach(() => {
@@ -19,20 +18,6 @@ describe("tools", () => {
     } = require("../../src/server/tools");
     __setToolApprovalTimeoutMs(120000);
     cancelPendingApprovals();
-  });
-
-  it("generates a valid gbnf string for simple types", () => {
-    const schema = {
-      type: "object",
-      properties: {
-        location: { type: "string" },
-      },
-      required: ["location"],
-    };
-    const gbnf = generateGrammarFromSchema(schema);
-    expect(typeof gbnf).toBe("string");
-    expect(gbnf.length).toBeGreaterThan(0);
-    expect(gbnf).toContain("root ::= ");
   });
 
   const { executeTool } = require("../../src/server/tools");

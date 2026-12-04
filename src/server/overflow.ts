@@ -11,7 +11,12 @@ import type {
   PromptThinkingConfig,
   PromptTool,
 } from "./promptPayload";
-import { sumMessageVirBudget } from "./mediaBudget";
+import {
+  countChatInputTokens,
+  MediaBudgetError,
+  resetMediaBaselineCache,
+  sumMessageVirBudget,
+} from "./mediaBudget";
 
 const tokenCountCache = new Map<string, number>();
 /** Increments whenever the loaded tokenizer may have changed. */
@@ -39,6 +44,7 @@ export function getTokenizerEpoch(): number {
  */
 export function resetTokenCountCache(): void {
   tokenCountCache.clear();
+  resetMediaBaselineCache();
   tokenizerEpoch += 1;
 }
 
@@ -60,6 +66,8 @@ export interface TokenEstimationOptions {
   responseFormat?: PromptResponseFormat | undefined;
   /** Thinking kwargs included in the completion body. */
   chatTemplateKwargs?: PromptThinkingConfig["chat_template_kwargs"] | undefined;
+  /** Optional abort signal propagated into prompt token counting requests. */
+  abortSignal?: AbortSignal | undefined;
 }
 
 /**
@@ -98,13 +106,50 @@ function normalizeMaxTokens(maxTokens: number): number {
 }
 
 /**
- * Applies the chat template and tokenizes the returned prompt string.
+ * Strips multimodal media parts (`image_url`, `input_audio`, `input_video`) from API messages
+ * when their exact encoder + wrapper token counts are already accounted for in `mediaTokens`.
  *
- * Media encoder tokens are added afterwards. A failed template or tokenize
- * call throws. There is no character-length fallback.
+ * This lets text-only `/v1/chat/completions/input_tokens` run in ~1 ms during overflow binary
+ * search without re-decoding videos on disk or double-counting media tokens.
  *
- * @param args - Port, API messages, completion extras, and media token sum.
- * @returns Text tokens plus media tokens.
+ * @param messages - OpenAI-style API messages.
+ * @returns Messages with media content parts removed and remaining text joined cleanly.
+ */
+export function stripMediaPartsForTextCount(
+  messages: readonly ChatCompletionMessage[],
+): ChatCompletionMessage[] {
+  return messages.map((message) => {
+    if (!Array.isArray(message.content)) return message;
+    const textParts: string[] = [];
+    for (const part of message.content) {
+      if (
+        part &&
+        typeof part === "object" &&
+        "type" in part &&
+        part.type === "text" &&
+        "text" in part &&
+        typeof part.text === "string"
+      ) {
+        textParts.push(part.text);
+      }
+    }
+    return {
+      ...message,
+      content: textParts.join("\n"),
+    };
+  });
+}
+
+/**
+ * Counts templated prompt tokens using llama-server's native `POST /v1/chat/completions/input_tokens`,
+ * falling back to `/apply-template` + `/tokenize` only on older servers that return HTTP 404/405/501.
+ *
+ * When `stripMediaParts` is true (or `mediaTokens > 0`), media parts are stripped before calling
+ * `/input_tokens` so pre-measured cached attachment budgets (`virBudget`) are added once without
+ * re-decoding videos during overflow binary search.
+ *
+ * @param args - Port, API messages, completion extras, media token sum, and optional abort signal.
+ * @returns Exact text tokens plus media tokens.
  */
 export async function countTemplatedPromptTokens(args: {
   port: number;
@@ -113,12 +158,18 @@ export async function countTemplatedPromptTokens(args: {
   responseFormat?: PromptResponseFormat | undefined;
   chatTemplateKwargs?: PromptThinkingConfig["chat_template_kwargs"] | undefined;
   mediaTokens: number;
+  stripMediaParts?: boolean | undefined;
+  abortSignal?: AbortSignal | undefined;
 }): Promise<number> {
   if (!Number.isInteger(args.port) || args.port <= 0) {
     throw new PromptTokenCountError("Cannot count prompt tokens without a loaded model.");
   }
+  const shouldStripMedia = args.stripMediaParts === true || args.mediaTokens > 0;
+  const messagesForCount = shouldStripMedia
+    ? stripMediaPartsForTextCount(args.messages)
+    : args.messages;
   const applyBody = {
-    messages: args.messages,
+    messages: messagesForCount,
     ...(args.tools && args.tools.length > 0 ? { tools: args.tools } : {}),
     ...(args.responseFormat ? { response_format: args.responseFormat } : {}),
     ...(args.chatTemplateKwargs ? { chat_template_kwargs: args.chatTemplateKwargs } : {}),
@@ -128,54 +179,90 @@ export async function countTemplatedPromptTokens(args: {
   const cached = tokenCountCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
-  let prompt: string;
+  let textTokens: number | null = null;
   try {
-    const applied = await fetch(`http://127.0.0.1:${args.port}/apply-template`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(15000),
-      body: JSON.stringify(applyBody),
+    const nativeCount = await countChatInputTokens({
+      port: args.port,
+      messages: messagesForCount,
+      tools: args.tools,
+      responseFormat: args.responseFormat,
+      chatTemplateKwargs: args.chatTemplateKwargs,
+      abortSignal: args.abortSignal,
     });
-    if (!applied.ok) {
-      throw new PromptTokenCountError(`apply-template failed with HTTP ${applied.status}.`);
+    if (nativeCount.supported) {
+      textTokens = nativeCount.tokens;
     }
-    const appliedBody: unknown = await applied.json();
-    if (
-      !appliedBody ||
-      typeof appliedBody !== "object" ||
-      typeof (appliedBody as { prompt?: unknown }).prompt !== "string"
-    ) {
-      throw new PromptTokenCountError("apply-template did not return a prompt string.");
-    }
-    prompt = (appliedBody as { prompt: string }).prompt;
   } catch (err: unknown) {
-    if (err instanceof PromptTokenCountError) throw err;
-    throw new PromptTokenCountError(err instanceof Error ? err.message : "apply-template failed.");
+    if (err instanceof Error && err.name === "AbortError") throw err;
+    if (err instanceof MediaBudgetError) {
+      throw new PromptTokenCountError(err.message);
+    }
+    throw new PromptTokenCountError(
+      err instanceof Error ? err.message : "input_tokens request failed.",
+    );
   }
 
-  let textTokens: number;
-  try {
-    const tokenized = await fetch(`http://127.0.0.1:${args.port}/tokenize`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(15000),
-      body: JSON.stringify({ content: prompt, add_special: false, parse_special: true }),
-    });
-    if (!tokenized.ok) {
-      throw new PromptTokenCountError(`tokenize failed with HTTP ${tokenized.status}.`);
+  if (textTokens === null) {
+    // Compatibility fallback for older llama-server binaries without /v1/chat/completions/input_tokens.
+    const fallbackBody = {
+      messages: args.messages,
+      ...(args.tools && args.tools.length > 0 ? { tools: args.tools } : {}),
+      ...(args.responseFormat ? { response_format: args.responseFormat } : {}),
+      ...(args.chatTemplateKwargs ? { chat_template_kwargs: args.chatTemplateKwargs } : {}),
+    };
+    const fallbackSignal = args.abortSignal
+      ? AbortSignal.any([args.abortSignal, AbortSignal.timeout(15000)])
+      : AbortSignal.timeout(15000);
+    let prompt: string;
+    try {
+      const applied = await fetch(`http://127.0.0.1:${args.port}/apply-template`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: fallbackSignal,
+        body: JSON.stringify(fallbackBody),
+      });
+      if (!applied.ok) {
+        throw new PromptTokenCountError(`apply-template failed with HTTP ${applied.status}.`);
+      }
+      const appliedBody: unknown = await applied.json();
+      if (
+        !appliedBody ||
+        typeof appliedBody !== "object" ||
+        typeof (appliedBody as { prompt?: unknown }).prompt !== "string"
+      ) {
+        throw new PromptTokenCountError("apply-template did not return a prompt string.");
+      }
+      prompt = (appliedBody as { prompt: string }).prompt;
+    } catch (err: unknown) {
+      if (err instanceof PromptTokenCountError) throw err;
+      throw new PromptTokenCountError(
+        err instanceof Error ? err.message : "apply-template failed.",
+      );
     }
-    const tokenBody: unknown = await tokenized.json();
-    if (
-      !tokenBody ||
-      typeof tokenBody !== "object" ||
-      !Array.isArray((tokenBody as { tokens?: unknown }).tokens)
-    ) {
-      throw new PromptTokenCountError("tokenize did not return a token array.");
+
+    try {
+      const tokenized = await fetch(`http://127.0.0.1:${args.port}/tokenize`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: fallbackSignal,
+        body: JSON.stringify({ content: prompt, add_special: false, parse_special: true }),
+      });
+      if (!tokenized.ok) {
+        throw new PromptTokenCountError(`tokenize failed with HTTP ${tokenized.status}.`);
+      }
+      const tokenBody: unknown = await tokenized.json();
+      if (
+        !tokenBody ||
+        typeof tokenBody !== "object" ||
+        !Array.isArray((tokenBody as { tokens?: unknown }).tokens)
+      ) {
+        throw new PromptTokenCountError("tokenize did not return a token array.");
+      }
+      textTokens = (tokenBody as { tokens: unknown[] }).tokens.length;
+    } catch (err: unknown) {
+      if (err instanceof PromptTokenCountError) throw err;
+      throw new PromptTokenCountError(err instanceof Error ? err.message : "tokenize failed.");
     }
-    textTokens = (tokenBody as { tokens: unknown[] }).tokens.length;
-  } catch (err: unknown) {
-    if (err instanceof PromptTokenCountError) throw err;
-    throw new PromptTokenCountError(err instanceof Error ? err.message : "tokenize failed.");
   }
 
   const total = textTokens + Math.max(0, args.mediaTokens);
@@ -238,6 +325,8 @@ export async function getTokens(
     responseFormat: options?.responseFormat,
     chatTemplateKwargs: options?.chatTemplateKwargs,
     mediaTokens,
+    stripMediaParts: Boolean(options?.mediaTokens),
+    abortSignal: options?.abortSignal,
   });
 }
 
@@ -279,6 +368,8 @@ async function getPromptTokens(
       responseFormat: options.responseFormat,
       chatTemplateKwargs: options.chatTemplateKwargs,
       mediaTokens,
+      stripMediaParts: true,
+      abortSignal: options.abortSignal,
     });
   }
   return getTokens(messages, port, options);

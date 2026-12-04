@@ -6,7 +6,6 @@ import {
   chatTemplateSupportsToolCalling,
   metadataHasToolCalling,
   modelPathsMatch,
-  resolveChatTemplateForCapabilities,
   templateSupportsToolCalling,
   withToolCallingMetadata,
 } from "../../src/shared/templateCapabilities";
@@ -148,87 +147,10 @@ describe("analyzeTemplateCapabilities", () => {
   });
 });
 
-describe("resolveChatTemplateForCapabilities", () => {
+describe("modelPathsMatch", () => {
   it("matches model paths across slash and case differences", () => {
     expect(modelPathsMatch("D:\\Models\\Qwen.gguf", "d:/Models/Qwen.gguf")).toBe(true);
     expect(modelPathsMatch("D:\\Models\\A.gguf", "D:\\Models\\B.gguf")).toBe(false);
-  });
-
-  it("treats a non-empty loadedTemplate as authoritative over unrelated load presets", () => {
-    const resolved = resolveChatTemplateForCapabilities({
-      loadedTemplate: "{{ bos_token }}",
-      ggufTemplate: "{{ bos_token }}",
-      modelPath: "D:\\Models\\qwen.gguf",
-      loadPresets: [
-        {
-          id: "custom",
-          modelPath: "d:\\models\\qwen.gguf",
-          chatTemplateOverride:
-            "{%- set preserve_thinking = preserve_thinking | default(false) -%}{{ bos_token }}",
-        },
-      ],
-    });
-    expect(resolved?.provenance).toBe("gguf");
-    expect(resolved?.template).toBe("{{ bos_token }}");
-    expect(analyzeTemplateCapabilities(resolved?.template ?? "")).toBeNull();
-  });
-
-  it("prefers a matching load-preset override when loadedTemplate is absent", () => {
-    const resolved = resolveChatTemplateForCapabilities({
-      loadedTemplate: undefined,
-      ggufTemplate: "{{ bos_token }}",
-      modelPath: "D:\\Models\\qwen.gguf",
-      loadPresets: [
-        {
-          id: "auto",
-          modelPath: "D:/Models/qwen.gguf",
-          chatTemplateOverride: "{{ bos_token }}",
-        },
-        {
-          id: "custom",
-          modelPath: "d:\\models\\qwen.gguf",
-          chatTemplateOverride:
-            "{%- set preserve_thinking = preserve_thinking | default(false) -%}{{ bos_token }}",
-        },
-      ],
-    });
-    expect(resolved?.provenance).toBe("override");
-    expect(resolved?.template).toContain("preserve_thinking");
-    expect(analyzeTemplateCapabilities(resolved?.template ?? "")?.hasPreserveThinking).toBe(true);
-  });
-
-  it("uses the loaded chatTemplateContent when it already supports preserve_thinking", () => {
-    const loaded = "{%- set preserve_thinking = preserve_thinking | default(true) -%}";
-    const resolved = resolveChatTemplateForCapabilities({
-      loadedTemplate: loaded,
-      ggufTemplate: "{{ bos_token }}",
-      modelPath: "/models/a.gguf",
-      loadPresets: [],
-    });
-    expect(resolved).toEqual({ template: loaded, provenance: "loaded" });
-  });
-
-  it("short-circuits to ggufTemplate when the active loadedPresetId has an empty override", () => {
-    const resolved = resolveChatTemplateForCapabilities({
-      loadedTemplate: undefined,
-      ggufTemplate: "{{ bos_token }}",
-      modelPath: "/models/qwen.gguf",
-      loadedPresetId: "active-empty",
-      loadPresets: [
-        {
-          id: "active-empty",
-          modelPath: "/models/qwen.gguf",
-          chatTemplateOverride: "",
-        },
-        {
-          id: "other-with-override",
-          modelPath: "/models/qwen.gguf",
-          chatTemplateOverride:
-            "{%- set preserve_thinking = preserve_thinking | default(true) -%}{{ bos_token }}",
-        },
-      ],
-    });
-    expect(resolved).toEqual({ template: "{{ bos_token }}", provenance: "gguf" });
   });
 });
 

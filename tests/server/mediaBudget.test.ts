@@ -1,34 +1,40 @@
 /**
  * @packageDocumentation
- * Tests for multimodal encoder token budget calculation, WAV/JPEG header parsing,
- * cache key invalidation, and stale-budget zeroing on unsent attachments.
+ * Tests for exact multimodal token counting via `/v1/chat/completions/input_tokens`,
+ * per-attachment SQLite caching (`vir_budget` / `vir_key`), cache key invalidation,
+ * legacy 404 fallback, and stale-budget zeroing on unsent attachments.
  */
 
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import fs from "node:fs/promises";
+import path from "node:path";
 import type { ChatMessage } from "@shared/types";
 import {
   assignOutgoingVirBudgets,
+  countChatInputTokens,
+  MediaBudgetError,
   type MediaBudgetFactors,
-  readRasterSize,
-  readWavDurationSeconds,
+  resetMediaBaselineCache,
   sumMessageVirBudget,
-  videoEncoderTokens,
   virBudgetCacheKey,
 } from "../../src/server/mediaBudget";
+import { addMessage, createChat } from "../../src/server/persistence/chatRepo";
+import { getAppDataDir, getDb, initDb, resetDb } from "../../src/server/persistence/db";
+import { asFetch } from "../fixtures";
+
+const originalFetch = globalThis.fetch;
 
 function makeBaseFactors(overrides: Partial<MediaBudgetFactors> = {}): MediaBudgetFactors {
   return {
+    port: 8080,
+    modelPath: "/models/model.gguf",
+    modelMtime: 1_700_000_000_000,
     mmprojPath: "/models/mmproj.gguf",
-    mmprojMtime: 1000,
+    mmprojMtime: 1_700_000_001_000,
     imageMinTokens: 70,
     imageMaxTokens: 560,
     videoFps: 1,
-    patchSize: 14,
-    mergeSize: 1,
-    temporalMerge: 1,
-    audioSampleRate: 16_000,
-    audioHopLength: 320,
-    architecture: "qwen2vl",
+    architecture: "qwen35",
     hasVisionEncoder: true,
     hasAudioEncoder: true,
     includeVideoAudio: true,
@@ -36,53 +42,89 @@ function makeBaseFactors(overrides: Partial<MediaBudgetFactors> = {}): MediaBudg
   };
 }
 
-function makeWav(options: {
-  audioFormat?: number;
-  channels?: number;
-  sampleRate?: number;
-  bitsPerSample?: number;
-  dataBytes?: number;
-  dataBeforeFmt?: boolean;
-}): Uint8Array {
-  const audioFormat = options.audioFormat ?? 1;
-  const channels = options.channels ?? 1;
-  const sampleRate = options.sampleRate ?? 16_000;
-  const bitsPerSample = options.bitsPerSample ?? 16;
-  const dataBytes = options.dataBytes ?? 32_000;
-
-  const fmtChunk = new Uint8Array(24);
-  const fmtView = new DataView(fmtChunk.buffer);
-  fmtChunk.set([0x66, 0x6d, 0x74, 0x20], 0); // "fmt "
-  fmtView.setUint32(4, 16, true);
-  fmtView.setUint16(8, audioFormat, true);
-  fmtView.setUint16(10, channels, true);
-  fmtView.setUint32(12, sampleRate, true);
-  fmtView.setUint32(16, (sampleRate * channels * bitsPerSample) / 8, true);
-  fmtView.setUint16(20, (channels * bitsPerSample) / 8, true);
-  fmtView.setUint16(22, bitsPerSample, true);
-
-  const dataPayloadLen = options.dataBeforeFmt ? dataBytes : 0;
-  const dataChunk = new Uint8Array(8 + dataPayloadLen);
-  const dataView = new DataView(dataChunk.buffer);
-  dataChunk.set([0x64, 0x61, 0x74, 0x61], 0); // "data"
-  dataView.setUint32(4, dataBytes, true);
-
-  const total = new Uint8Array(12 + fmtChunk.length + dataChunk.length);
-  total.set([0x52, 0x49, 0x46, 0x46], 0); // "RIFF"
-  new DataView(total.buffer).setUint32(4, total.length - 8, true);
-  total.set([0x57, 0x41, 0x56, 0x45], 8); // "WAVE"
-  if (options.dataBeforeFmt) {
-    total.set(dataChunk, 12);
-    total.set(fmtChunk, 12 + dataChunk.length);
-  } else {
-    total.set(fmtChunk, 12);
-    total.set(dataChunk, 12 + fmtChunk.length);
-  }
-  return total;
-}
-
 describe("mediaBudget", () => {
+  const createdDirs: string[] = [];
+
+  beforeEach(async () => {
+    resetMediaBaselineCache();
+    await initDb(":memory:");
+  });
+
+  afterEach(async () => {
+    globalThis.fetch = originalFetch;
+    resetMediaBaselineCache();
+    resetDb();
+    while (createdDirs.length > 0) {
+      const dir = createdDirs.pop();
+      if (dir) {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  async function writeAttachmentFixture(
+    chatId: string,
+    messageId: string,
+    fileName: string,
+    bytes: Uint8Array = new Uint8Array([1, 2, 3, 4]),
+  ): Promise<string> {
+    const relPath = `attachments/${chatId}/${messageId}/${fileName}`;
+    const absPath = path.join(getAppDataDir(), relPath);
+    const chatDir = path.join(getAppDataDir(), "attachments", chatId);
+    createdDirs.push(chatDir);
+    await fs.mkdir(path.dirname(absPath), { recursive: true });
+    await Bun.write(absPath, bytes);
+    return relPath;
+  }
+
+  it("countChatInputTokens returns exact tokens, handles 404/405/501 fallback, and rejects bad responses", async () => {
+    globalThis.fetch = asFetch(
+      async () =>
+        new Response(JSON.stringify({ object: "response.input_tokens", input_tokens: 12696 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    );
+    const ok = await countChatInputTokens({
+      port: 8080,
+      messages: [{ role: "user", content: "hello" }],
+    });
+    expect(ok).toEqual({ supported: true, tokens: 12696 });
+
+    for (const status of [404, 405, 501]) {
+      globalThis.fetch = asFetch(async () => new Response("Not Found", { status }));
+      const unsupported = await countChatInputTokens({
+        port: 8080,
+        messages: [{ role: "user", content: "hello" }],
+      });
+      expect(unsupported).toEqual({ supported: false });
+    }
+
+    globalThis.fetch = asFetch(async () => new Response("Internal Error", { status: 500 }));
+    await expect(
+      countChatInputTokens({ port: 8080, messages: [{ role: "user", content: "hello" }] }),
+    ).rejects.toBeInstanceOf(MediaBudgetError);
+
+    globalThis.fetch = asFetch(
+      async () =>
+        new Response(JSON.stringify({ object: "response.input_tokens", input_tokens: "bad" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    );
+    await expect(
+      countChatInputTokens({ port: 8080, messages: [{ role: "user", content: "hello" }] }),
+    ).rejects.toBeInstanceOf(MediaBudgetError);
+
+    await expect(
+      countChatInputTokens({ port: 0, messages: [{ role: "user", content: "hello" }] }),
+    ).rejects.toBeInstanceOf(MediaBudgetError);
+  });
+
   it("zeroes stale virBudget on unsent attachments and disabled extracted video audio", async () => {
+    const fetchSpy = mock();
+    globalThis.fetch = asFetch(fetchSpy);
+
     const messages: ChatMessage[] = [
       {
         id: "m1",
@@ -125,104 +167,145 @@ describe("mediaBudget", () => {
     );
 
     const firstMessage = messages[0];
-    expect(firstMessage).toBeDefined();
     expect(firstMessage?.attachments?.[0]?.virBudget).toBe(0);
     expect(firstMessage?.attachments?.[1]?.virBudget).toBe(0);
     if (!firstMessage) throw new Error("expected first message");
     expect(sumMessageVirBudget(firstMessage)).toBe(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("includes architecture and encoder rates in virBudgetCacheKey", () => {
-    const base = virBudgetCacheKey(makeBaseFactors());
-    expect(virBudgetCacheKey(makeBaseFactors({ architecture: "lfm3" }))).not.toBe(base);
-    expect(virBudgetCacheKey(makeBaseFactors({ patchSize: 16 }))).not.toBe(base);
-    expect(virBudgetCacheKey(makeBaseFactors({ mergeSize: 2 }))).not.toBe(base);
-    expect(virBudgetCacheKey(makeBaseFactors({ audioSampleRate: 24_000 }))).not.toBe(base);
-    expect(virBudgetCacheKey(makeBaseFactors({ audioHopLength: 160 }))).not.toBe(base);
-  });
-
-  it("handles truncated fmt chunks, compressed WAV formats, and data-before-fmt ordering safely", () => {
-    // Truncated fmt chunk whose offset + 24 exceeds buffer length must return null, not throw RangeError.
-    const truncated = new Uint8Array(44);
-    truncated.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
-    truncated.set([0x57, 0x41, 0x56, 0x45], 8); // WAVE
-    truncated.set([0x4a, 0x55, 0x4e, 0x4b], 12); // JUNK (8 bytes header + 8 bytes body = 16 -> offset 28)
-    new DataView(truncated.buffer).setUint32(16, 8, true);
-    truncated.set([0x66, 0x6d, 0x74, 0x20], 28); // fmt at offset 28 (28 + 16 = 44 <= 44, but 28 + 24 = 52 > 44)
-    new DataView(truncated.buffer).setUint32(32, 16, true);
-    expect(readWavDurationSeconds(truncated)).toBeNull();
-
-    // Non-PCM / non-IEEE-float WAV (e.g., ADPCM format 2) returns null so ffprobe measures it.
-    expect(readWavDurationSeconds(makeWav({ audioFormat: 2 }))).toBeNull();
-
-    // Valid PCM WAV where data chunk appears before fmt chunk still computes exact duration.
-    const reordered = makeWav({
-      audioFormat: 1,
-      channels: 1,
-      sampleRate: 1000,
-      bitsPerSample: 16,
-      dataBytes: 4000,
-      dataBeforeFmt: true,
+  it("measures uncached attachments via input_tokens, persists in SQLite, reuses cache, and re-measures when load settings change", async () => {
+    const chat = await createChat("Media Cache Chat");
+    const relImg = await writeAttachmentFixture(chat.id, "msg-img", "frame.png");
+    await addMessage({
+      id: "msg-img",
+      chatId: chat.id,
+      role: "user",
+      content: "describe this",
+      rawContent: "describe this",
+      position: 0,
+      createdAt: Date.now(),
     });
-    expect(readWavDurationSeconds(reordered)).toBe(2);
-  });
+    getDb()
+      .prepare(
+        "INSERT INTO attachments (id, message_id, mime_type, file_path, file_name, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run("att-img-1", "msg-img", "image/png", relImg, "frame.png", Date.now());
 
-  it("parses JPEG dimensions even with 0xFF fill bytes before markers", () => {
-    const jpeg = new Uint8Array([
-      0xff,
-      0xd8, // SOI
-      0xff,
-      0xff,
-      0xff,
-      0xc0, // fill bytes + SOF0
-      0x00,
-      0x11, // length = 17
-      0x08, // precision
-      0x02,
-      0x00, // height = 512
-      0x03,
-      0x20, // width = 800
-      0x03,
-      0x01,
-      0x11,
-      0x00,
-      0x02,
-      0x11,
-      0x00,
-      0x03,
-      0x11,
-      0x00,
-    ]);
-    expect(readRasterSize(jpeg)).toEqual({ width: 800, height: 512 });
-  });
-
-  it("counts at least 1 frame for short non-zero duration videos", () => {
-    const tokens = videoEncoderTokens(0.2, 640, 480, 0, makeBaseFactors({ videoFps: 1 }));
-    expect(tokens).toBeGreaterThan(0);
-    expect(videoEncoderTokens(0, 640, 480, 0, makeBaseFactors({ videoFps: 1 }))).toBe(0);
-  });
-
-  it("guards streamed 0xFFFFFFFF WAV chunk lengths and gates lfm3 audio tokens on hasAudioEncoder", () => {
-    const streamedWav = makeWav({ dataBytes: 0xffffffff });
-    expect(readWavDurationSeconds(streamedWav, streamedWav.length)).toBeNull();
-
-    const oversizedDataWav = makeWav({ dataBytes: 999_999 });
-    expect(readWavDurationSeconds(oversizedDataWav, oversizedDataWav.length)).toBeNull();
-
-    const lfmWithAudio = videoEncoderTokens(
-      10,
-      640,
-      480,
-      10,
-      makeBaseFactors({ architecture: "lfm3", hasAudioEncoder: true }),
+    let imageDelta = 623;
+    const fetchMock = mock().mockImplementation(
+      async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: Array<{ content?: Array<{ type?: string }> }>;
+        };
+        const parts = body.messages?.[0]?.content ?? [];
+        const hasImage = parts.some((part) => part.type === "image_url");
+        const tokens = hasImage ? 16 + imageDelta : 16;
+        return new Response(
+          JSON.stringify({ object: "response.input_tokens", input_tokens: tokens }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      },
     );
-    const lfmWithoutAudio = videoEncoderTokens(
-      10,
-      640,
-      480,
-      10,
-      makeBaseFactors({ architecture: "lfm3", hasAudioEncoder: false }),
+    globalThis.fetch = asFetch(fetchMock);
+
+    const makeMessages = (): ChatMessage[] => [
+      {
+        id: "msg-img",
+        chatId: chat.id,
+        role: "user",
+        content: "describe this",
+        rawContent: "describe this",
+        position: 0,
+        createdAt: Date.now(),
+        attachments: [
+          {
+            id: "att-img-1",
+            messageId: "msg-img",
+            mimeType: "image/png",
+            filePath: relImg,
+            fileName: "frame.png",
+            createdAt: Date.now(),
+          },
+        ],
+      },
+    ];
+
+    const factors = makeBaseFactors();
+    const firstBatch = makeMessages();
+    await assignOutgoingVirBudgets(firstBatch, factors);
+    expect(firstBatch[0]?.attachments?.[0]?.virBudget).toBe(623);
+    // 1 baseline call + 1 media call.
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const cachedRow = getDb()
+      .query<{ vir_budget: number | null; vir_key: string | null }, [string]>(
+        "SELECT vir_budget, vir_key FROM attachments WHERE id = ?",
+      )
+      .get("att-img-1");
+    expect(cachedRow?.vir_budget).toBe(623);
+    expect(cachedRow?.vir_key).toBe(virBudgetCacheKey(factors));
+
+    // Second send with identical factors hits SQLite cache without calling llama-server.
+    const secondBatch = makeMessages();
+    await assignOutgoingVirBudgets(secondBatch, factors);
+    expect(secondBatch[0]?.attachments?.[0]?.virBudget).toBe(623);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Changing imageMaxTokens invalidates vir_key and re-measures via input_tokens (reusing baseline).
+    imageDelta = 1120;
+    const thirdBatch = makeMessages();
+    await assignOutgoingVirBudgets(thirdBatch, makeBaseFactors({ imageMaxTokens: 1120 }));
+    expect(thirdBatch[0]?.attachments?.[0]?.virBudget).toBe(1120);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("falls back conservatively when an older llama-server returns 404 for input_tokens", async () => {
+    const chat = await createChat("Legacy Fallback Chat");
+    const relVid = await writeAttachmentFixture(chat.id, "msg-vid", "clip.mp4");
+    globalThis.fetch = asFetch(async () => new Response("Not Found", { status: 404 }));
+
+    const messages: ChatMessage[] = [
+      {
+        id: "msg-vid",
+        chatId: chat.id,
+        role: "user",
+        content: "watch",
+        rawContent: "watch",
+        position: 0,
+        createdAt: Date.now(),
+        attachments: [
+          {
+            id: "att-vid-1",
+            messageId: "msg-vid",
+            mimeType: "video/mp4",
+            filePath: relVid,
+            fileName: "clip.mp4",
+            createdAt: Date.now(),
+          },
+        ],
+      },
+    ];
+
+    await assignOutgoingVirBudgets(messages, makeBaseFactors({ imageMaxTokens: 560 }));
+    expect(messages[0]?.attachments?.[0]?.virBudget).toBe(560 * 4);
+  });
+
+  it("includes version, model, projector, media flags, and architecture in virBudgetCacheKey", () => {
+    const base = virBudgetCacheKey(makeBaseFactors());
+    expect(base.startsWith("input_tokens_v1\0")).toBe(true);
+    expect(virBudgetCacheKey(makeBaseFactors({ modelPath: "/models/other.gguf" }))).not.toBe(base);
+    expect(virBudgetCacheKey(makeBaseFactors({ modelMtime: 999 }))).not.toBe(base);
+    expect(virBudgetCacheKey(makeBaseFactors({ mmprojPath: "/models/other-mm.gguf" }))).not.toBe(
+      base,
     );
-    expect(lfmWithAudio).toBeGreaterThan(lfmWithoutAudio);
+    expect(virBudgetCacheKey(makeBaseFactors({ mmprojMtime: 999 }))).not.toBe(base);
+    expect(virBudgetCacheKey(makeBaseFactors({ imageMinTokens: 140 }))).not.toBe(base);
+    expect(virBudgetCacheKey(makeBaseFactors({ imageMaxTokens: 1120 }))).not.toBe(base);
+    expect(virBudgetCacheKey(makeBaseFactors({ videoFps: 2 }))).not.toBe(base);
+    expect(virBudgetCacheKey(makeBaseFactors({ architecture: "lfm3" }))).not.toBe(base);
   });
 });

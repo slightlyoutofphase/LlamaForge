@@ -39,6 +39,10 @@ export interface ChatCompletionRequestBody {
   stream: boolean;
   /** Enables KV prompt cache reuse on llama-server. */
   cache_prompt: boolean;
+  /** Includes live per-token timings (`prompt_n`, `cache_n`, `predicted_n`, speed) in SSE chunks. */
+  timings_per_token: boolean;
+  /** Streams live `prompt_progress` updates during multimodal/long prompt evaluation. */
+  return_progress: boolean;
   /** Sampling temperature. */
   temperature: number;
   /** Top-K sampling cutoff. */
@@ -193,19 +197,24 @@ export function summarizeContentPartTypes(content: unknown): string | string[] {
 }
 
 /**
- * Builds a per-message outline of the llama-server payload for verbose logs.
- * Each entry is one chat turn (system, user, assistant, or tool), not a growing bag of parts.
+ * Builds a per-message outline of the llama-server payload for verbose and debug logs.
+ *
+ * Joins multimodal content-part arrays into a flat comma-separated string (`"input_audio, input_video, text"`)
+ * so `content` stays at depth 2 and Bun's `console.debug` never collapses it to `[Array ...]`.
  *
  * @param messages - OpenAI-style messages about to be sent.
- * @returns Role plus content-part types for each message.
+ * @returns Role plus formatted content-part type summary for each message.
  */
 export function summarizeRequestMessages(
   messages: ChatCompletionMessage[],
-): Array<{ role: string; content: string | string[] }> {
-  return messages.map((message) => ({
-    role: message.role,
-    content: summarizeContentPartTypes(message.content),
-  }));
+): Array<{ role: string; content: string }> {
+  return messages.map((message) => {
+    const parts = summarizeContentPartTypes(message.content);
+    return {
+      role: message.role,
+      content: Array.isArray(parts) ? (parts.length > 0 ? parts.join(", ") : "(empty)") : parts,
+    };
+  });
 }
 
 /**
@@ -264,7 +273,7 @@ export async function prepareCompletionRequest(
     }
   }
 
-  const budgetFactors = await budgetFactorsForLoadedModel(serverConfig, architecture, {
+  const budgetFactors = await budgetFactorsForLoadedModel(port, serverConfig, architecture, {
     ...(modelMeta?.hasVisionEncoder !== undefined
       ? { hasVisionEncoder: modelMeta.hasVisionEncoder }
       : {}),
@@ -272,8 +281,9 @@ export async function prepareCompletionRequest(
       ? { hasAudioEncoder: modelMeta.hasAudioEncoder }
       : {}),
     includeVideoAudio: sendExtractedAudio,
+    chatTemplateKwargs: requestThinkingConfig.chat_template_kwargs,
   });
-  await assignOutgoingVirBudgets(rawMessages, budgetFactors);
+  await assignOutgoingVirBudgets(rawMessages, budgetFactors, abortSignal);
   if (abortSignal.aborted) {
     return { aborted: true };
   }
@@ -289,9 +299,15 @@ export async function prepareCompletionRequest(
     tools: requestTools,
     responseFormat: requestResponseFormat,
     chatTemplateKwargs: requestThinkingConfig.chat_template_kwargs,
+    abortSignal,
   };
 
-  logDebug("Truncating message history", { ctxSize, overflowPolicy });
+  const beforeMessageCount = rawMessages.length;
+  logDebug("Checking context window budget", {
+    ctxSize,
+    overflowPolicy,
+    messageCount: beforeMessageCount,
+  });
   rawMessages = await truncateMessages(
     rawMessages,
     overflowPolicy,
@@ -307,6 +323,14 @@ export async function prepareCompletionRequest(
   );
   if (abortSignal.aborted) {
     return { aborted: true };
+  }
+  if (rawMessages.length < beforeMessageCount) {
+    logInfo("Truncated message history to fit context window", {
+      ctxSize,
+      overflowPolicy,
+      beforeMessages: beforeMessageCount,
+      afterMessages: rawMessages.length,
+    });
   }
 
   const keptIds = new Set(rawMessages.map((message) => message.id));
@@ -332,6 +356,8 @@ export async function prepareCompletionRequest(
     responseFormat: requestResponseFormat,
     chatTemplateKwargs: requestThinkingConfig.chat_template_kwargs,
     mediaTokens: keptMedia.reduce((sum, value) => sum + value, 0),
+    stripMediaParts: true,
+    abortSignal,
   });
   if (abortSignal.aborted) {
     return { aborted: true, promptTokensCount };
@@ -344,6 +370,8 @@ export async function prepareCompletionRequest(
   const requestBody: ChatCompletionRequestBody = {
     stream: true,
     cache_prompt: true,
+    timings_per_token: true,
+    return_progress: true,
     temperature: infPreset?.temperature ?? inferenceDefaults.temperature,
     top_k: infPreset?.topK ?? inferenceDefaults.topK,
     top_p: infPreset?.topP ?? inferenceDefaults.topP,

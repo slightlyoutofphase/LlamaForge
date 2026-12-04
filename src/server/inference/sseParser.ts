@@ -45,8 +45,21 @@ export interface SseCompletionPayload {
     /** Terminal finish reason for this turn (`"stop"`, `"length"`, `"tool_calls"`, etc.). */
     finish_reason?: string | null | undefined;
   }[];
-  /** Optional completion timings included on the terminal chunk. */
+  /** Optional completion timings included per-token (`timings_per_token`) and on the terminal chunk. */
   timings?: LlamaTimings | undefined;
+  /** Optional live prompt-evaluation progress emitted when `return_progress: true` is set. */
+  prompt_progress?:
+    | {
+        /** Total prompt tokens to evaluate. */
+        total?: number | undefined;
+        /** Prompt tokens reused from KV cache. */
+        cache?: number | undefined;
+        /** Prompt tokens processed so far. */
+        processed?: number | undefined;
+        /** Elapsed prompt-processing milliseconds. */
+        time_ms?: number | undefined;
+      }
+    | undefined;
 }
 
 /**

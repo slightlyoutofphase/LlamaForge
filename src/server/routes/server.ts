@@ -7,7 +7,7 @@
 import path from "node:path";
 import { resolveSpecDraftModelPath } from "../../shared/defaults";
 import type { LoadModelRequest, ModelLoadConfig, ThinkingTagConfig } from "../../shared/types";
-import { triggerAutoname } from "../autoname";
+import { AutonameError, triggerAutoname } from "../autoname";
 import type { getHardwareInfo } from "../hardwareProbe";
 import { getServerStatus, LoadCancelledError, loadModel, requestUnloadModel } from "../llamaServer";
 import { logError, logWarn } from "../logger";
@@ -250,9 +250,12 @@ export async function handleServerRoutes(
       return badRequest("autoname requires a valid chatId.");
     }
     try {
-      await triggerAutoname(chatId);
-      return jsonResponse({ success: true });
+      const name = await triggerAutoname(chatId, { manual: true });
+      return jsonResponse({ success: true, ...(name ? { name } : {}) });
     } catch (err: unknown) {
+      if (err instanceof AutonameError) {
+        return jsonResponse({ error: err.message }, err.statusCode);
+      }
       return routeErrorResponse(err, "Failed to name the chat.");
     }
   }

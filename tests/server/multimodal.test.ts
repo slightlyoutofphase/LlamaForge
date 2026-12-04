@@ -7,9 +7,6 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bu
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
-  __setAllowPipedVideo,
-  __setExtractVideoFrames,
-  __setPreferNativeInputVideo,
   __setResolveVideoAudioSidecar,
   attachPendingVideoSoundtracks,
   buildContentParts,
@@ -52,12 +49,9 @@ describe("multimodal", () => {
   beforeEach(async () => {
     mkdirSpy = spyOn(fs, "mkdir").mockResolvedValue(undefined);
     writeSpy = spyOn(Bun, "write").mockResolvedValue(3);
-    __setExtractVideoFrames(async () => []);
     __setResolveVideoAudioSidecar(async () => {
       throw new Error("video audio sidecar resolution should be skipped unless enabled");
     });
-    __setAllowPipedVideo(true);
-    __setPreferNativeInputVideo(true);
     await initDb(":memory:");
   });
 
@@ -65,10 +59,7 @@ describe("multimodal", () => {
     resetDb();
     mkdirSpy.mockRestore();
     writeSpy.mockRestore();
-    __setExtractVideoFrames(null);
     __setResolveVideoAudioSidecar(null);
-    __setAllowPipedVideo(null);
-    __setPreferNativeInputVideo(null);
   });
 
   it("returns string when no media attachments", async () => {
@@ -355,74 +346,6 @@ describe("multimodal", () => {
     expect(parts[1].text).toBe("Watch this");
   });
 
-  it("does not sample stills when native input_video is preferred", async () => {
-    __setPreferNativeInputVideo(true);
-    __setExtractVideoFrames(async () => {
-      throw new Error("video still sampling should be skipped");
-    });
-    const attachments = [
-      {
-        id: "1",
-        messageId: "2",
-        mimeType: "video/mp4",
-        fileName: "video.mp4",
-        filePath: "attachments/video.mp4",
-        createdAt: 0,
-      } as any,
-    ];
-    const metadata = { hasVisionEncoder: true } as any;
-
-    const res = await buildContentParts("Watch this", attachments, metadata);
-    expect(Array.isArray(res)).toBe(true);
-    expect((res as any[])[0].type).toBe("input_video");
-  });
-
-  it("samples video attachments into image_url frames when ffmpeg extraction succeeds", async () => {
-    __setPreferNativeInputVideo(false);
-    __setExtractVideoFrames(async () => [
-      path.join(getAppDataDir(), "attachments", "video-frame-001.jpg"),
-    ]);
-    const attachments = [
-      {
-        id: "1",
-        messageId: "2",
-        mimeType: "video/mp4",
-        fileName: "video.mp4",
-        filePath: "attachments/video.mp4",
-        createdAt: 0,
-      } as any,
-    ];
-    const metadata = { hasVisionEncoder: true } as any;
-
-    const res = await buildContentParts("Watch this", attachments, metadata);
-    expect(Array.isArray(res)).toBe(true);
-    const parts = res as any[];
-    expect(parts[0].type).toBe("image_url");
-    expect(parts[0].image_url.url).toBe("file://video-frame-001.jpg");
-    expect(parts[1].type).toBe("text");
-    expect(parts[1].text).toBe("Watch this");
-  });
-
-  it("skips piped input_video when frame extraction fails and piping is disabled", async () => {
-    __setPreferNativeInputVideo(false);
-    __setExtractVideoFrames(async () => []);
-    __setAllowPipedVideo(false);
-    const attachments = [
-      {
-        id: "1",
-        messageId: "2",
-        mimeType: "video/mp4",
-        fileName: "video.mp4",
-        filePath: "attachments/video.mp4",
-        createdAt: 0,
-      } as any,
-    ];
-    const metadata = { hasVisionEncoder: true } as any;
-
-    const res = await buildContentParts("Watch this", attachments, metadata);
-    expect(res).toBe("Watch this");
-  });
-
   it("skips video if model has no vision encoder", async () => {
     const attachments = [
       {
@@ -690,34 +613,6 @@ describe("multimodal", () => {
 
     const res = await buildContentParts("Watch this", attachments, metadata);
     expect((res as any[]).map((part) => part.type)).toEqual(["input_video", "text"]);
-  });
-
-  it("does not extract video audio when still frames are used instead of input_video", async () => {
-    await saveSettings({ includeVideoAudio: true });
-    __setPreferNativeInputVideo(false);
-    __setExtractVideoFrames(async () => [
-      path.join(getAppDataDir(), "attachments", "video-frame-001.jpg"),
-    ]);
-    let resolved = 0;
-    __setResolveVideoAudioSidecar(async () => {
-      resolved += 1;
-      return path.join(getAppDataDir(), "attachments", "video.extracted-audio.wav");
-    });
-    const attachments = [
-      {
-        id: "1",
-        messageId: "2",
-        mimeType: "video/mp4",
-        fileName: "video.mp4",
-        filePath: "attachments/video.mp4",
-        createdAt: 0,
-      } as any,
-    ];
-    const metadata = { hasVisionEncoder: true, hasAudioEncoder: true } as any;
-
-    const res = await buildContentParts("Watch this", attachments, metadata);
-    expect(resolved).toBe(0);
-    expect((res as any[])[0].type).toBe("image_url");
   });
 
   it("builds gemma4 image_url payloads without per-attachment budget fields", async () => {

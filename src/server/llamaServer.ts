@@ -676,10 +676,6 @@ export function loadModel(
       currentConfig = persistedConfig;
       currentThinkingTagOverride = thinkingTagOverride;
       const header = await readModelHeader(persistedConfig.modelPath);
-      if (persistedConfig.mmProjPath) {
-        const { readMmprojBudgetRates } = await import("./mediaBudget");
-        await readMmprojBudgetRates(persistedConfig.mmProjPath);
-      }
       if (loadCancelRequested) {
         throw new LoadCancelledError();
       }
@@ -1358,7 +1354,7 @@ export async function unloadModel(): Promise<void> {
  *
  * If a model load is still in progress (including before `spawn` has run), flags
  * cancellation, stops any spawned child, and awaits the in-flight load promise
- * so callers such as {@link switchModel} never hit a stale `loadingLock`.
+ * so subsequent loads never hit a stale `loadingLock`.
  *
  * @returns A promise that resolves when the active process has been stopped and cleanup is complete.
  */
@@ -1384,26 +1380,4 @@ export function requestUnloadModel(): Promise<void> {
   });
 
   return unloadPromise;
-}
-
-/**
- * Switches the model by unloading the current one and loading a new one.
- *
- * @param config - Full model load configuration for the new model.
- * @param llamaServerBin - Absolute path to the llama-server binary.
- * @param minPort - Minimum port range for searching free ports.
- * @param maxPort - Maximum port range for searching free ports.
- * @param thinkingTagOverride - Optional thinking-tag override associated with the selected load preset.
- * @returns The port number on which the new server is listening.
- * @throws {Error} If loading the new model fails.
- */
-export async function switchModel(
-  config: ModelLoadConfig,
-  llamaServerBin: string,
-  minPort: number,
-  maxPort: number,
-  thinkingTagOverride?: ThinkingTagConfig,
-): Promise<number> {
-  await unloadModel();
-  return loadModel(config, llamaServerBin, minPort, maxPort, thinkingTagOverride);
 }

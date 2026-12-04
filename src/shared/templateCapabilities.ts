@@ -37,16 +37,6 @@ export interface ToolCallingCapabilityInfo {
 export type ChatTemplateProvenance = "loaded" | "override" | "gguf";
 
 /**
- * Result of resolving the chat template that should drive capability detection.
- */
-export interface ResolvedChatTemplate {
-  /** Effective Jinja source. */
-  template: string;
-  /** Where the template was sourced from. */
-  provenance: ChatTemplateProvenance;
-}
-
-/**
  * Compares two model filesystem paths, ignoring slash direction and letter case.
  *
  * Load-preset rows and scanned model entries can disagree on `\` vs `/` and on
@@ -62,77 +52,6 @@ export function modelPathsMatch(left: string | undefined, right: string | undefi
   const a = normalize(left);
   const b = normalize(right);
   return a === b || a.toLowerCase() === b.toLowerCase();
-}
-
-/**
- * Picks the Jinja template that should control `preserve_thinking` availability.
- *
- * Preference order:
- * 1. The template actually loaded into llama-server (`loadedTemplate`) — authoritative
- *    whenever non-empty so unrelated load presets cannot misreport server capabilities.
- * 2. The load preset that produced the running config (`loadedPresetId`), then any
- *    matching preset override when no loaded template was supplied.
- * 3. The GGUF-embedded chat template.
- *
- * @param options - Loaded config, scanned model, and load presets.
- * @returns The effective template and its provenance, or `null` when none exist.
- */
-export function resolveChatTemplateForCapabilities(options: {
-  loadedTemplate?: string | undefined;
-  ggufTemplate?: string | undefined;
-  modelPath?: string | undefined;
-  loadedPresetId?: string | undefined;
-  loadPresets?: Array<{
-    id: string;
-    modelPath?: string | undefined;
-    chatTemplateOverride?: string | undefined;
-  }>;
-}): ResolvedChatTemplate | null {
-  const loaded = options.loadedTemplate?.trim();
-  if (loaded) {
-    const provenance: ChatTemplateProvenance =
-      options.ggufTemplate && loaded === options.ggufTemplate.trim() ? "gguf" : "loaded";
-    return { template: loaded, provenance };
-  }
-
-  const matching = (options.loadPresets ?? []).filter(
-    (preset) => !preset.modelPath || modelPathsMatch(preset.modelPath, options.modelPath),
-  );
-  const byId = options.loadedPresetId
-    ? matching.find((preset) => preset.id === options.loadedPresetId)
-    : undefined;
-
-  if (byId) {
-    if (typeof byId.chatTemplateOverride === "string" && byId.chatTemplateOverride.trim()) {
-      return { template: byId.chatTemplateOverride, provenance: "override" };
-    }
-    const gguf = options.ggufTemplate?.trim();
-    return gguf ? { template: gguf, provenance: "gguf" } : null;
-  }
-
-  const withPreserveThinking = matching.find(
-    (preset) =>
-      typeof preset.chatTemplateOverride === "string" &&
-      /\bpreserve_thinking\b/.test(stripJinjaComments(preset.chatTemplateOverride)),
-  );
-  if (withPreserveThinking?.chatTemplateOverride) {
-    return { template: withPreserveThinking.chatTemplateOverride, provenance: "override" };
-  }
-
-  const fallbackOverride = matching.find(
-    (preset) =>
-      typeof preset.chatTemplateOverride === "string" && preset.chatTemplateOverride.trim(),
-  )?.chatTemplateOverride;
-  if (fallbackOverride) {
-    return { template: fallbackOverride, provenance: "override" };
-  }
-
-  const gguf = options.ggufTemplate?.trim();
-  if (gguf) {
-    return { template: gguf, provenance: "gguf" };
-  }
-
-  return null;
 }
 
 /**

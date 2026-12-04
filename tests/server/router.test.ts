@@ -13,7 +13,7 @@ import { createInferencePreset } from "../../src/server/persistence/presetRepo";
 import { createDefaultInferenceSampling } from "../../src/shared/defaults";
 import { saveSettings } from "../../src/server/persistence/settingsRepo";
 import { __setHardwareProbe } from "../../src/server/router";
-import { ggufDisplayMetadata, noUpgradeServer, setBunEnv } from "../fixtures";
+import { asFetch, ggufDisplayMetadata, noUpgradeServer, setBunEnv } from "../fixtures";
 
 let createRouter: typeof import("../../src/server/router").createRouter;
 
@@ -1941,6 +1941,102 @@ describe("router", () => {
         recursive: true,
         force: true,
       });
+    }
+  });
+
+  it("POST /api/autoname validates input, propagates AutonameError statuses, and renames chats manually", async () => {
+    const router = createRouter();
+
+    // Missing chatId -> 400
+    const missingRes = await router.fetch(
+      new Request("http://localhost/api/autoname", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      noUpgradeServer,
+    );
+    expect(missingRes?.status).toBe(400);
+
+    // Unknown chat -> 404
+    const notFoundRes = await router.fetch(
+      new Request("http://localhost/api/autoname", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chatId: "no-such-chat" }),
+      }),
+      noUpgradeServer,
+    );
+    expect(notFoundRes?.status).toBe(404);
+    const notFoundBody = (await notFoundRes?.json()) as { error?: string } | undefined;
+    expect(notFoundBody?.error).toMatch(/not found/i);
+
+    // Existing chat with an exchange but idle model server -> 409
+    const chat = await createChat("Existing Manual Name");
+    await addMessage({
+      id: Bun.randomUUIDv7(),
+      chatId: chat.id,
+      role: "user",
+      content: "How do Bun workspaces work?",
+      rawContent: "How do Bun workspaces work?",
+      position: 0,
+      createdAt: Date.now(),
+    });
+    await addMessage({
+      id: Bun.randomUUIDv7(),
+      chatId: chat.id,
+      role: "assistant",
+      content: "Define a workspaces array in package.json.",
+      rawContent: "Define a workspaces array in package.json.",
+      position: 1,
+      createdAt: Date.now(),
+    });
+
+    const statusSpy = spyOn(llamaServerModule, "getServerStatus").mockReturnValue({
+      status: "idle",
+      port: null,
+      config: null,
+    });
+    const originalFetch = globalThis.fetch;
+
+    try {
+      const idleRes = await router.fetch(
+        new Request("http://localhost/api/autoname", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ chatId: chat.id }),
+        }),
+        noUpgradeServer,
+      );
+      expect(idleRes?.status).toBe(409);
+      const idleBody = (await idleRes?.json()) as { error?: string } | undefined;
+      expect(idleBody?.error).toMatch(/load a model/i);
+
+      // Running model server -> 200 with regenerated name even when chat already had a custom name
+      statusSpy.mockReturnValue({ status: "running", port: 8080, config: null });
+      globalThis.fetch = asFetch(
+        async () =>
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: "Bun Workspaces Guide" } }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      );
+      const okRes = await router.fetch(
+        new Request("http://localhost/api/autoname", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ chatId: chat.id }),
+        }),
+        noUpgradeServer,
+      );
+      expect(okRes?.status).toBe(200);
+      expect(await okRes?.json()).toEqual({ success: true, name: "Bun Workspaces Guide" });
+      expect((await getChat(chat.id))?.name).toBe("Bun Workspaces Guide");
+    } finally {
+      globalThis.fetch = originalFetch;
+      statusSpy.mockRestore();
     }
   });
 });

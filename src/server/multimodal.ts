@@ -16,33 +16,13 @@ import {
   resolveVideoAudioSidecar,
   videoAudioSidecarPaths,
 } from "./videoAudio";
-import { extractVideoFrames } from "./videoFrames";
 
 const MAX_EXTRACTED_TEXT_CHARS_PER_ATTACHMENT = 12_000;
 const MAX_EXTRACTED_TEXT_CHARS_PER_MESSAGE = 24_000;
 const ATTACHMENT_TEXT_BUDGET_EXHAUSTED_NOTICE =
   "[Attachment text omitted: message attachment text budget exhausted.]";
 
-let extractVideoFramesImpl: typeof extractVideoFrames = extractVideoFrames;
 let resolveVideoAudioSidecarImpl: typeof resolveVideoAudioSidecar = resolveVideoAudioSidecar;
-let allowPipedVideoOverride: boolean | null = null;
-/**
- * When true, video attachments are sent as llama.cpp `input_video` parts,
- * matching `input_audio` / `image_url`. Set false to restore JPEG still
- * sampling (workaround for an older Windows mtmd ffmpeg-stdin deadlock).
- */
-let preferNativeInputVideo = true;
-
-/**
- * Overrides video-frame extraction for tests.
- *
- * @param impl - Replacement extractor, or `null` to restore the default.
- * @returns No return value.
- * @internal
- */
-export function __setExtractVideoFrames(impl: typeof extractVideoFrames | null): void {
-  extractVideoFramesImpl = impl ?? extractVideoFrames;
-}
 
 /**
  * Overrides video-soundtrack sidecar resolution for tests.
@@ -53,47 +33,6 @@ export function __setExtractVideoFrames(impl: typeof extractVideoFrames | null):
  */
 export function __setResolveVideoAudioSidecar(impl: typeof resolveVideoAudioSidecar | null): void {
   resolveVideoAudioSidecarImpl = impl ?? resolveVideoAudioSidecar;
-}
-
-/**
- * Overrides whether `input_video` piped-ffmpeg fallback is allowed.
- *
- * @param allow - Replacement flag, or `null` to restore the platform default.
- * @returns No return value.
- * @internal
- */
-export function __setAllowPipedVideo(allow: boolean | null): void {
-  allowPipedVideoOverride = allow;
-}
-
-/**
- * Overrides whether video attachments use native `input_video` instead of stills.
- *
- * @param value - Replacement flag, or `null` to restore the default (`true`).
- * @returns No return value.
- * @internal
- */
-export function __setPreferNativeInputVideo(value: boolean | null): void {
-  preferNativeInputVideo = value ?? true;
-}
-
-/**
- * Returns whether llama.cpp `input_video` may be used as a stills-path fallback.
- *
- * @returns `true` when a raw `input_video` part is a safe fallback.
- */
-export function allowPipedVideoInput(): boolean {
-  if (allowPipedVideoOverride !== null) return allowPipedVideoOverride;
-  return process.platform !== "win32";
-}
-
-/**
- * Returns whether video attachments should be forwarded as `input_video` parts.
- *
- * @returns `true` when still-frame sampling is skipped.
- */
-export function prefersNativeInputVideo(): boolean {
-  return preferNativeInputVideo;
 }
 
 // S8 fix: in-memory cache for extracted PDF text to avoid re-parsing on every generation
@@ -851,11 +790,59 @@ export async function attachPendingVideoSoundtracks(
   }
 }
 
-type ChatContentPart =
+/**
+ * One typed content part inside an OpenAI-style multimodal chat message.
+ */
+export type ChatContentPart =
   | { type: "text"; text: string }
   | { type: "image_url"; image_url: { url: string } }
   | { type: "input_audio"; input_audio: { url: string } }
   | { type: "input_video"; input_video: { url: string } };
+
+/**
+ * Builds the exact media content part(s) that {@link buildContentParts} will emit for
+ * a single stored image, audio, or video attachment.
+ *
+ * Returns an empty array when the attachment is not a media type, its file is missing
+ * on disk, its path is invalid, or the loaded model lacks the required encoder.
+ *
+ * @param attachment - Stored attachment to convert into media content part(s).
+ * @param capabilities - Optional encoder capability flags for the loaded model.
+ * @returns Ordered media content parts matching what `/v1/chat/completions` sends.
+ */
+export async function buildAttachmentMediaParts(
+  attachment: Attachment,
+  capabilities?: {
+    hasVisionEncoder?: boolean | undefined;
+    hasAudioEncoder?: boolean | undefined;
+    includeVideoAudio?: boolean | undefined;
+  },
+): Promise<ChatContentPart[]> {
+  const isImage = attachment.mimeType.startsWith("image/");
+  const isAudio = attachment.mimeType.startsWith("audio/");
+  const isVideo = attachment.mimeType.startsWith("video/");
+  if (!isImage && !isAudio && !isVideo) return [];
+
+  if ((isImage || isVideo) && capabilities?.hasVisionEncoder === false) return [];
+  if (isAudio && capabilities?.hasAudioEncoder === false) return [];
+  if (
+    isAudio &&
+    isExtractedVideoAudioAttachment(attachment) &&
+    capabilities?.includeVideoAudio === false
+  ) {
+    return [];
+  }
+
+  const absPath = resolveStoredAttachmentPath(attachment.filePath);
+  if (!absPath || !(await Bun.file(absPath).exists())) return [];
+
+  const url = toLocalMediaUrl(attachment.filePath);
+  if (!url) return [];
+
+  if (isAudio) return [{ type: "input_audio", input_audio: { url } }];
+  if (isVideo) return [{ type: "input_video", input_video: { url } }];
+  return [{ type: "image_url", image_url: { url } }];
+}
 
 /**
  * Builds the content parts array for a multimodal LLM API request.
@@ -1061,24 +1048,6 @@ export async function buildContentParts(
           logInfo(`Pushing extracted video audio URL path: ${url}`);
           pushExtractedAudio({ type: "input_audio", input_audio: { url } }, a.filePath);
           continue;
-        }
-        if (isVideo && !preferNativeInputVideo) {
-          const frames = await extractVideoFramesImpl(absPath, path.dirname(absPath));
-          if (frames.length > 0) {
-            for (const framePath of frames) {
-              const frameUrl = toMediaPathUrlFromAbsolute(framePath);
-              if (!frameUrl) continue;
-              parts.push({ type: "image_url", image_url: { url: frameUrl } });
-            }
-            logInfo(`Sampled ${frames.length} video frames from ${url}`);
-            continue;
-          }
-          if (!allowPipedVideoInput()) {
-            logWarn(
-              `Skipping piped input_video for ${a.filePath} because ffmpeg frame extraction failed. Installing ffmpeg and retrying avoids a llama.cpp video-probe deadlock on Windows.`,
-            );
-            continue;
-          }
         }
         const mediaPart: ChatContentPart = isAudio
           ? { type: "input_audio", input_audio: { url } }

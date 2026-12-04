@@ -11,7 +11,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { isValidToolName, toStoredToolDefinition } from "../shared/toolModule";
-import type { AvailableTool, LlamaForgeTool, ToolDefinition } from "../shared/types";
+import type { AvailableTool, LlamaForgeTool } from "../shared/types";
 import calculateTool from "./builtinTools/calculate";
 import getDatetimeTool from "./builtinTools/get_datetime";
 import { logWarn } from "./logger";
@@ -361,15 +361,4 @@ export async function getExecutableTool(name: string): Promise<LlamaForgeTool | 
   }
   const catalog = await loadToolCatalog();
   return catalog.get(name)?.tool;
-}
-
-/**
- * Looks up the persistable definition for a tool name.
- *
- * @param name - Tool function name.
- * @returns The schema advertised to the model, or `undefined` when missing.
- */
-export async function getToolDefinition(name: string): Promise<ToolDefinition | undefined> {
-  const tool = await getExecutableTool(name);
-  return tool ? toStoredToolDefinition(tool) : undefined;
 }

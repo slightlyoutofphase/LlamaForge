@@ -25,9 +25,6 @@ const defaultState = {
   loadedModel: null,
   messages: [],
   isGenerating: false,
-  loadProgress: 0,
-  loadProgressPhase: null,
-  loadProgressDetail: null,
 };
 
 let originalFetch: typeof global.fetch;
@@ -205,9 +202,6 @@ describe("ModelSelector Component", () => {
       loadedModel: null,
       messages: [],
       isGenerating: false,
-      loadProgress: 0,
-      loadProgressPhase: null,
-      loadProgressDetail: null,
     } as any);
 
     global.fetch = asFetch(
@@ -306,9 +300,6 @@ describe("ModelSelector Component", () => {
       loadedModel: null,
       messages: [],
       isGenerating: false,
-      loadProgress: 42,
-      loadProgressPhase: "loading_weights",
-      loadProgressDetail: "Loading tensor blocks",
     } as any);
 
     await act(async () => {

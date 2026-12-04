@@ -223,9 +223,6 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
                 updates.pendingToolCallId = null;
                 updates.currentGenerationId = null;
                 updates.errorMessage = null;
-                updates.loadProgress = 0;
-                updates.loadProgressPhase = null;
-                updates.loadProgressDetail = null;
                 updates.loadedConfig = null;
                 updates.loadedModel = null;
               }
@@ -237,18 +234,36 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
             ) {
               void get().fetchServerStatus();
             }
-          } else if (frame.type === "load_progress") {
-            set((state) => {
-              const loadProgress = Math.max(state.loadProgress, frame.progress);
-              const advanced = frame.progress >= state.loadProgress;
-              return {
-                loadProgress,
-                loadProgressPhase: advanced ? frame.phase : state.loadProgressPhase,
-                loadProgressDetail: advanced ? (frame.detail ?? null) : state.loadProgressDetail,
-              };
-            });
           } else if (frame.type === "log") {
             runtime.enqueueLogLine(`[${frame.level}] ${frame.body}`);
+          } else if (frame.type === "prompt_progress") {
+            set((state) => {
+              if (frame.chatId && frame.chatId !== state.currentChatId) {
+                runtime.bufferChatFrame(frame);
+                return {
+                  ...state,
+                  unreadChatIds: [...new Set([...state.unreadChatIds, frame.chatId])],
+                };
+              }
+              if (frame.chatId && runtime.activeChatReloadingId === frame.chatId) {
+                runtime.bufferChatFrame(frame);
+              }
+              if (state.isSyncingHistory) return state;
+              return {
+                isGenerating: true,
+                isWaitingForToolApproval: false,
+                pendingToolCallId: null,
+                currentGenerationId: frame.generationId ?? state.currentGenerationId,
+                generationStats: {
+                  tokensCached: frame.cache,
+                  tokensEvaluated: frame.total,
+                  promptTokens: frame.total,
+                  promptProgressProcessed: frame.processed,
+                  promptProgressTotal: frame.total,
+                  contextSize: frame.contextSize ?? state.generationStats?.contextSize ?? 0,
+                },
+              };
+            });
           } else if (frame.type === "token") {
             runtime.enqueueLiveTokenFrame(frame);
           } else if (frame.type === "stop") {

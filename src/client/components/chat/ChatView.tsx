@@ -225,12 +225,18 @@ function cachedAssistantToolCalls(
  */
 function GenerationStatsBar() {
   const generationStats = useAppStore((s) => s.generationStats);
+  const isGenerating = useAppStore((s) => s.isGenerating);
   if (!generationStats) return null;
 
   const hasContextError = generationStats.stopReason === "contextLengthReached";
   const hasCached = generationStats.tokensCached > 0;
   const hasPredicted = typeof generationStats.totalPredicted === "number";
-  if (!hasContextError && !hasCached && !hasPredicted) return null;
+  const hasPrefillProgress =
+    isGenerating &&
+    !hasPredicted &&
+    typeof generationStats.promptProgressTotal === "number" &&
+    generationStats.promptProgressTotal > 0;
+  if (!hasContextError && !hasCached && !hasPredicted && !hasPrefillProgress) return null;
 
   return (
     <div className="w-full max-w-4xl flex justify-end mb-2 text-[10px] text-[var(--color-text-muted)] font-mono gap-4 animate-in fade-in slide-in-from-bottom-1 duration-300">
@@ -242,6 +248,12 @@ function GenerationStatsBar() {
       {hasCached && (
         <span className="flex items-center gap-1 text-[var(--color-success)]">
           <Check size={10} /> Tokens Cached: {generationStats.tokensCached}
+        </span>
+      )}
+      {hasPrefillProgress && (
+        <span>
+          Prompt: {(generationStats.promptProgressProcessed ?? 0).toLocaleString()} /{" "}
+          {(generationStats.promptProgressTotal ?? 0).toLocaleString()} tokens
         </span>
       )}
       {hasPredicted && <span>Predicted: {generationStats.totalPredicted} tokens</span>}

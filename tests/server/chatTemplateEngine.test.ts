@@ -223,6 +223,53 @@ describe("chatTemplateEngine", () => {
         thinking: "",
         isThinking: false,
       });
+      expect(
+        parseThinkTags(
+          "<|channel>thoughtful remark",
+          GEMMA4_THINKING_CONFIG.openTag,
+          GEMMA4_THINKING_CONFIG.closeTag,
+        ),
+      ).toEqual({
+        content: "<|channel>thoughtful remark",
+        thinking: "",
+        isThinking: false,
+      });
+    });
+
+    it("parses Gemma 4 thought tags followed immediately by punctuation, digits, or uppercase", () => {
+      expect(
+        parseThinkTags(
+          "<|channel>thought: plan<channel|>answer",
+          GEMMA4_THINKING_CONFIG.openTag,
+          GEMMA4_THINKING_CONFIG.closeTag,
+        ),
+      ).toEqual({
+        content: "answer",
+        thinking: ": plan",
+        isThinking: false,
+      });
+      expect(
+        parseThinkTags(
+          "<|channel>thoughtThe plan<channel|>answer",
+          GEMMA4_THINKING_CONFIG.openTag,
+          GEMMA4_THINKING_CONFIG.closeTag,
+        ),
+      ).toEqual({
+        content: "answer",
+        thinking: "The plan",
+        isThinking: false,
+      });
+      expect(
+        parseThinkTags(
+          "<|channel>thought1. Step<channel|>answer",
+          GEMMA4_THINKING_CONFIG.openTag,
+          GEMMA4_THINKING_CONFIG.closeTag,
+        ),
+      ).toEqual({
+        content: "answer",
+        thinking: "1. Step",
+        isThinking: false,
+      });
     });
   });
 
@@ -348,6 +395,59 @@ describe("chatTemplateEngine", () => {
       );
       expect(state.prevContent).toBe("answer");
       expect(state.prevThinking).toBe("plan");
+    });
+
+    it("streams Gemma 4 thought tags followed immediately by punctuation or uppercase across chunk boundaries", () => {
+      const state = {
+        fullRawContent: "",
+        prevContent: "",
+        prevThinking: "",
+        usedNativeReasoning: false,
+      };
+      const step1 = applyAssistantStreamDelta(
+        state,
+        "<|channel>thought",
+        "",
+        GEMMA4_THINKING_CONFIG.openTag,
+        GEMMA4_THINKING_CONFIG.closeTag,
+      );
+      expect(step1.contentDelta).toBe("");
+      expect(step1.thinkingDelta).toBe("");
+
+      const step2 = applyAssistantStreamDelta(
+        state,
+        ": plan<channel|>done",
+        "",
+        GEMMA4_THINKING_CONFIG.openTag,
+        GEMMA4_THINKING_CONFIG.closeTag,
+      );
+      expect(step2.thinkingDelta).toBe(": plan");
+      expect(step2.contentDelta).toBe("done");
+      expect(step2.isThinking).toBe(false);
+
+      // Word continuation across chunk boundary must still emit as literal text.
+      const wordState = {
+        fullRawContent: "",
+        prevContent: "",
+        prevThinking: "",
+        usedNativeReasoning: false,
+      };
+      applyAssistantStreamDelta(
+        wordState,
+        "<|channel>thought",
+        "",
+        GEMMA4_THINKING_CONFIG.openTag,
+        GEMMA4_THINKING_CONFIG.closeTag,
+      );
+      const wordStep = applyAssistantStreamDelta(
+        wordState,
+        "ful",
+        "",
+        GEMMA4_THINKING_CONFIG.openTag,
+        GEMMA4_THINKING_CONFIG.closeTag,
+      );
+      expect(wordStep.contentDelta).toBe("<|channel>thoughtful");
+      expect(wordStep.thinkingDelta).toBe("");
     });
 
     it("uses reasoning_content as the thinking trace without tag-scanning later content", () => {

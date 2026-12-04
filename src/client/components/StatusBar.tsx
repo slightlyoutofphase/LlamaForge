@@ -22,10 +22,11 @@ function formatGib(bytes: number): string {
 /**
  * Resolves the context occupancy that should be shown in the status bar.
  *
- * During generation, total context occupancy is the prompt token base plus
- * newly predicted tokens (falling back to the last measured conversation
- * occupancy when prompt tokens have not arrived yet). When idle, the last
- * measured occupancy for the active chat is shown.
+ * During prefill (when `prompt_progress` has arrived before any generated token),
+ * shows the live prefill token count (`promptProgressProcessed`). Once generation
+ * begins, shows the prompt token base plus live predicted tokens (falling back to
+ * the last measured conversation occupancy when prompt tokens have not arrived yet).
+ * When idle, the last measured occupancy for the active chat is shown.
  *
  * @param contextUsage - Backend occupancy for the selected conversation.
  * @param generationStats - Live or last-completed generation counters.
@@ -38,6 +39,8 @@ export function resolveContextDisplay(
   generationStats: {
     promptTokens?: number | undefined;
     totalPredicted?: number | undefined;
+    promptProgressProcessed?: number | undefined;
+    promptProgressTotal?: number | undefined;
     contextSize?: number | undefined;
   } | null,
   loadedConfig: ModelLoadConfig | null,
@@ -49,6 +52,16 @@ export function resolveContextDisplay(
       ? generationStats.contextSize
       : null);
   if (isGenerating) {
+    if (
+      generationStats?.totalPredicted === undefined &&
+      typeof generationStats?.promptProgressTotal === "number" &&
+      generationStats.promptProgressTotal > 0
+    ) {
+      return {
+        used: generationStats.promptProgressProcessed ?? 0,
+        total,
+      };
+    }
     const promptBase =
       generationStats?.promptTokens && generationStats.promptTokens > 0
         ? generationStats.promptTokens

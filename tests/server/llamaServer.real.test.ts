@@ -27,6 +27,7 @@ import { createInferencePreset, createSystemPreset } from "../../src/server/pers
 import { loadSettings, saveSettings } from "../../src/server/persistence/settingsRepo";
 import { parseWindowsProcessSnapshot } from "../../src/server/processUsage";
 import { abortGeneration, proxyCompletion } from "../../src/server/streamProxy";
+import { readPromptCacheCounts } from "../../src/shared/generationMetrics";
 import type {
   AppSettings,
   GgufDisplayMetadata,
@@ -660,7 +661,7 @@ describeReal("llamaServer real integration", () => {
     }> = [];
     globalThis.fetch = asFetch(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.includes("/v1/chat/completions") && init?.body) {
+      if (url.endsWith("/v1/chat/completions") && init?.body) {
         try {
           capturedBodies.push(JSON.parse(String(init.body)));
         } catch {
@@ -742,6 +743,33 @@ describeReal("llamaServer real integration", () => {
       }
       expect(inputVideoUrls.length).toBeGreaterThan(0);
       expect(inputVideoUrls.some((url) => url.endsWith(".mp4"))).toBe(true);
+
+      // Verify exact pre-send multimodal prompt token accounting, SQLite virBudget caching,
+      // live prompt_progress prefill frames, and live per-token predictedTokens frames.
+      expect(frame.type).toBe("stop");
+      if (frame.type === "stop") {
+        const counts = readPromptCacheCounts(frame.timings);
+        const actualPromptTokens = counts.evaluatedPromptTokens;
+        expect(actualPromptTokens).toBeGreaterThan(1000);
+        expect(Math.abs((frame.promptTokens ?? 0) - actualPromptTokens)).toBeLessThanOrEqual(5);
+      }
+      const videoAttachment = userWithVideo?.attachments?.find(
+        (att) => att.fileName === TEST_VIDEO_FILE,
+      );
+      expect(videoAttachment?.virBudget ?? 0).toBeGreaterThan(1000);
+      const emittedFrames = broadcastSpy.mock.calls.map(([arg]) => arg as WsFrame);
+      expect(emittedFrames.some((f) => f.type === "prompt_progress" && f.chatId === chat.id)).toBe(
+        true,
+      );
+      expect(
+        emittedFrames.some(
+          (f) =>
+            f.type === "token" &&
+            f.chatId === chat.id &&
+            typeof f.predictedTokens === "number" &&
+            f.predictedTokens >= 1,
+        ),
+      ).toBe(true);
       await assertHealthy(port);
     } finally {
       restoreBunNativeWebGlobals();
@@ -798,6 +826,16 @@ describeReal("llamaServer real integration", () => {
       );
       expect(firstUserWithAttachment).toBeDefined();
       expect(firstAssistant?.content.length).toBeGreaterThan(0);
+      const firstImgAttachment = firstUserWithAttachment?.attachments?.find(
+        (att) => att.fileName === "Back.PNG",
+      );
+      expect(firstImgAttachment?.virBudget ?? 0).toBeGreaterThan(100);
+      expect(firstFrame.type).toBe("stop");
+      if (firstFrame.type === "stop") {
+        const firstCounts = readPromptCacheCounts(firstFrame.timings);
+        const firstActualPrompt = firstCounts.evaluatedPromptTokens;
+        expect(Math.abs((firstFrame.promptTokens ?? 0) - firstActualPrompt)).toBeLessThanOrEqual(5);
+      }
 
       const secondAssistantId = await proxyCompletion({
         chatId: chat.id,
@@ -832,6 +870,14 @@ describeReal("llamaServer real integration", () => {
         ),
       ).toBe(true);
       expect(secondAssistant?.content.length).toBeGreaterThan(0);
+      expect(secondFrame.type).toBe("stop");
+      if (secondFrame.type === "stop") {
+        const secondCounts = readPromptCacheCounts(secondFrame.timings);
+        const secondActualPrompt = secondCounts.evaluatedPromptTokens;
+        expect(Math.abs((secondFrame.promptTokens ?? 0) - secondActualPrompt)).toBeLessThanOrEqual(
+          5,
+        );
+      }
 
       await assertHealthy(port);
     } finally {
@@ -900,13 +946,13 @@ describeReal("llamaServer real integration", () => {
      * @returns Captured bodies plus a restore callback.
      */
     function captureCompletions(): {
-      bodies: Array<{ messages?: Array<{ role?: string; content?: string }> }>;
+      bodies: Array<{ messages?: Array<{ role?: string; content?: unknown }> }>;
       restore: () => void;
     } {
-      const bodies: Array<{ messages?: Array<{ role?: string; content?: string }> }> = [];
+      const bodies: Array<{ messages?: Array<{ role?: string; content?: unknown }> }> = [];
       globalThis.fetch = asFetch(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url.includes("/v1/chat/completions") && init?.body) {
+        if (url.endsWith("/v1/chat/completions") && init?.body) {
           try {
             bodies.push(JSON.parse(String(init.body)));
           } catch {
@@ -1093,6 +1139,119 @@ describeReal("llamaServer real integration", () => {
         await unloadModel();
       }
     }, 180_000);
+
+    it("StopAtLimit and RollingWindow enforce exact multimodal image budgets on real llama-server", async () => {
+      const loadRequest = buildLoadRequest({
+        ...fixture.loadPreset,
+        config: {
+          ...fixture.loadPreset.config,
+          contextSize: 1536,
+        },
+      });
+      const stopPresetId = "overflow-mm-stop";
+      const rollingPresetId = "overflow-mm-rolling";
+      await createInferencePreset({
+        ...fixture.inferencePreset,
+        id: stopPresetId,
+        name: "MM StopAtLimit",
+        isDefault: false,
+        contextOverflowPolicy: "StopAtLimit",
+        thinkingEnabled: false,
+        maxTokens: 16,
+      });
+      await createInferencePreset({
+        ...fixture.inferencePreset,
+        id: rollingPresetId,
+        name: "MM RollingWindow",
+        isDefault: false,
+        contextOverflowPolicy: "RollingWindow",
+        thinkingEnabled: false,
+        maxTokens: 16,
+      });
+
+      const capture = captureCompletions();
+      const wsHubModule = await import("../../src/server/wsHub");
+      const broadcastSpy = spyOn(wsHubModule, "broadcast");
+      try {
+        const port = await loadModel(
+          loadRequest.config,
+          fixture.settings.llamaServerPath,
+          TEST_PORT_MIN,
+          TEST_PORT_MAX,
+          loadRequest.thinkingTagOverride,
+        );
+        await assertHealthy(port);
+
+        const chat = await createChat("MM Overflow Real", loadRequest.config.modelPath);
+        await updateChat(chat.id, { inferencePresetId: stopPresetId });
+
+        // Turn 1 + Turn 2 (~640 + ~640 tokens) fit within 1536 ctx.
+        const a1 = await proxyCompletion({
+          chatId: chat.id,
+          content: "First image. Reply ok.",
+          attachments: [await createFixtureFile("Back.PNG", "image/png")],
+        });
+        const f1 = await waitForTerminalFrame(broadcastSpy, chat.id, a1, 90_000);
+        expect(f1.type).toBe("stop");
+
+        const a2 = await proxyCompletion({
+          chatId: chat.id,
+          content: "Second image. Reply ok.",
+          attachments: [await createFixtureFile("Back.PNG", "image/png")],
+        });
+        const f2 = await waitForTerminalFrame(broadcastSpy, chat.id, a2, 90_000);
+        expect(f2.type).toBe("stop");
+
+        // Turn 3 with StopAtLimit (~1940 > 1520 maxPrompt) must be rejected before completion.
+        const completionsBeforeStop = capture.bodies.length;
+        const a3Stop = await proxyCompletion({
+          chatId: chat.id,
+          content: "Third image under StopAtLimit. Reply ok.",
+          attachments: [await createFixtureFile("Back.PNG", "image/png")],
+        });
+        const f3Stop = await waitForTerminalFrame(broadcastSpy, chat.id, a3Stop, 90_000);
+        expect(f3Stop.type).toBe("error");
+        if (f3Stop.type === "error") {
+          expect(f3Stop.message.toLowerCase()).toContain("context");
+        }
+        expect(capture.bodies.length).toBe(completionsBeforeStop);
+
+        // Switch to RollingWindow: oldest image turns drop so the real multimodal completion succeeds.
+        await updateChat(chat.id, { inferencePresetId: rollingPresetId });
+        const a3Roll = await proxyCompletion({
+          chatId: chat.id,
+          content: "Fourth image under RollingWindow. Reply ok.",
+          attachments: [await createFixtureFile("Back.PNG", "image/png")],
+        });
+        const f3Roll = await waitForTerminalFrame(broadcastSpy, chat.id, a3Roll, 90_000);
+        expect(f3Roll.type).toBe("stop");
+        if (f3Roll.type === "stop") {
+          const counts = readPromptCacheCounts(f3Roll.timings);
+          const actualPrompt = counts.evaluatedPromptTokens;
+          expect(actualPrompt).toBeLessThanOrEqual(1536);
+          expect(Math.abs((f3Roll.promptTokens ?? 0) - actualPrompt)).toBeLessThanOrEqual(5);
+        }
+        const lastCompletion = capture.bodies.at(-1);
+        const sentImageParts = (lastCompletion?.messages ?? []).reduce((total, message) => {
+          if (!Array.isArray(message.content)) return total;
+          return (
+            total +
+            message.content.filter(
+              (part) =>
+                part &&
+                typeof part === "object" &&
+                (part as { type?: string }).type === "image_url",
+            ).length
+          );
+        }, 0);
+        expect(sentImageParts).toBeGreaterThanOrEqual(1);
+        expect(sentImageParts).toBeLessThanOrEqual(2);
+      } finally {
+        capture.restore();
+        broadcastSpy.mockRestore();
+        await unloadModel();
+      }
+    }, 240_000);
   });
 
   it("stops a real generation after the first tokens arrive", async () => {

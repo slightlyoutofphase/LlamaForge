@@ -168,18 +168,6 @@ export function readDraftTokenCounts(timings: LlamaTimings): {
 }
 
 /**
- * Computes the percentage of speculative draft tokens that were accepted.
- *
- * @param timings - Timing object from a completion stop frame.
- * @returns Acceptance percentage in `[0, 100]`, or `undefined` when unavailable.
- */
-export function draftAcceptancePercent(timings: LlamaTimings): number | undefined {
-  const counts = readDraftTokenCounts(timings);
-  if (!counts) return undefined;
-  return (counts.accepted / counts.drafted) * 100;
-}
-
-/**
  * Builds persisted assistant message metrics from llama-server timings.
  *
  * Throughput is derived from token counts and elapsed milliseconds rather than

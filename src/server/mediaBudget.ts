@@ -1,16 +1,14 @@
 /**
  * @packageDocumentation
- * Persisted vision and audio token budgets for attachments that will be sent.
+ * Exact multimodal token counting via llama-server's `POST /v1/chat/completions/input_tokens`,
+ * with per-attachment SQLite caching (`vir_budget` / `vir_key`).
  *
- * The text half of a prompt is measured with `/apply-template` and `/tokenize`.
- * Encoder tokens are not in that string, so each sent image, audio file, and
- * video stores an integer `virBudget` that is added to the text count.
+ * Asking llama-server directly eliminates architecture-specific GGUF header guessing and
+ * `ffprobe` budget approximations across Gemma 4, Qwen-VL, LFM3, and all other `libmtmd`
+ * projectors. Caching each attachment's exact media-token delta lets overflow binary search
+ * stay fast (~1 ms text-only `/input_tokens` calls) without re-decoding videos every turn.
  */
 
-import fs from "node:fs/promises";
-import path from "node:path";
-import { spawn } from "bun";
-import { gguf } from "@huggingface/gguf";
 import { clampVideoFps, DEFAULT_VIDEO_FPS } from "../shared/defaults";
 import { isExtractedVideoAudioAttachment } from "../shared/extractedAudio";
 import {
@@ -19,18 +17,36 @@ import {
   resolveImageMinTokens,
 } from "../shared/imageTokens";
 import type { Attachment, ChatMessage, ModelLoadConfig } from "../shared/types";
-import { assertLocalGgufPath } from "./ggufReader";
-import { logDebug, logWarn } from "./logger";
+import { logDebug } from "./logger";
+import { buildAttachmentMediaParts, type ChatContentPart } from "./multimodal";
 import { getDb } from "./persistence/db";
-import { prefersNativeInputVideo, resolveStoredAttachmentPath } from "./multimodal";
-import { ffprobeCommandFromFfmpeg } from "./videoAudio";
-import { MAX_VIDEO_FRAMES, resolveFfmpegPath } from "./videoFrames";
-import { loadSettings } from "./persistence/settingsRepo";
+import type {
+  ChatCompletionMessage,
+  PromptResponseFormat,
+  PromptThinkingConfig,
+  PromptTool,
+} from "./promptPayload";
+
+/** Cache key version prefix so legacy formula-estimated `vir_budget` rows re-measure cleanly. */
+const VIR_CACHE_VERSION = "input_tokens_v1";
+
+/** Default HTTP timeout for lightweight text-only `/v1/chat/completions/input_tokens` calls. */
+const DEFAULT_INPUT_TOKENS_TIMEOUT_MS = 15_000;
+
+/** Longer HTTP timeout for first-time video decoding inside `/v1/chat/completions/input_tokens`. */
+const MEDIA_INPUT_TOKENS_TIMEOUT_MS = 120_000;
 
 /**
- * Projector and load-preset values that decide a media token budget.
+ * Model and sampling parameters that govern how many encoder tokens llama-server
+ * assigns to an outgoing media attachment.
  */
 export interface MediaBudgetFactors {
+  /** Running llama-server port used to query `/v1/chat/completions/input_tokens`. */
+  port: number;
+  /** Absolute primary GGUF path, or an empty string when unavailable. */
+  modelPath: string;
+  /** Millisecond mtime of the primary GGUF file, or `0` when unavailable. */
+  modelMtime: number;
   /** Absolute mmproj path, or an empty string when no projector is loaded. */
   mmprojPath: string;
   /** Millisecond mtime of that projector file, or `0` when there is none. */
@@ -41,21 +57,6 @@ export interface MediaBudgetFactors {
   imageMaxTokens: number;
   /** Running `--video-fps`. */
   videoFps: number;
-  /** Vision patch size read from the projector, in pixels. */
-  patchSize: number;
-  /** Spatial merge factor read from the projector. */
-  mergeSize: number;
-  /**
-   * Frames fused into one vision embedding.
-   *
-   * llama.cpp b12024 `clip_model_n_temporal_merge` returns 2 for Qwen-VL,
-   * LFM3-VL, Ling3-VL, and Nemotron Omni projectors.
-   */
-  temporalMerge: number;
-  /** Audio encoder sample rate in hertz. */
-  audioSampleRate: number;
-  /** Audio samples represented by one encoder token. */
-  audioHopLength: number;
   /** Loaded GGUF `general.architecture`, compared case-insensitively. */
   architecture: string | undefined;
   /** Whether the loaded model accepts image or video input. */
@@ -64,62 +65,27 @@ export interface MediaBudgetFactors {
   hasAudioEncoder: boolean;
   /** Whether extracted video soundtracks are enabled for this request. Defaults to `true`. */
   includeVideoAudio?: boolean | undefined;
-}
-
-/** Default vision patch when the projector metadata does not name one. */
-const DEFAULT_PATCH_SIZE = 14;
-
-/** Default spatial merge when the projector metadata does not name one. */
-const DEFAULT_MERGE_SIZE = 1;
-
-/**
- * Projector type strings whose video frames llama.cpp counts in pairs.
- *
- * b12024 `clip_model_n_temporal_merge` returns 2 for these types, and
- * `mtmd_image_tokens::n_tokens` then uses `ceil(frameCount / 2)`.
- */
-const TEMPORAL_MERGE_TWO = new Set([
-  "qwen2vl_merger",
-  "qwen2.5vl_merger",
-  "qwen3vl_merger",
-  "lfm3vl",
-  "nemotron_omni",
-  "ling3vl",
-]);
-
-/** Whisper-style samples per encoder token when the projector omits a hop. */
-const DEFAULT_AUDIO_HOP = 320;
-
-/** Whisper-style sample rate when the projector omits one. */
-const DEFAULT_AUDIO_SAMPLE_RATE = 16_000;
-
-/** Cached projector rates keyed by `(path, mtime)` to avoid re-parsing GGUF every turn. */
-let cachedProjectorRates: {
-  path: string;
-  mtime: number;
-  rates: {
-    patchSize: number;
-    mergeSize: number;
-    temporalMerge: number;
-    audioSampleRate: number;
-    audioHopLength: number;
-    imageMinTokens?: number | undefined;
-    imageMaxTokens?: number | undefined;
-  };
-} | null = null;
-
-/**
- * Clears the in-memory projector budget-rate cache. Intended for tests.
- *
- * @returns No return value.
- * @internal
- */
-export function __resetProjectorRatesCache(): void {
-  cachedProjectorRates = null;
+  /** Thinking template kwargs matching the active completion request. */
+  chatTemplateKwargs?: PromptThinkingConfig["chat_template_kwargs"] | undefined;
 }
 
 /**
- * Thrown when a media budget cannot be measured for a file that will be sent.
+ * Outcome of querying llama-server's `POST /v1/chat/completions/input_tokens`.
+ */
+export type ChatInputTokenCountResult =
+  | {
+      /** Indicates llama-server implements `/v1/chat/completions/input_tokens`. */
+      supported: true;
+      /** Exact token count reported by llama-server. */
+      tokens: number;
+    }
+  | {
+      /** Indicates the server returned 404/405/501 and callers should use the fallback path. */
+      supported: false;
+    };
+
+/**
+ * Thrown when a media budget cannot be measured for an attachment that will be sent.
  */
 export class MediaBudgetError extends Error {
   /**
@@ -132,346 +98,205 @@ export class MediaBudgetError extends Error {
 }
 
 /**
- * Rounds a length up to a positive multiple of `factor`.
- *
- * @param value - Unaligned length.
- * @param factor - Alignment in pixels.
- * @returns The aligned length, at least `factor`.
+ * Cached single-turn baseline count (`[{ role: "user", content: [{ type: "text", text: "x" }] }]`)
+ * keyed by port and chat-template kwargs so measuring attachments only calls `/input_tokens` once
+ * per uncached attachment.
  */
-function ceilByFactor(value: number, factor: number): number {
-  return Math.max(factor, Math.ceil(value / factor) * factor);
+const baselineTokenCache = new Map<string, number>();
+
+/**
+ * Clears cached single-turn baseline token counts (called when tokenizer epoch resets).
+ *
+ * @returns No return value.
+ */
+export function resetMediaBaselineCache(): void {
+  baselineTokenCache.clear();
 }
 
 /**
- * Rounds a length down to a positive multiple of `factor`.
+ * Combines an optional caller abort signal with a wall-clock timeout signal.
  *
- * @param value - Unaligned length.
- * @param factor - Alignment in pixels.
- * @returns The aligned length, at least `factor`.
+ * @param timeoutMs - Maximum wait time in milliseconds.
+ * @param abortSignal - Optional external cancellation signal.
+ * @returns Combined {@link AbortSignal}.
  */
-function floorByFactor(value: number, factor: number): number {
-  return Math.max(factor, Math.floor(value / factor) * factor);
+function buildRequestSignal(timeoutMs: number, abortSignal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return abortSignal ? AbortSignal.any([abortSignal, timeoutSignal]) : timeoutSignal;
 }
 
 /**
- * Rounds a length to the nearest positive multiple of `factor`.
+ * Calls llama-server's native `POST /v1/chat/completions/input_tokens` endpoint to obtain
+ * an exact token count (including multimodal `libmtmd` tokens when media parts are present).
  *
- * @param value - Unaligned length.
- * @param factor - Alignment in pixels.
- * @returns The aligned length, at least `factor`.
+ * Returns `{ supported: false }` when an older server responds with HTTP 404, 405, or 501 so
+ * callers can gracefully fall back without breaking compatibility.
+ *
+ * @param args - Target port, chat messages, optional tools/schema/kwargs, timeout, and abort signal.
+ * @returns Exact token count or `{ supported: false }`.
+ * @throws {MediaBudgetError} When llama-server fails with a non-404/405/501 error or invalid payload.
  */
-function roundByFactor(value: number, factor: number): number {
-  return Math.max(factor, Math.round(value / factor) * factor);
-}
-
-/**
- * Counts dynamic-resolution image tokens for one frame and clamps them.
- *
- * The resize matches llama.cpp `smart_resize`: dimensions stay on a
- * patch-merge grid and the pixel area stays inside the min and max token
- * budgets. The returned count is that grid's token count, clamped again to
- * the same token bounds.
- *
- * @param width - Source width in pixels.
- * @param height - Source height in pixels.
- * @param factors - Patch size, merge, and the running token bounds.
- * @returns Integer token count for one image or video frame.
- */
-export function dynamicResolutionImageTokens(
-  width: number,
-  height: number,
-  factors: Pick<
-    MediaBudgetFactors,
-    "patchSize" | "mergeSize" | "imageMinTokens" | "imageMaxTokens"
-  >,
-): number {
-  const patch = Math.max(1, Math.floor(factors.patchSize));
-  const merge = Math.max(1, Math.floor(factors.mergeSize));
-  const align = patch * merge;
-  const minTokens = Math.max(1, Math.floor(factors.imageMinTokens));
-  const maxTokens = Math.max(minTokens, Math.floor(factors.imageMaxTokens));
-  const safeWidth = Math.max(1, Math.floor(width));
-  const safeHeight = Math.max(1, Math.floor(height));
-  const patchArea = align * align;
-  const minPixels = minTokens * patchArea;
-  const maxPixels = maxTokens * patchArea;
-
-  let widthBar = roundByFactor(safeWidth, align);
-  let heightBar = roundByFactor(safeHeight, align);
-  const area = heightBar * widthBar;
-  if (area > maxPixels) {
-    const beta = Math.sqrt((safeHeight * safeWidth) / maxPixels);
-    heightBar = floorByFactor(safeHeight / beta, align);
-    widthBar = floorByFactor(safeWidth / beta, align);
-  } else if (area < minPixels) {
-    const beta = Math.sqrt(minPixels / (safeHeight * safeWidth));
-    heightBar = ceilByFactor(safeHeight * beta, align);
-    widthBar = ceilByFactor(safeWidth * beta, align);
+export async function countChatInputTokens(args: {
+  port: number;
+  messages: readonly ChatCompletionMessage[];
+  tools?: PromptTool[] | undefined;
+  responseFormat?: PromptResponseFormat | undefined;
+  chatTemplateKwargs?: PromptThinkingConfig["chat_template_kwargs"] | undefined;
+  timeoutMs?: number | undefined;
+  abortSignal?: AbortSignal | undefined;
+}): Promise<ChatInputTokenCountResult> {
+  if (!Number.isInteger(args.port) || args.port <= 0) {
+    throw new MediaBudgetError("Cannot count input tokens without a loaded model.");
   }
 
-  const tokens = Math.round((widthBar / align) * (heightBar / align));
-  return Math.min(maxTokens, Math.max(minTokens, tokens));
-}
+  const body: Record<string, unknown> = {
+    messages: args.messages,
+    ...(args.tools && args.tools.length > 0 ? { tools: args.tools } : {}),
+    ...(args.responseFormat ? { response_format: args.responseFormat } : {}),
+    ...(args.chatTemplateKwargs ? { chat_template_kwargs: args.chatTemplateKwargs } : {}),
+  };
 
-/**
- * Counts encoder tokens for an audio duration at the projector's audio rate.
- *
- * @param durationSeconds - Decoded duration in seconds.
- * @param factors - Sample rate and samples per encoder token.
- * @returns Integer token count, or `0` when the duration is empty.
- */
-export function audioEncoderTokens(
-  durationSeconds: number,
-  factors: Pick<MediaBudgetFactors, "audioSampleRate" | "audioHopLength">,
-): number {
-  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) return 0;
-  const sampleRate =
-    factors.audioSampleRate > 0 ? factors.audioSampleRate : DEFAULT_AUDIO_SAMPLE_RATE;
-  const hop = factors.audioHopLength > 0 ? factors.audioHopLength : DEFAULT_AUDIO_HOP;
-  return Math.max(1, Math.ceil((durationSeconds * sampleRate) / hop));
-}
-
-/**
- * Counts tokens for a video from its frame grid and, for `lfm3`, its soundtrack.
- *
- * Other architectures keep soundtrack tokens on the extracted wav attachment.
- * Projectors in {@link TEMPORAL_MERGE_TWO} contribute one frame grid per
- * pair of sampled frames, matching llama.cpp `n_tokens()`.
- *
- * @param durationSeconds - Video duration in seconds.
- * @param width - Frame width in pixels.
- * @param height - Frame height in pixels.
- * @param soundtrackSeconds - Container audio duration, used only for `lfm3`.
- * @param factors - Running video rate, image bounds, and architecture.
- * @returns Integer token count for the video attachment.
- */
-export function videoEncoderTokens(
-  durationSeconds: number,
-  width: number,
-  height: number,
-  soundtrackSeconds: number,
-  factors: MediaBudgetFactors,
-): number {
-  const safeDuration =
-    Number.isFinite(durationSeconds) && durationSeconds > 0 ? durationSeconds : 0;
-  const frames = safeDuration > 0 ? Math.max(1, Math.round(safeDuration * factors.videoFps)) : 0;
-  const temporalMerge = Math.max(1, Math.floor(factors.temporalMerge));
-  const groups =
-    temporalMerge <= 1 ? frames : Math.floor((frames + temporalMerge - 1) / temporalMerge);
-  const perFrame = dynamicResolutionImageTokens(width, height, factors);
-  let tokens = groups * perFrame;
-  if ((factors.architecture ?? "").toLowerCase() === "lfm3" && factors.hasAudioEncoder) {
-    tokens += audioEncoderTokens(soundtrackSeconds, factors);
+  let res: Response;
+  try {
+    res = await fetch(`http://127.0.0.1:${args.port}/v1/chat/completions/input_tokens`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: buildRequestSignal(
+        args.timeoutMs ?? DEFAULT_INPUT_TOKENS_TIMEOUT_MS,
+        args.abortSignal,
+      ),
+      body: JSON.stringify(body),
+    });
+  } catch (err: unknown) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw err;
+    }
+    throw new MediaBudgetError(err instanceof Error ? err.message : "input_tokens request failed.");
   }
-  return Math.max(0, tokens);
+
+  if (res.status === 404 || res.status === 405 || res.status === 501) {
+    return { supported: false };
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new MediaBudgetError(
+      `input_tokens failed with HTTP ${res.status}${errText ? `: ${errText}` : ""}.`,
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = await res.json();
+  } catch {
+    throw new MediaBudgetError("input_tokens returned invalid JSON.");
+  }
+
+  const inputTokens =
+    parsed && typeof parsed === "object"
+      ? (parsed as { input_tokens?: unknown }).input_tokens
+      : undefined;
+  if (typeof inputTokens !== "number" || !Number.isFinite(inputTokens) || inputTokens < 0) {
+    throw new MediaBudgetError("input_tokens did not return a valid input_tokens count.");
+  }
+
+  return { supported: true, tokens: Math.floor(inputTokens) };
 }
 
 /**
- * Builds the cache key stored beside `virBudget`.
+ * Builds the cache key stored beside `virBudget` in SQLite.
  *
- * A later send reuses the integer only when this key still matches.
+ * A later send reuses the cached exact integer only when model, projector,
+ * sampling flags, architecture, and video-delivery mode are all unchanged.
  *
- * @param factors - Projector identity, sampling values, encoder rates, and architecture.
- * @returns Stable key text.
+ * @param factors - Running model, projector, and media sampling configuration.
+ * @returns Stable cache key text.
  */
 export function virBudgetCacheKey(factors: MediaBudgetFactors): string {
   return [
+    VIR_CACHE_VERSION,
+    factors.modelPath,
+    String(factors.modelMtime),
     factors.mmprojPath,
     String(factors.mmprojMtime),
     String(factors.imageMinTokens),
     String(factors.imageMaxTokens),
     String(factors.videoFps),
-    String(factors.temporalMerge),
     (factors.architecture ?? "").toLowerCase(),
-    String(factors.patchSize),
-    String(factors.mergeSize),
-    String(factors.audioSampleRate),
-    String(factors.audioHopLength),
-    prefersNativeInputVideo() ? "native-video" : "stills-video",
+    "native-video",
   ].join("\0");
 }
 
 /**
- * Reads the first finite number stored under any of the candidate GGUF keys.
+ * Reads a file's truncated millisecond mtime using Bun's native file API, returning `0` on error.
  *
- * @param metadata - Projector metadata map.
- * @param keys - Keys to try, in order.
- * @returns The number, or `undefined` when every key is missing.
+ * @param filePath - Absolute file path, or empty string.
+ * @returns Integer mtime in milliseconds, or `0`.
  */
-function readMetaNumber(
-  metadata: Record<string, unknown>,
-  keys: readonly string[],
-): number | undefined {
-  for (const key of keys) {
-    const value = metadata[key];
-    if (typeof value === "number" && Number.isFinite(value)) return value;
-    if (typeof value === "bigint") return Number(value);
-  }
-  return undefined;
-}
-
-/**
- * Reads vision and audio encoder rates from a projector GGUF.
- *
- * Missing keys fall back to the defaults used by the token formulas.
- *
- * @param mmprojPath - Absolute projector path, or empty when none is loaded.
- * @returns Patch, merge, temporal merge, sample rate, and hop length.
- */
-export async function readMmprojBudgetRates(
-  mmprojPath: string,
-  knownMtime?: number,
-): Promise<{
-  patchSize: number;
-  mergeSize: number;
-  temporalMerge: number;
-  audioSampleRate: number;
-  audioHopLength: number;
-  imageMinTokens?: number | undefined;
-  imageMaxTokens?: number | undefined;
-}> {
-  const defaults = {
-    patchSize: DEFAULT_PATCH_SIZE,
-    mergeSize: DEFAULT_MERGE_SIZE,
-    temporalMerge: 1,
-    audioSampleRate: DEFAULT_AUDIO_SAMPLE_RATE,
-    audioHopLength: DEFAULT_AUDIO_HOP,
-  };
-  if (!mmprojPath) return defaults;
-  assertLocalGgufPath(mmprojPath);
-
-  let mtime = knownMtime ?? 0;
-  if (knownMtime === undefined) {
-    try {
-      const stat = await fs.stat(mmprojPath);
-      mtime = Math.trunc(stat.mtimeMs);
-    } catch {
-      mtime = 0;
-    }
-  }
-  if (
-    cachedProjectorRates &&
-    cachedProjectorRates.path === mmprojPath &&
-    mtime > 0 &&
-    cachedProjectorRates.mtime === mtime
-  ) {
-    return cachedProjectorRates.rates;
-  }
-
+async function readFileMtimeMs(filePath: string): Promise<number> {
+  if (!filePath) return 0;
   try {
-    const parsed = (await gguf(mmprojPath, { allowLocalFile: true })) as {
-      metadata?: Record<string, unknown>;
-    };
-    const metadata = parsed.metadata ?? {};
-    const imageMinTokens = readMetaNumber(metadata, [
-      "clip.vision.image_min_tokens",
-      "vision.image_min_tokens",
-    ]);
-    const imageMaxTokens = readMetaNumber(metadata, [
-      "clip.vision.image_max_tokens",
-      "vision.image_max_tokens",
-    ]);
-    const projectorType = String(metadata["clip.projector_type"] ?? "").toLowerCase();
-    const rates = {
-      patchSize:
-        readMetaNumber(metadata, [
-          "clip.vision.patch_size",
-          "vision.patch_size",
-          "clip.patch_size",
-        ]) ?? defaults.patchSize,
-      mergeSize:
-        readMetaNumber(metadata, [
-          "clip.vision.spatial_merge_size",
-          "clip.vision.n_merge",
-          "vision.spatial_merge_size",
-        ]) ?? defaults.mergeSize,
-      temporalMerge: TEMPORAL_MERGE_TWO.has(projectorType) ? 2 : 1,
-      audioSampleRate:
-        readMetaNumber(metadata, [
-          "clip.audio.sample_rate",
-          "audio.sample_rate",
-          "clip.audio_sample_rate",
-        ]) ?? defaults.audioSampleRate,
-      audioHopLength:
-        readMetaNumber(metadata, [
-          "clip.audio.hop_length",
-          "audio.hop_length",
-          "clip.audio_hop_length",
-        ]) ?? defaults.audioHopLength,
-      ...(imageMinTokens !== undefined ? { imageMinTokens } : {}),
-      ...(imageMaxTokens !== undefined ? { imageMaxTokens } : {}),
-    };
-    cachedProjectorRates = { path: mmprojPath, mtime, rates };
-    return rates;
-  } catch (err: unknown) {
-    logWarn("Could not read projector budget metadata", {
-      mmprojPath,
-      message: err instanceof Error ? err.message : String(err),
-    });
-    if (cachedProjectorRates?.path === mmprojPath) return cachedProjectorRates.rates;
-    return defaults;
+    const stat = await Bun.file(filePath).stat();
+    return Math.trunc(stat.mtimeMs);
+  } catch {
+    return 0;
   }
 }
 
 /**
- * Builds the budget factors for the model that is loaded right now.
+ * Builds the budget factors for the model that is currently running on `port`.
  *
+ * @param port - Active llama-server HTTP port.
  * @param config - Running load configuration.
  * @param architecture - GGUF architecture of the text model.
- * @param capabilities - Encoder flags from the loaded model metadata.
- * @returns Factors used to compute and cache `virBudget`.
+ * @param capabilities - Encoder flags, extracted-audio toggle, and thinking kwargs.
+ * @returns Factors used to measure and cache `virBudget`.
  */
 export async function budgetFactorsForLoadedModel(
+  port: number,
   config: ModelLoadConfig | null | undefined,
   architecture: string | undefined,
   capabilities: {
     hasVisionEncoder?: boolean | undefined;
     hasAudioEncoder?: boolean | undefined;
     includeVideoAudio?: boolean | undefined;
+    chatTemplateKwargs?: PromptThinkingConfig["chat_template_kwargs"] | undefined;
   },
 ): Promise<MediaBudgetFactors> {
+  const modelPath = config?.modelPath ?? "";
   const mmprojPath = config?.mmProjPath ?? "";
-  let mmprojMtime = 0;
-  if (mmprojPath) {
-    try {
-      const stat = await fs.stat(mmprojPath);
-      mmprojMtime = Math.trunc(stat.mtimeMs);
-    } catch {
-      mmprojMtime = 0;
-    }
-  }
-  const rates = await readMmprojBudgetRates(mmprojPath, mmprojMtime);
+  const [modelMtime, mmprojMtime] = await Promise.all([
+    readFileMtimeMs(modelPath),
+    readFileMtimeMs(mmprojPath),
+  ]);
   const imageMaxTokens =
-    config?.imageMaxTokens !== undefined
-      ? config.imageMaxTokens
-      : (rates.imageMaxTokens ?? DEFAULT_IMAGE_MAX_TOKENS);
+    config?.imageMaxTokens !== undefined ? config.imageMaxTokens : DEFAULT_IMAGE_MAX_TOKENS;
   const imageMinTokens =
     config?.imageMaxTokens !== undefined
       ? resolveImageMinTokens(config.imageMaxTokens, config.imageMinTokens)
-      : Math.max(
-          1,
-          Math.min(rates.imageMinTokens ?? DEFAULT_IMAGE_MIN_TOKENS, Math.ceil(imageMaxTokens)),
-        );
+      : Math.max(1, Math.min(DEFAULT_IMAGE_MIN_TOKENS, Math.ceil(imageMaxTokens)));
+
   return {
+    port,
+    modelPath,
+    modelMtime,
     mmprojPath,
     mmprojMtime,
     imageMinTokens,
     imageMaxTokens: Math.max(imageMinTokens, Math.ceil(imageMaxTokens)),
     videoFps: clampVideoFps(config?.videoFps ?? DEFAULT_VIDEO_FPS),
-    patchSize: rates.patchSize,
-    mergeSize: rates.mergeSize,
-    temporalMerge: rates.temporalMerge,
-    audioSampleRate: rates.audioSampleRate,
-    audioHopLength: rates.audioHopLength,
     architecture,
     hasVisionEncoder: capabilities.hasVisionEncoder !== false,
     hasAudioEncoder: capabilities.hasAudioEncoder !== false,
     includeVideoAudio: capabilities.includeVideoAudio,
+    ...(capabilities.chatTemplateKwargs
+      ? { chatTemplateKwargs: capabilities.chatTemplateKwargs }
+      : {}),
   };
 }
 
 /**
- * Reports whether this attachment will be placed in the completion body.
+ * Reports whether this attachment will be placed in the outgoing completion body.
  *
  * @param attachment - Attachment on the outgoing message.
  * @param factors - Encoder flags for the loaded model.
@@ -488,384 +313,82 @@ function attachmentWillBeSent(attachment: Attachment, factors: MediaBudgetFactor
 }
 
 /**
- * Reads width and height from a PNG, GIF, JPEG, or WEBP header.
+ * Conservative fallback token estimate used only when talking to an older llama-server
+ * build that does not implement `POST /v1/chat/completions/input_tokens` (HTTP 404/405/501).
  *
- * @param bytes - Leading bytes of the file. A full small file is accepted.
- * @returns Pixel size, or `null` when the header is not one of those formats.
+ * @param attachment - Media attachment being sent.
+ * @param factors - Loaded model image-token bounds.
+ * @returns Conservative positive integer estimate.
  */
-export function readRasterSize(bytes: Uint8Array): { width: number; height: number } | null {
-  if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e) {
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    return { width: view.getUint32(16), height: view.getUint32(20) };
-  }
-  if (bytes.length >= 10 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    return { width: view.getUint16(6, true), height: view.getUint16(8, true) };
-  }
-  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    let offset = 2;
-    while (offset + 2 <= bytes.length) {
-      if (bytes[offset] !== 0xff) break;
-      while (offset < bytes.length && bytes[offset] === 0xff) offset += 1;
-      if (offset >= bytes.length) break;
-      const marker = bytes[offset] ?? 0;
-      offset += 1;
-      if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
-        if (marker === 0xd9) break;
-        continue;
-      }
-      if (marker === 0xda) break;
-      if (offset + 2 > bytes.length) break;
-      const length = view.getUint16(offset);
-      if (length < 2) break;
-      const isStartOfFrame =
-        marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
-      if (isStartOfFrame && offset + 7 <= bytes.length) {
-        return { height: view.getUint16(offset + 3), width: view.getUint16(offset + 5) };
-      }
-      offset += length;
-    }
-  }
-  if (
-    bytes.length >= 30 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46
-  ) {
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const fourcc = String.fromCharCode(
-      bytes[12] ?? 0,
-      bytes[13] ?? 0,
-      bytes[14] ?? 0,
-      bytes[15] ?? 0,
-    );
-    if (fourcc === "VP8X" && bytes.length >= 30) {
-      const width = 1 + (bytes[24] ?? 0) + ((bytes[25] ?? 0) << 8) + ((bytes[26] ?? 0) << 16);
-      const height = 1 + (bytes[27] ?? 0) + ((bytes[28] ?? 0) << 8) + ((bytes[29] ?? 0) << 16);
-      return { width, height };
-    }
-    if (fourcc === "VP8 " && bytes.length >= 30) {
-      return {
-        width: view.getUint16(26, true) & 0x3fff,
-        height: view.getUint16(28, true) & 0x3fff,
-      };
-    }
-    if (fourcc === "VP8L" && bytes.length >= 25) {
-      const bits = view.getUint32(21, true);
-      return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
-    }
-  }
-  return null;
+function legacyFallbackMediaBudget(attachment: Attachment, factors: MediaBudgetFactors): number {
+  if (attachment.mimeType.startsWith("image/")) return factors.imageMaxTokens;
+  if (attachment.mimeType.startsWith("audio/")) return 512;
+  if (attachment.mimeType.startsWith("video/")) return factors.imageMaxTokens * 4;
+  return 0;
 }
 
 /**
- * Walks JPEG marker segments directly in a file when large EXIF/ICC profiles push
- * the Start-of-Frame marker past the initial 64 KB header slice.
+ * Measures the exact token delta contributed by one media attachment (media wrapper tokens
+ * plus `libmtmd` encoder tokens) by querying `POST /v1/chat/completions/input_tokens`.
  *
- * @param absolutePath - Local JPEG path.
- * @returns Pixel dimensions when an SOF marker is found, or `null`.
- */
-async function readJpegSizeStreaming(
-  absolutePath: string,
-): Promise<{ width: number; height: number } | null> {
-  const file = Bun.file(absolutePath);
-  const totalSize = file.size;
-  if (totalSize < 4) return null;
-  let offset = 2;
-  const maxSegments = 512;
-  for (let seg = 0; seg < maxSegments && offset + 2 <= totalSize; seg++) {
-    const chunk = new Uint8Array(
-      await file.slice(offset, Math.min(totalSize, offset + 16)).arrayBuffer(),
-    );
-    if (chunk.length < 2 || chunk[0] !== 0xff) break;
-    let cursor = 0;
-    while (cursor < chunk.length && chunk[cursor] === 0xff) cursor += 1;
-    if (cursor >= chunk.length) {
-      offset += cursor;
-      continue;
-    }
-    const marker = chunk[cursor] ?? 0;
-    cursor += 1;
-    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
-      if (marker === 0xd9) break;
-      offset += cursor;
-      continue;
-    }
-    if (marker === 0xda) break;
-    if (cursor + 2 > chunk.length) {
-      offset += cursor;
-      continue;
-    }
-    const view = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    const length = view.getUint16(cursor);
-    if (length < 2) break;
-    const isStartOfFrame =
-      marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
-    if (isStartOfFrame) {
-      if (cursor + 7 <= chunk.length) {
-        return { height: view.getUint16(cursor + 3), width: view.getUint16(cursor + 5) };
-      }
-      const sofStart = offset + cursor;
-      const sofBytes = new Uint8Array(
-        await file.slice(sofStart, Math.min(totalSize, sofStart + 9)).arrayBuffer(),
-      );
-      if (sofBytes.length >= 7) {
-        const sofView = new DataView(sofBytes.buffer, sofBytes.byteOffset, sofBytes.byteLength);
-        return { height: sofView.getUint16(3), width: sofView.getUint16(5) };
-      }
-      break;
-    }
-    offset += cursor + length;
-  }
-  return null;
-}
-
-/**
- * Reads a PCM WAV duration from its `fmt` and `data` chunks.
+ * Uses a single non-empty placeholder text part `"x"` in both the baseline and media calls so
+ * strict Jinja templates that forbid empty user turns render cleanly and both calls traverse
+ * the exact same array-content branch.
  *
- * Rejects streamed WAV sentinel sizes (`0xFFFFFFFF`) and chunk lengths exceeding
- * `totalFileSize` so callers fall back to ffprobe instead of misreporting ~37 hours.
- *
- * @param bytes - File bytes. The data chunk size is enough; samples are not decoded.
- * @param totalFileSize - Optional full file size on disk used to reject bogus chunk sizes.
- * @returns Duration in seconds, or `null` when the file is not a valid bounded PCM WAV.
- */
-export function readWavDurationSeconds(bytes: Uint8Array, totalFileSize?: number): number | null {
-  if (bytes.length < 44) return null;
-  if (String.fromCharCode(...bytes.subarray(0, 4)) !== "RIFF") return null;
-  if (String.fromCharCode(...bytes.subarray(8, 12)) !== "WAVE") return null;
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let offset = 12;
-  let sampleRate = 0;
-  let channels = 0;
-  let bitsPerSample = 0;
-  let dataBytes = 0;
-  let hasFmt = false;
-  let hasData = false;
-  while (offset + 8 <= bytes.length) {
-    const id = String.fromCharCode(...bytes.subarray(offset, offset + 4));
-    const size = view.getUint32(offset + 4, true);
-    if (size === 0xffffffff) return null;
-    if (id === "fmt ") {
-      if (size < 16 || offset + 24 > bytes.length) return null;
-      const audioFormat = view.getUint16(offset + 8, true);
-      if (audioFormat !== 1 && audioFormat !== 3) return null;
-      channels = view.getUint16(offset + 10, true);
-      sampleRate = view.getUint32(offset + 12, true);
-      bitsPerSample = view.getUint16(offset + 22, true);
-      hasFmt = true;
-    } else if (id === "data") {
-      if (totalFileSize !== undefined && totalFileSize > 0 && size > totalFileSize) {
-        return null;
-      }
-      dataBytes = size;
-      hasData = true;
-    }
-    if (hasFmt && hasData) break;
-    const nextOffset = offset + 8 + size + (size % 2);
-    if (nextOffset <= offset) break;
-    offset = nextOffset;
-  }
-  if (
-    !hasFmt ||
-    !hasData ||
-    sampleRate <= 0 ||
-    channels <= 0 ||
-    bitsPerSample <= 0 ||
-    dataBytes <= 0
-  ) {
-    return null;
-  }
-  const bytesPerSecond = sampleRate * channels * (bitsPerSample / 8);
-  if (bytesPerSecond <= 0) return null;
-  return dataBytes / bytesPerSecond;
-}
-
-/**
- * Container timing and pixel size reported by ffprobe.
- */
-interface ProbeMediaInfo {
-  /** Duration in seconds, or `0` when the container does not report one. */
-  durationSeconds: number;
-  /** Pixel width, or `0` when the probed stream is audio-only. */
-  width: number;
-  /** Pixel height, or `0` when the probed stream is audio-only. */
-  height: number;
-  /** Audio-stream duration in seconds, or `0` when no audio stream is present. */
-  audioDurationSeconds: number;
-}
-
-/** Maximum wall-clock duration allowed for an ffprobe inspection. */
-const PROBE_MEDIA_TIMEOUT_MS = 15_000;
-
-/**
- * Runs ffprobe for duration, pixel size, and audio-stream duration.
- *
- * @param absolutePath - Media file to inspect.
- * @returns Probe measurements.
- */
-async function probeMedia(absolutePath: string): Promise<ProbeMediaInfo> {
-  const settings = await loadSettings();
-  const ffmpeg = await resolveFfmpegPath(settings);
-  if (!ffmpeg) {
-    throw new MediaBudgetError(`ffmpeg is required to measure ${path.basename(absolutePath)}.`);
-  }
-  let proc: ReturnType<typeof spawn>;
-  try {
-    proc = spawn({
-      cmd: [
-        ffprobeCommandFromFfmpeg(ffmpeg),
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-show_entries",
-        "format=duration:stream=codec_type,width,height,duration",
-        "-of",
-        "json",
-        absolutePath,
-      ],
-      stdout: "pipe",
-      stderr: "pipe",
-      windowsHide: true,
-    });
-  } catch (err: unknown) {
-    throw new MediaBudgetError(
-      `Failed to launch ffprobe for ${path.basename(absolutePath)}: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  let timedOut = false;
-  let killTimer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // Already exited.
-    }
-    killTimer = setTimeout(() => {
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // Already exited.
-      }
-    }, 1000);
-  }, PROBE_MEDIA_TIMEOUT_MS);
-  let stdout: string;
-  let stderr: string;
-  let exitCode: number;
-  try {
-    [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout as ReadableStream).text(),
-      new Response(proc.stderr as ReadableStream).text(),
-      proc.exited,
-    ]);
-  } finally {
-    clearTimeout(timeout);
-    if (killTimer) clearTimeout(killTimer);
-  }
-  if (timedOut) {
-    throw new MediaBudgetError(
-      `ffprobe timed out after ${PROBE_MEDIA_TIMEOUT_MS}ms for ${path.basename(absolutePath)}.`,
-    );
-  }
-  if (exitCode !== 0) {
-    throw new MediaBudgetError(
-      `ffprobe failed for ${path.basename(absolutePath)}: ${stderr.trim() || `exit ${exitCode}`}`,
-    );
-  }
-  let parsed: {
-    format?: { duration?: string };
-    streams?: { codec_type?: string; width?: number; height?: number; duration?: string }[];
-  };
-  try {
-    parsed = JSON.parse(stdout) as typeof parsed;
-  } catch {
-    throw new MediaBudgetError(`ffprobe returned invalid JSON for ${path.basename(absolutePath)}.`);
-  }
-  const streams = parsed.streams ?? [];
-  const video = streams.find((stream) => stream.codec_type === "video");
-  const audio = streams.find((stream) => stream.codec_type === "audio");
-  const duration = Number(video?.duration ?? parsed.format?.duration ?? audio?.duration ?? 0);
-  return {
-    durationSeconds: Number.isFinite(duration) ? duration : 0,
-    width: video?.width ?? 0,
-    height: video?.height ?? 0,
-    audioDurationSeconds: Number(audio?.duration ?? (audio ? duration : 0)) || 0,
-  };
-}
-
-/**
- * Measures one attachment and returns its encoder token count.
- *
- * @param attachment - Image, audio, or video that will be sent.
- * @param factors - Running projector and sampling values.
- * @returns Integer `virBudget`.
+ * @param attachment - Image, audio, or video attachment that will be sent.
+ * @param factors - Running server port, capabilities, and cache factors.
+ * @param abortSignal - Optional cancellation signal.
+ * @returns Exact integer `virBudget` for this attachment.
  */
 async function measureAttachmentBudget(
   attachment: Attachment,
   factors: MediaBudgetFactors,
+  abortSignal?: AbortSignal,
 ): Promise<number> {
-  const absolutePath = resolveStoredAttachmentPath(attachment.filePath);
-  if (!absolutePath) {
-    throw new MediaBudgetError(`Attachment path is not stored locally: ${attachment.filePath}`);
-  }
-  if (attachment.mimeType.startsWith("image/")) {
-    const file = Bun.file(absolutePath);
-    const header = new Uint8Array(await file.slice(0, 65_536).arrayBuffer());
-    let raster = readRasterSize(header);
-    if (
-      !raster &&
-      header.length >= 2 &&
-      header[0] === 0xff &&
-      header[1] === 0xd8 &&
-      file.size > 65_536
-    ) {
-      raster = await readJpegSizeStreaming(absolutePath);
+  const mediaParts: ChatContentPart[] = await buildAttachmentMediaParts(attachment, {
+    hasVisionEncoder: factors.hasVisionEncoder,
+    hasAudioEncoder: factors.hasAudioEncoder,
+    includeVideoAudio: factors.includeVideoAudio,
+  });
+  if (mediaParts.length === 0) return 0;
+
+  const placeholderText: ChatContentPart = { type: "text", text: "x" };
+  const baselineKey = `${factors.port}\0${JSON.stringify(factors.chatTemplateKwargs ?? null)}`;
+  let baseline = baselineTokenCache.get(baselineKey);
+
+  if (baseline === undefined) {
+    const baseResult = await countChatInputTokens({
+      port: factors.port,
+      messages: [{ role: "user", content: [placeholderText] }],
+      chatTemplateKwargs: factors.chatTemplateKwargs,
+      timeoutMs: DEFAULT_INPUT_TOKENS_TIMEOUT_MS,
+      abortSignal,
+    });
+    if (!baseResult.supported) {
+      logDebug(
+        "llama-server does not support /v1/chat/completions/input_tokens; using fallback media budget",
+      );
+      return legacyFallbackMediaBudget(attachment, factors);
     }
-    const size = raster ?? (await probeMedia(absolutePath));
-    if (size.width <= 0 || size.height <= 0) {
-      throw new MediaBudgetError(`Could not read pixel size for ${attachment.fileName}.`);
-    }
-    return dynamicResolutionImageTokens(size.width, size.height, factors);
+    baseline = baseResult.tokens;
+    baselineTokenCache.set(baselineKey, baseline);
   }
-  if (attachment.mimeType.startsWith("audio/")) {
-    const file = Bun.file(absolutePath);
-    const header = new Uint8Array(await file.slice(0, 65_536).arrayBuffer());
-    const duration =
-      readWavDurationSeconds(header, file.size) ?? (await probeMedia(absolutePath)).durationSeconds;
-    return audioEncoderTokens(duration, factors);
+
+  const withMediaResult = await countChatInputTokens({
+    port: factors.port,
+    messages: [{ role: "user", content: [...mediaParts, placeholderText] }],
+    chatTemplateKwargs: factors.chatTemplateKwargs,
+    timeoutMs: MEDIA_INPUT_TOKENS_TIMEOUT_MS,
+    abortSignal,
+  });
+  if (!withMediaResult.supported) {
+    return legacyFallbackMediaBudget(attachment, factors);
   }
-  const probed = await probeMedia(absolutePath);
-  if (probed.width <= 0 || probed.height <= 0) {
-    throw new MediaBudgetError(`Could not read video frame size for ${attachment.fileName}.`);
-  }
-  if (!prefersNativeInputVideo()) {
-    const scaledWidth = Math.min(1280, probed.width);
-    const scaledHeight =
-      probed.width > 1280
-        ? Math.max(2, Math.round((probed.height * 1280) / probed.width / 2) * 2)
-        : probed.height;
-    const safeDuration =
-      Number.isFinite(probed.durationSeconds) && probed.durationSeconds > 0
-        ? probed.durationSeconds
-        : 0;
-    const sampledFrames =
-      safeDuration > 0 ? Math.min(MAX_VIDEO_FRAMES, Math.max(1, Math.round(safeDuration))) : 0;
-    return sampledFrames * dynamicResolutionImageTokens(scaledWidth, scaledHeight, factors);
-  }
-  return videoEncoderTokens(
-    probed.durationSeconds,
-    probed.width,
-    probed.height,
-    probed.audioDurationSeconds,
-    factors,
-  );
+  return Math.max(0, withMediaResult.tokens - baseline);
 }
 
 /**
- * Reads a stored budget when the projector and sampling values are unchanged.
+ * Reads a stored budget when the model, projector, and media flags are unchanged.
  *
  * @param attachmentId - Attachment row id.
  * @param cacheKey - Key from {@link virBudgetCacheKey}.
@@ -886,10 +409,10 @@ function readCachedVirBudget(attachmentId: string, cacheKey: string): number | n
 }
 
 /**
- * Writes a budget and the cache key onto the attachment row when the row exists.
+ * Writes a measured budget and cache key onto the attachment row when the row exists.
  *
  * @param attachmentId - Attachment row id.
- * @param budget - Integer encoder token count.
+ * @param budget - Exact integer token delta.
  * @param cacheKey - Key that produced `budget`.
  * @returns No return value.
  */
@@ -907,22 +430,26 @@ function writeVirBudget(attachmentId: string, budget: number, cacheKey: string):
 }
 
 /**
- * Assigns `virBudget` on every image, audio, and video attachment that will be sent.
+ * Assigns exact `virBudget` token counts on every outgoing image, audio, and video attachment.
  *
- * Unchanged projector path, projector mtime, image bounds, and video rate reuse
- * the stored integer. Any change recomputes and overwrites it.
+ * Unsent attachments are zeroed so stale budgets never inflate prompt counts. Cached rows
+ * whose {@link virBudgetCacheKey} matches are reused immediately; uncached attachments are
+ * measured once via llama-server's `/v1/chat/completions/input_tokens` and persisted.
  *
- * @param messages - Transcript that is about to be serialized once.
- * @param factors - Running model and projector values.
+ * @param messages - Transcript that is about to be serialized.
+ * @param factors - Running model, projector, and sampling configuration.
+ * @param abortSignal - Optional cancellation signal checked before each measurement.
  * @returns No return value.
  */
 export async function assignOutgoingVirBudgets(
   messages: readonly ChatMessage[],
   factors: MediaBudgetFactors,
+  abortSignal?: AbortSignal,
 ): Promise<void> {
   const cacheKey = virBudgetCacheKey(factors);
   for (const message of messages) {
     for (const attachment of message.attachments ?? []) {
+      if (abortSignal?.aborted) return;
       if (!attachmentWillBeSent(attachment, factors)) {
         attachment.virBudget = 0;
         continue;
@@ -932,7 +459,7 @@ export async function assignOutgoingVirBudgets(
         attachment.virBudget = cached;
         continue;
       }
-      const budget = await measureAttachmentBudget(attachment, factors);
+      const budget = await measureAttachmentBudget(attachment, factors, abortSignal);
       attachment.virBudget = budget;
       writeVirBudget(attachment.id, budget, cacheKey);
     }
@@ -940,7 +467,7 @@ export async function assignOutgoingVirBudgets(
 }
 
 /**
- * Sums stored encoder tokens for one outgoing message.
+ * Sums stored media token deltas for one outgoing message.
  *
  * @param message - Message whose sent attachments already have `virBudget`.
  * @returns Non-negative integer.

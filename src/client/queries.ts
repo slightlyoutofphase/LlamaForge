@@ -108,18 +108,6 @@ export function useUpdateMessage() {
 }
 
 /**
- * Hook to delete a specific message and all subsequent messages in a chat.
- *
- * @returns A mutation object for deleting a message.
- */
-export function useDeleteMessage() {
-  return useMutation({
-    mutationFn: ({ chatId, messageId }: { chatId: string; messageId: string }) =>
-      api.deleteMessage(chatId, messageId),
-  });
-}
-
-/**
  * Hook to delete a chat session and its associated data.
  *
  * @returns A mutation object for deleting a chat.
@@ -381,16 +369,5 @@ export function useUpdateSettings() {
   return useMutation({
     mutationFn: api.updateSettings,
     onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.settings() }),
-  });
-}
-
-/**
- * Hook to trigger hardware optimisation logic (VRAM splitting calculation).
- *
- * @returns A mutation object for the optimisation call.
- */
-export function useOptimizeHardware() {
-  return useMutation({
-    mutationFn: (modelPath: string) => api.optimizeHardware(modelPath),
   });
 }

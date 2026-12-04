@@ -5,7 +5,7 @@
  */
 
 import { buildMessageMetrics, readPromptCacheCounts } from "../../shared/generationMetrics";
-import type { ChatMessage, WsFrame, WsTokenFrame } from "../../shared/types";
+import type { ChatMessage, LlamaServerStatus, WsFrame, WsTokenFrame } from "../../shared/types";
 import type { AppState, GenerationStats, StoreGet, StoreSet } from "./types";
 
 /** Maximum number of UI console log entries kept in memory. */
@@ -73,6 +73,12 @@ export function compactTokenFrame(existing: WsTokenFrame, incoming: WsTokenFrame
         : undefined,
     contentOffset: hasExistingContent ? existing.contentOffset : incoming.contentOffset,
     thinkingOffset: hasExistingThinking ? existing.thinkingOffset : incoming.thinkingOffset,
+    ...(incoming.predictedTokens !== undefined || existing.predictedTokens !== undefined
+      ? { predictedTokens: incoming.predictedTokens ?? existing.predictedTokens }
+      : {}),
+    ...(incoming.tokensPerSecond !== undefined || existing.tokensPerSecond !== undefined
+      ? { tokensPerSecond: incoming.tokensPerSecond ?? existing.tokensPerSecond }
+      : {}),
   };
 }
 
@@ -190,6 +196,12 @@ export interface StoreRuntime {
   pendingContextUsageChatId: string | null | undefined;
   /** In-flight coalesced context-usage refresh, shared by callers in the same turn. */
   pendingContextUsage: Promise<void> | null;
+  /** Monotonic request counter guarding `/api/server/status` responses against stale overwrites. */
+  activeServerStatusRequestId: number;
+  /** Expected server status for the currently coalesced `/api/server/status` refresh. */
+  pendingServerStatusHint: LlamaServerStatus | null;
+  /** In-flight coalesced `/api/server/status` refresh promise. */
+  pendingServerStatus: Promise<void> | null;
   /** Queued UI log lines awaiting animation-frame batch flush. */
   queuedLogLines: string[];
   /** Animation-frame handle for log batching. */
@@ -279,6 +291,9 @@ export function createStoreRuntime(): StoreRuntime {
     olderPageInFlight: false,
     pendingContextUsageChatId: undefined,
     pendingContextUsage: null,
+    activeServerStatusRequestId: 0,
+    pendingServerStatusHint: null,
+    pendingServerStatus: null,
     queuedLogLines: [],
     liveLogFrameHandle: null,
     queuedLiveTokenFrames: [],
@@ -307,7 +322,10 @@ export function createStoreRuntime(): StoreRuntime {
     shouldDropLiveFrame(frame: WsFrame) {
       if (!runtime.inboundGenerationSuppressed()) return false;
       return (
-        frame.type === "token" || frame.type === "tool_call" || frame.type === "tool_approval_state"
+        frame.type === "token" ||
+        frame.type === "prompt_progress" ||
+        frame.type === "tool_call" ||
+        frame.type === "tool_approval_state"
       );
     },
 
@@ -329,6 +347,14 @@ export function createStoreRuntime(): StoreRuntime {
         const last = queued[queued.length - 1];
         if (last?.type === "token" && last.messageId === frame.messageId) {
           queued[queued.length - 1] = compactTokenFrame(last, frame);
+          runtime.pendingChatFrames.set(frame.chatId, queued);
+          return;
+        }
+      }
+      if (frame.type === "prompt_progress") {
+        const last = queued[queued.length - 1];
+        if (last?.type === "prompt_progress" && last.messageId === frame.messageId) {
+          queued[queued.length - 1] = frame;
           runtime.pendingChatFrames.set(frame.chatId, queued);
           return;
         }
@@ -415,14 +441,24 @@ export function createStoreRuntime(): StoreRuntime {
       }
       const thinkingDurationMs =
         frame.thinkingDurationMs ?? state.generationStats?.thinkingDurationMs;
+      const totalPredicted =
+        typeof frame.predictedTokens === "number"
+          ? frame.predictedTokens
+          : state.generationStats?.totalPredicted;
+      const tokensPerSecond =
+        typeof frame.tokensPerSecond === "number"
+          ? frame.tokensPerSecond
+          : state.generationStats?.tokensPerSecond;
       const stats: GenerationStats = {
         tokensCached: frame.tokensCached ?? state.generationStats?.tokensCached ?? 0,
-        ...(state.generationStats?.totalPredicted !== undefined
-          ? { totalPredicted: state.generationStats.totalPredicted }
-          : {}),
-        tokensEvaluated: state.generationStats?.tokensEvaluated ?? 0,
+        ...(totalPredicted !== undefined ? { totalPredicted } : {}),
+        tokensEvaluated:
+          typeof frame.promptTokens === "number" && frame.promptTokens > 0
+            ? frame.promptTokens
+            : (state.generationStats?.tokensEvaluated ?? 0),
         promptTokens: frame.promptTokens ?? state.generationStats?.promptTokens ?? 0,
         contextSize: frame.contextSize ?? state.generationStats?.contextSize ?? 0,
+        ...(tokensPerSecond !== undefined ? { tokensPerSecond } : {}),
         stopReason: state.generationStats?.stopReason,
         ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
       };
@@ -547,6 +583,20 @@ export function createStoreRuntime(): StoreRuntime {
             addedMessages += 1;
           }
         }
+        if (frame.type === "prompt_progress") {
+          sawTokens = true;
+          sawStop = false;
+          waitingForToolApproval = false;
+          pendingToolCallId = null;
+          generationStats = {
+            tokensCached: frame.cache,
+            tokensEvaluated: frame.total,
+            promptTokens: frame.total,
+            promptProgressProcessed: frame.processed,
+            promptProgressTotal: frame.total,
+            contextSize: frame.contextSize ?? generationStats?.contextSize ?? 0,
+          };
+        }
         if (frame.type === "token") {
           sawTokens = true;
           sawStop = false;
@@ -596,14 +646,24 @@ export function createStoreRuntime(): StoreRuntime {
 
           const thinkingDurationMs: number | undefined =
             frame.thinkingDurationMs ?? generationStats?.thinkingDurationMs;
+          const totalPredicted: number | undefined =
+            typeof frame.predictedTokens === "number"
+              ? frame.predictedTokens
+              : generationStats?.totalPredicted;
+          const tokensPerSecond: number | undefined =
+            typeof frame.tokensPerSecond === "number"
+              ? frame.tokensPerSecond
+              : generationStats?.tokensPerSecond;
           generationStats = {
             tokensCached: frame.tokensCached ?? generationStats?.tokensCached ?? 0,
-            ...(generationStats?.totalPredicted !== undefined
-              ? { totalPredicted: generationStats.totalPredicted }
-              : {}),
-            tokensEvaluated: generationStats?.tokensEvaluated ?? 0,
+            ...(totalPredicted !== undefined ? { totalPredicted } : {}),
+            tokensEvaluated:
+              typeof frame.promptTokens === "number" && frame.promptTokens > 0
+                ? frame.promptTokens
+                : (generationStats?.tokensEvaluated ?? 0),
             promptTokens: frame.promptTokens ?? generationStats?.promptTokens ?? 0,
             contextSize: frame.contextSize ?? generationStats?.contextSize ?? 0,
+            ...(tokensPerSecond !== undefined ? { tokensPerSecond } : {}),
             ...(generationStats?.stopReason !== undefined
               ? { stopReason: generationStats.stopReason }
               : {}),

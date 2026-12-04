@@ -72,9 +72,6 @@ export function createServerLifecycleSlice(
   return (set, get) => ({
     hardware: null,
     serverStatus: "idle",
-    loadProgress: 0,
-    loadProgressPhase: null,
-    loadProgressDetail: null,
     models: [],
     loadedModel: null,
     loadedConfig: null,
@@ -162,88 +159,113 @@ export function createServerLifecycleSlice(
 
     fetchServerStatus: async (options?: FetchServerStatusOptions) => {
       const preserveError = options?.preserveError === true;
-      try {
-        const res = await fetch("/api/server/status");
-        if (res.ok) {
-          const data = await res.json();
-          const modelPath = data.config?.modelPath;
-          if (data.status === "idle") {
-            const live = get();
-            if (live.isGenerating || live.isWaitingForToolApproval || live.currentGenerationId) {
-              runtime.suppressInboundGeneration();
-            }
-          }
-          set((state) => {
-            let loadedModel: ModelEntry | null = null;
-            if (modelPath) {
-              loadedModel =
-                state.models.find((m) => modelPathsMatch(m.primaryPath, modelPath)) || null;
-              if (!loadedModel) {
-                const fileName = modelPath.split(/[/\\]/).pop() || "unknown.gguf";
-                loadedModel = {
-                  publisher: "unknown",
-                  modelName: fileName,
-                  primaryPath: modelPath,
-                  metadata: {
-                    architecture: "unknown",
-                    name: fileName,
-                    fileSizeBytes: 0,
-                    hasVisionEncoder: false,
-                    hasAudioEncoder: false,
-                    hasToolCalling: false,
-                    isDraftModel: false,
-                    contextLength: undefined,
-                    embeddingLength: undefined,
-                    attentionHeadCount: undefined,
-                    attentionHeadCountKv: undefined,
-                    blockCount: undefined,
-                    feedForwardLength: undefined,
-                    quantType: undefined,
-                    defaultTemperature: undefined,
-                    defaultTopK: undefined,
-                    defaultTopP: undefined,
-                    defaultMinP: undefined,
-                    defaultRepeatPenalty: undefined,
-                    chatTemplate: undefined,
-                  },
-                };
+      const statusHint = get().serverStatus;
+      if (runtime.pendingServerStatus && runtime.pendingServerStatusHint === statusHint) {
+        const joinedRequestId = runtime.activeServerStatusRequestId;
+        await runtime.pendingServerStatus;
+        if (!preserveError && runtime.activeServerStatusRequestId === joinedRequestId) {
+          set({ errorMessage: null });
+        }
+        return;
+      }
+
+      const requestId = ++runtime.activeServerStatusRequestId;
+      const runPromise = (async () => {
+        try {
+          const res = await fetch("/api/server/status");
+          if (requestId !== runtime.activeServerStatusRequestId) return;
+          if (res.ok) {
+            const data = await res.json();
+            if (requestId !== runtime.activeServerStatusRequestId) return;
+            const modelPath = data.config?.modelPath;
+            if (data.status === "idle") {
+              const live = get();
+              if (live.isGenerating || live.isWaitingForToolApproval || live.currentGenerationId) {
+                runtime.suppressInboundGeneration();
               }
             }
-            return {
-              serverStatus: data.status,
-              loadedModel,
-              loadedConfig: data.config ?? null,
-              ...(preserveError ? {} : { errorMessage: null }),
-              ...(data.status === "idle"
-                ? {
-                    isGenerating: false,
-                    isWaitingForToolApproval: false,
-                    pendingToolCallId: null,
-                    currentGenerationId: null,
-                  }
-                : {}),
-            };
-          });
-          void get().refreshContextUsage();
-          if (data.status !== "loading") {
-            void get().refreshProcessUsage();
+            set((state) => {
+              let loadedModel: ModelEntry | null = null;
+              if (modelPath) {
+                loadedModel =
+                  state.models.find((m) => modelPathsMatch(m.primaryPath, modelPath)) || null;
+                if (!loadedModel) {
+                  const fileName = modelPath.split(/[/\\]/).pop() || "unknown.gguf";
+                  loadedModel = {
+                    publisher: "unknown",
+                    modelName: fileName,
+                    primaryPath: modelPath,
+                    metadata: {
+                      architecture: "unknown",
+                      name: fileName,
+                      fileSizeBytes: 0,
+                      hasVisionEncoder: false,
+                      hasAudioEncoder: false,
+                      hasToolCalling: false,
+                      isDraftModel: false,
+                      contextLength: undefined,
+                      embeddingLength: undefined,
+                      attentionHeadCount: undefined,
+                      attentionHeadCountKv: undefined,
+                      blockCount: undefined,
+                      feedForwardLength: undefined,
+                      quantType: undefined,
+                      defaultTemperature: undefined,
+                      defaultTopK: undefined,
+                      defaultTopP: undefined,
+                      defaultMinP: undefined,
+                      defaultRepeatPenalty: undefined,
+                      chatTemplate: undefined,
+                    },
+                  };
+                }
+              }
+              return {
+                serverStatus: data.status,
+                loadedModel,
+                loadedConfig: data.config ?? null,
+                ...(preserveError ? {} : { errorMessage: null }),
+                ...(data.status === "idle"
+                  ? {
+                      isGenerating: false,
+                      isWaitingForToolApproval: false,
+                      pendingToolCallId: null,
+                      currentGenerationId: null,
+                    }
+                  : {}),
+              };
+            });
+            void get().refreshContextUsage();
+            if (data.status !== "loading") {
+              void get().refreshProcessUsage();
+            }
+          } else if (get().serverStatus !== "idle") {
+            const errorBody = await res.text().catch(() => "");
+            get().addNotification(
+              `Failed to fetch server status: ${res.status}${errorBody ? `: ${errorBody}` : ""}`,
+              "error",
+            );
           }
-        } else if (get().serverStatus !== "idle") {
-          const errorBody = await res.text().catch(() => "");
-          get().addNotification(
-            `Failed to fetch server status: ${res.status}${errorBody ? `: ${errorBody}` : ""}`,
-            "error",
-          );
+        } catch (e: unknown) {
+          if (requestId !== runtime.activeServerStatusRequestId) return;
+          if (get().serverStatus !== "idle") {
+            logError("Status fetch failed", e);
+            get().addNotification(
+              e instanceof Error ? e.message : "Server status unavailable.",
+              "error",
+            );
+          }
+        } finally {
+          if (runtime.activeServerStatusRequestId === requestId) {
+            runtime.pendingServerStatus = null;
+            runtime.pendingServerStatusHint = null;
+          }
         }
-      } catch (e: unknown) {
-        if (get().serverStatus !== "idle") {
-          logError("Status fetch failed", e);
-          get().addNotification(
-            e instanceof Error ? e.message : "Server status unavailable.",
-            "error",
-          );
-        }
-      }
+      })();
+
+      runtime.pendingServerStatus = runPromise;
+      runtime.pendingServerStatusHint = statusHint;
+      await runPromise;
     },
 
     refreshProcessUsage: async () => {
@@ -276,9 +298,6 @@ export function createServerLifecycleSlice(
       }
       set({
         serverStatus: "loading",
-        loadProgress: 0,
-        loadProgressPhase: "spawning",
-        loadProgressDetail: "Starting model load sequence…",
       });
       try {
         const res = await fetch("/api/server/load", {
@@ -296,9 +315,6 @@ export function createServerLifecycleSlice(
               serverStatus: "idle",
               loadedModel: null,
               loadedConfig: null,
-              loadProgress: 0,
-              loadProgressPhase: null,
-              loadProgressDetail: null,
               errorMessage: null,
               errorActionLabel: null,
               errorAction: null,
@@ -324,9 +340,6 @@ export function createServerLifecycleSlice(
             serverStatus: "idle",
             loadedModel: null,
             loadedConfig: null,
-            loadProgress: 0,
-            loadProgressPhase: null,
-            loadProgressDetail: null,
           });
           get().setError(errorMessage, action ? "Settings" : null, action);
           restoreGenerationFence();
@@ -335,7 +348,12 @@ export function createServerLifecycleSlice(
           }
           return false;
         }
-        set({ errorMessage: null, errorActionLabel: null, errorAction: null });
+        set({
+          serverStatus: "running",
+          errorMessage: null,
+          errorActionLabel: null,
+          errorAction: null,
+        });
         runtime.releaseInboundGeneration();
         await get().fetchServerStatus();
         return true;
@@ -348,7 +366,12 @@ export function createServerLifecycleSlice(
           return false;
         }
         if (recovered) {
-          set({ errorMessage: null, errorActionLabel: null, errorAction: null });
+          set({
+            serverStatus: "running",
+            errorMessage: null,
+            errorActionLabel: null,
+            errorAction: null,
+          });
           runtime.releaseInboundGeneration();
           await get().fetchServerStatus();
           return true;
@@ -357,9 +380,6 @@ export function createServerLifecycleSlice(
           serverStatus: "idle",
           loadedModel: null,
           loadedConfig: null,
-          loadProgress: 0,
-          loadProgressPhase: null,
-          loadProgressDetail: null,
           errorMessage: e instanceof Error ? e.message : "Model load failed.",
         });
         restoreGenerationFence();
@@ -394,9 +414,6 @@ export function createServerLifecycleSlice(
             serverStatus: "idle",
             loadedConfig: null,
             loadedModel: null,
-            loadProgress: 0,
-            loadProgressPhase: null,
-            loadProgressDetail: null,
             errorMessage: null,
             isGenerating: false,
             isWaitingForToolApproval: false,

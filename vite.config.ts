@@ -32,9 +32,6 @@ export default defineConfig(({ mode }) => {
     ) {
       return "markdown";
     }
-    if (id.includes("pdfjs-dist")) {
-      return "pdfjs";
-    }
     if (id.includes("@tanstack")) {
       return "tanstack";
     }

@@ -765,4 +765,254 @@ describe("ChatSidebar Component", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("disables Generate title when no model is running or generation is active", () => {
+    mock.module("../../src/client/queries", () => ({
+      useInfiniteChats: () => ({
+        data: { pages: [[{ id: "chat-1", name: "First Chat", createdAt: 1000 }]] },
+        isLoading: false,
+        fetchNextPage: mock(),
+        hasNextPage: false,
+        isFetchingNextPage: false,
+      }),
+      useCreateChat: () => ({ mutate: mock(), isPending: false }),
+      useDeleteChat: () => ({ mutate: mock(), isPending: false }),
+      useUpdateChat: () => ({ mutate: mock(), isPending: false }),
+    }));
+
+    try {
+      useAppStore.setState({
+        serverStatus: "idle",
+        isGenerating: false,
+        isWaitingForToolApproval: false,
+      });
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <ChatSidebar />
+        </QueryClientProvider>,
+      );
+
+      const idleButton = screen.getByRole("button", {
+        name: "Generate title",
+      }) as HTMLButtonElement;
+      expect(idleButton.disabled).toBe(true);
+      expect(idleButton.title).toBe("Load a model to generate a title");
+
+      useAppStore.setState({
+        serverStatus: "running",
+        isGenerating: true,
+        isWaitingForToolApproval: false,
+      });
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <ChatSidebar />
+        </QueryClientProvider>,
+      );
+
+      const busyButton = screen.getByRole("button", {
+        name: "Generate title",
+      }) as HTMLButtonElement;
+      expect(busyButton.disabled).toBe(true);
+      expect(busyButton.title).toBe("Wait for generation to finish");
+
+      useAppStore.setState({
+        serverStatus: "running",
+        isGenerating: false,
+        isWaitingForToolApproval: true,
+      });
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <ChatSidebar />
+        </QueryClientProvider>,
+      );
+
+      const approvalButton = screen.getByRole("button", {
+        name: "Generate title",
+      }) as HTMLButtonElement;
+      expect(approvalButton.disabled).toBe(true);
+      expect(approvalButton.title).toBe("Wait for generation to finish");
+    } finally {
+      useAppStore.setState({
+        serverStatus: "idle",
+        isGenerating: false,
+        isWaitingForToolApproval: false,
+      });
+    }
+  });
+
+  it("triggers manual autoname once per click, locks all rows while pending, patches active metadata, and refreshes chats", async () => {
+    const linkClickSpy = mock();
+    sidebarLinkFallbackClick = linkClickSpy;
+    mock.module("@tanstack/react-router", () => ({
+      useParams: () => ({ chatId: "chat-1" }),
+      useNavigate: () => mock(),
+      Link: SidebarLink,
+      useRouter: () => ({ buildLocation: () => ({}) }),
+    }));
+    mock.module("../../src/client/queries", () => ({
+      useInfiniteChats: () => ({
+        data: {
+          pages: [
+            [
+              { id: "chat-1", name: "First Chat", createdAt: 2000 },
+              { id: "chat-2", name: "Second Chat", createdAt: 1000 },
+            ],
+          ],
+        },
+        isLoading: false,
+        fetchNextPage: mock(),
+        hasNextPage: false,
+        isFetchingNextPage: false,
+      }),
+      useCreateChat: () => ({ mutate: mock(), isPending: false }),
+      useDeleteChat: () => ({ mutate: mock(), isPending: false }),
+      useUpdateChat: () => ({ mutate: mock(), isPending: false }),
+    }));
+
+    const localQueryClient = new QueryClient();
+    const invalidateSpy = mock(localQueryClient.invalidateQueries.bind(localQueryClient));
+    localQueryClient.invalidateQueries = invalidateSpy;
+
+    let resolveFetch!: (response: Response) => void;
+    const fetchSpy = mock(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    useAppStore.setState({
+      serverStatus: "running",
+      isGenerating: false,
+      isWaitingForToolApproval: false,
+      currentChatId: "chat-1",
+      currentChatMetadata: {
+        name: "First Chat",
+      },
+      notifications: [],
+    });
+
+    try {
+      render(
+        <QueryClientProvider client={localQueryClient}>
+          <ChatSidebar />
+        </QueryClientProvider>,
+      );
+
+      const buttons = screen.getAllByRole("button", {
+        name: "Generate title",
+      }) as HTMLButtonElement[];
+      expect(buttons).toHaveLength(2);
+      expect(buttons[0]?.disabled).toBe(false);
+
+      fireEvent.click(buttons[0] as HTMLButtonElement);
+      fireEvent.click(buttons[0] as HTMLButtonElement);
+      expect(linkClickSpy).not.toHaveBeenCalled();
+
+      await waitFor(() => {
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(buttons[0]?.disabled).toBe(true);
+        expect(buttons[0]?.title).toBe("Generating title...");
+        expect(buttons[1]?.disabled).toBe(true);
+        expect(buttons[1]?.title).toBe("Wait for title generation to finish");
+        expect(buttons[0]?.parentElement?.className).toContain("opacity-100");
+      });
+
+      const [reqUrl, reqInit] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+      expect(reqUrl).toBe("/api/autoname");
+      expect(reqInit.method).toBe("POST");
+      expect(JSON.parse(String(reqInit.body))).toEqual({ chatId: "chat-1" });
+
+      resolveFetch(
+        new Response(JSON.stringify({ success: true, name: "Refined Title" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+
+      await waitFor(() => {
+        expect(useAppStore.getState().currentChatMetadata?.name).toBe("Refined Title");
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["chats"] });
+        expect(buttons[0]?.disabled).toBe(false);
+        expect(buttons[0]?.title).toBe("Generate title");
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+      useAppStore.setState({
+        serverStatus: "idle",
+        isGenerating: false,
+        isWaitingForToolApproval: false,
+        currentChatId: null,
+        currentChatMetadata: null,
+        notifications: [],
+      });
+    }
+  });
+
+  it("shows an error notification and re-enables the button when manual autoname fails", async () => {
+    mock.module("../../src/client/queries", () => ({
+      useInfiniteChats: () => ({
+        data: { pages: [[{ id: "chat-1", name: "First Chat", createdAt: 1000 }]] },
+        isLoading: false,
+        fetchNextPage: mock(),
+        hasNextPage: false,
+        isFetchingNextPage: false,
+      }),
+      useCreateChat: () => ({ mutate: mock(), isPending: false }),
+      useDeleteChat: () => ({ mutate: mock(), isPending: false }),
+      useUpdateChat: () => ({ mutate: mock(), isPending: false }),
+    }));
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mock(
+      async () =>
+        new Response(
+          JSON.stringify({
+            error: "Send a message and receive a reply before generating a title.",
+          }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        ),
+    ) as unknown as typeof fetch;
+
+    useAppStore.setState({
+      serverStatus: "running",
+      isGenerating: false,
+      isWaitingForToolApproval: false,
+      notifications: [],
+    });
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <ChatSidebar />
+        </QueryClientProvider>,
+      );
+
+      const button = screen.getByRole("button", { name: "Generate title" }) as HTMLButtonElement;
+      fireEvent.click(button);
+
+      await waitFor(() => {
+        expect(
+          useAppStore
+            .getState()
+            .notifications.some((note) =>
+              note.message.includes(
+                "Send a message and receive a reply before generating a title.",
+              ),
+            ),
+        ).toBe(true);
+        expect(button.disabled).toBe(false);
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+      useAppStore.setState({
+        serverStatus: "idle",
+        isGenerating: false,
+        isWaitingForToolApproval: false,
+        notifications: [],
+      });
+    }
+  });
 });

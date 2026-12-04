@@ -189,7 +189,6 @@ export default function App() {
     };
     const handleChatsInvalidate = () => {
       queryClient.invalidateQueries({ queryKey: ["chats"] });
-      void refreshContextUsage();
     };
     window.addEventListener("llamaforge:presets-invalidate", handlePresetsInvalidate);
     window.addEventListener("llamaforge:chats-invalidate", handleChatsInvalidate);
