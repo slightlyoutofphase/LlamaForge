@@ -102,8 +102,12 @@ export function resolveChatTemplateForCapabilities(options: {
     ? matching.find((preset) => preset.id === options.loadedPresetId)
     : undefined;
 
-  if (typeof byId?.chatTemplateOverride === "string" && byId.chatTemplateOverride.trim()) {
-    return { template: byId.chatTemplateOverride, provenance: "override" };
+  if (byId) {
+    if (typeof byId.chatTemplateOverride === "string" && byId.chatTemplateOverride.trim()) {
+      return { template: byId.chatTemplateOverride, provenance: "override" };
+    }
+    const gguf = options.ggufTemplate?.trim();
+    return gguf ? { template: gguf, provenance: "gguf" } : null;
   }
 
   const withPreserveThinking = matching.find(

@@ -38,6 +38,18 @@ const MISSED_PINGS_TO_CLOSE = 2;
 const MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024;
 let pingInterval: ReturnType<typeof setInterval> | null = null;
 let lastHeartbeatTickAt = 0;
+let deadSocketDropHandler: (() => void) | null = null;
+
+/**
+ * Registers a synchronous callback invoked when {@link dropSocket} fails to
+ * close an already-dead socket and Bun's `websocket.close` handler will not fire.
+ *
+ * @param handler - Callback that handles post-close cleanup (e.g. aborting generations).
+ * @returns No return value.
+ */
+export function setDeadSocketDropHandler(handler: (() => void) | null): void {
+  deadSocketDropHandler = handler;
+}
 
 /**
  * Notes that a browser socket is still receiving and answering.
@@ -93,7 +105,15 @@ function dropSocket(ws: ServerWebSocket<unknown>, reason: string): void {
   try {
     ws.close(1001, reason);
   } catch {
-    // Connection already dead
+    // Connection already dead — Bun will not invoke the websocket.close callback,
+    // so run the empty-client handler directly to abort orphaned generations.
+    if (deadSocketDropHandler) {
+      deadSocketDropHandler();
+    } else {
+      void import("./wsControl")
+        .then(({ handleClientSocketClosed }) => handleClientSocketClosed())
+        .catch(() => {});
+    }
   }
 }
 
@@ -127,8 +147,8 @@ function startHeartbeat(): void {
       }
       health.missedPings += 1;
       if (health.missedPings >= MISSED_PINGS_TO_CLOSE) {
-        logWarn("[wsHub] Closing stale WebSocket (no pong received)");
         dropSocket(ws, "Heartbeat timeout");
+        logWarn("[wsHub] Closing stale WebSocket (no pong received)");
         continue;
       }
       probeSocket(ws, now);
@@ -258,8 +278,8 @@ function sendPayload(ws: ServerWebSocket<unknown>, data: string): boolean {
     if (typeof result === "number" && result < 0) {
       const buffered = typeof ws.getBufferedAmount === "function" ? ws.getBufferedAmount() : 0;
       if (buffered > MAX_WS_BUFFERED_BYTES) {
-        logWarn("[wsHub] Dropping wedged WebSocket exceeding buffered byte limit", { buffered });
         dropSocket(ws, "Backpressure limit exceeded");
+        logWarn("[wsHub] Dropping wedged WebSocket exceeding buffered byte limit", { buffered });
         return false;
       }
       // The browser is momentarily behind (a large render, an open menu, a token flood).

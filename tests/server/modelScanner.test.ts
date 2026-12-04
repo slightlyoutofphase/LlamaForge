@@ -530,4 +530,16 @@ describe("modelScanner", () => {
     expect(qwen?.mmProjPath).toContain("mmproj-qwen-vl-7b-f16.gguf");
     expect(qwen?.draftModelPath).toContain("qwen-vl-7b-draft-q4.gguf");
   });
+
+  it("ignores pathological split shard counts above the 256-shard safety cap", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "llamaforge-shard-cap-"));
+    try {
+      await Bun.write(path.join(root, "huge-00001-of-99999.gguf"), "mock");
+      const entries = await scanModels(root);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]?.primaryPath).toContain("huge-00001-of-99999.gguf");
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 });

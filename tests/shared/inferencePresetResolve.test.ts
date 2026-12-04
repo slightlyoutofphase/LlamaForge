@@ -104,4 +104,21 @@ describe("resolveInferencePreset", () => {
       ),
     ).toBeUndefined();
   });
+
+  it("ignores model-bound presets when modelPath is undefined, matching inferencePresetsForModel", () => {
+    expect(resolveInferencePreset(presets, { modelPath: undefined })?.id).toBe("first");
+    expect(
+      resolveInferencePreset(
+        [
+          {
+            id: "qwen-default",
+            name: "Default Qwen",
+            sourceModelPath: "/models/qwen.gguf",
+            isDefault: true,
+          },
+        ],
+        { modelPath: undefined },
+      ),
+    ).toBeUndefined();
+  });
 });

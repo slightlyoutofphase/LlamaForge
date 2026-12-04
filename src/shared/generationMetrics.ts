@@ -50,9 +50,11 @@ export function readPromptCacheCounts(timings: LlamaTimings): PromptCacheCounts 
       evaluatedPromptTokens: cacheN + promptN,
     };
   }
+  const cached = finiteNonNegative(timings.tokens_cached) ?? 0;
+  const evaluated = finiteNonNegative(timings.tokens_evaluated);
   return {
-    cachedPromptTokens: finiteNonNegative(timings.tokens_cached) ?? 0,
-    evaluatedPromptTokens: finiteNonNegative(timings.tokens_evaluated) ?? promptN,
+    cachedPromptTokens: cached,
+    evaluatedPromptTokens: evaluated !== undefined ? Math.max(evaluated, cached) : cached + promptN,
   };
 }
 

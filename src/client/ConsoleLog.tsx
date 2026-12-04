@@ -12,6 +12,39 @@ const LOG_ROW_HEIGHT = 20;
 const LOG_OVERSCAN_ROWS = 12;
 
 /**
+ * Isolated leaf component displaying prompt cache and last-request generation stats.
+ * Kept separate from {@link ConsoleLogPanel} so high-frequency streaming token updates
+ * to `generationStats` never re-render or re-filter the virtualized log viewport.
+ *
+ * @returns Cache statistics strip, or `null` when no prompt cache stats exist.
+ */
+function ConsoleCacheStats() {
+  const promptCacheStats = useAppStore((state) => state.promptCacheStats);
+  const genStats = useAppStore((state) => state.generationStats);
+
+  if (!promptCacheStats) return null;
+
+  return (
+    <div className="flex items-center space-x-4 text-[10px] font-mono text-[var(--color-text-secondary)] border-l border-[var(--color-border)] pl-4 h-5">
+      <div title="Total prompt tokens processed across this session">
+        Prompt tokens processed:{" "}
+        <span className="text-[var(--color-text-primary)]">{promptCacheStats.totalEvaluated}</span>
+      </div>
+      <div title="Total prompt tokens reused from cache across this session">
+        Prompt tokens reused from cache:{" "}
+        <span className="text-[var(--color-success)]">{promptCacheStats.totalCached}</span>
+      </div>
+      {genStats && (
+        <div className="bg-[var(--color-surface-elevated)] px-1 rounded text-[var(--color-accent)]">
+          Last request cache reuse: {genStats.tokensCached}/{genStats.tokensEvaluated || "?"} prompt
+          tokens
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
  * A slide-over panel displaying real-time server logs and generation stats.
  *
  * @returns The rendered React element, or null if not visible.
@@ -33,30 +66,32 @@ export function ConsoleLog() {
 function ConsoleLogPanel() {
   const toggleConsole = useUiStore((state) => state.toggleConsole);
   const logs = useAppStore((state) => state.logs);
+  const logStartSeq = useAppStore((state) => state.logStartSeq);
   const [filter, setFilter] = useState("ALL");
   const [search, setSearch] = useState("");
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const followTailRef = useRef(true);
+  const [isFollowingTail, setIsFollowingTail] = useState(true);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
 
   const deferredLogs = useDeferredValue(logs);
   const deferredSearch = useDeferredValue(search);
 
-  const promptCacheStats = useAppStore((state) => state.promptCacheStats);
-  const genStats = useAppStore((state) => state.generationStats);
-
   const filteredLogs = useMemo(() => {
     const needle = deferredSearch.toLowerCase();
     const levelNeedle = `[${filter.toLowerCase()}]`;
-    return deferredLogs.filter((log) => {
+    const entries: { id: number; text: string }[] = [];
+    for (let index = 0; index < deferredLogs.length; index++) {
+      const log = deferredLogs[index];
       const text = typeof log === "string" ? log : JSON.stringify(log);
       const lower = text.toLowerCase();
-      if (filter !== "ALL" && !lower.includes(levelNeedle)) return false;
-      if (needle && !lower.includes(needle)) return false;
-      return true;
-    });
-  }, [deferredLogs, deferredSearch, filter]);
+      if (filter !== "ALL" && !lower.includes(levelNeedle)) continue;
+      if (needle && !lower.includes(needle)) continue;
+      entries.push({ id: logStartSeq + index, text });
+    }
+    return entries;
+  }, [deferredLogs, deferredSearch, filter, logStartSeq]);
 
   useEffect(() => {
     const viewport = viewportRef.current;
@@ -84,27 +119,36 @@ function ConsoleLogPanel() {
 
   const effectiveViewportHeight = viewportHeight || 320;
   const maxScrollTop = Math.max(0, filteredLogs.length * LOG_ROW_HEIGHT - effectiveViewportHeight);
-  const clampedScrollTop = Math.min(scrollTop, maxScrollTop);
+  const clampedScrollTop =
+    filteredLogs.length === 0
+      ? 0
+      : isFollowingTail
+        ? viewportRef.current
+          ? Math.max(
+              0,
+              Math.min(
+                maxScrollTop,
+                viewportRef.current.scrollHeight -
+                  (viewportRef.current.clientHeight || effectiveViewportHeight),
+              ),
+            )
+          : 0
+        : Math.min(scrollTop, maxScrollTop);
 
-  // Keeps the viewport synced when following tail or when filtering shrinks the list below scrollTop.
+  // Syncs the DOM scroll position directly without triggering synchronous second renders.
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
     if (filteredLogs.length === 0) {
       if (viewport.scrollTop !== 0) viewport.scrollTop = 0;
-      setScrollTop((prev) => (prev === 0 ? prev : 0));
       return;
     }
     if (followTailRef.current) {
       viewport.scrollTop = viewport.scrollHeight;
-      setScrollTop(viewport.scrollTop);
       return;
     }
     if (viewport.scrollTop > maxScrollTop) {
       viewport.scrollTop = maxScrollTop;
-      setScrollTop(maxScrollTop);
-    } else {
-      setScrollTop((prev) => Math.min(prev, maxScrollTop));
     }
   }, [filteredLogs, maxScrollTop]);
 
@@ -147,32 +191,18 @@ function ConsoleLogPanel() {
           />
         </div>
 
-        {promptCacheStats && (
-          <div className="flex items-center space-x-4 text-[10px] font-mono text-[var(--color-text-secondary)] border-l border-[var(--color-border)] pl-4 h-5">
-            <div title="Total prompt tokens processed across this session">
-              Prompt tokens processed:{" "}
-              <span className="text-[var(--color-text-primary)]">
-                {promptCacheStats.totalEvaluated}
-              </span>
-            </div>
-            <div title="Total prompt tokens reused from cache across this session">
-              Prompt tokens reused from cache:{" "}
-              <span className="text-[var(--color-success)]">{promptCacheStats.totalCached}</span>
-            </div>
-            {genStats && (
-              <div className="bg-[var(--color-surface-elevated)] px-1 rounded text-[var(--color-accent)]">
-                Last request cache reuse: {genStats.tokensCached}/{genStats.tokensEvaluated || "?"}{" "}
-                prompt tokens
-              </div>
-            )}
-          </div>
-        )}
+        <ConsoleCacheStats />
 
         <div className="flex items-center space-x-2">
           <button
             type="button"
             className="text-xs text-[var(--color-text-muted)] hover:text-white transition-colors px-2 py-1"
-            onClick={() => useAppStore.setState({ logs: [] })}>
+            onClick={() =>
+              useAppStore.setState((state) => ({
+                logs: [],
+                logStartSeq: state.logStartSeq + state.logs.length,
+              }))
+            }>
             Clear
           </button>
           <button
@@ -189,10 +219,12 @@ function ConsoleLogPanel() {
         ref={viewportRef}
         onScroll={(event) => {
           const viewport = event.currentTarget;
-          setScrollTop(viewport.scrollTop);
           const distanceFromBottom =
             viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
-          followTailRef.current = distanceFromBottom <= 8;
+          const atBottom = distanceFromBottom <= 8;
+          followTailRef.current = atBottom;
+          setIsFollowingTail(atBottom);
+          setScrollTop(viewport.scrollTop);
         }}
         className="flex-1 overflow-y-auto font-mono text-[11px] p-2 text-[var(--color-text-secondary)]">
         {filteredLogs.length === 0 ? (
@@ -201,17 +233,16 @@ function ConsoleLogPanel() {
           </div>
         ) : (
           <div className="relative" style={{ height: `${filteredLogs.length * LOG_ROW_HEIGHT}px` }}>
-            {visibleLogs.map((log, offset) => {
+            {visibleLogs.map((entry, offset) => {
               const rowIndex = startIndex + offset;
-              const logContent = typeof log === "string" ? log : JSON.stringify(log);
               return (
                 <div
-                  key={`${rowIndex}-${logContent.slice(0, 50)}`}
+                  key={entry.id}
                   data-testid="console-log-row"
-                  title={logContent}
+                  title={entry.text}
                   className="absolute left-0 right-0 h-5 px-1 -mx-1 rounded hover:bg-[var(--color-surface)] overflow-hidden text-ellipsis whitespace-nowrap"
                   style={{ top: `${rowIndex * LOG_ROW_HEIGHT}px` }}>
-                  {logContent}
+                  {entry.text}
                 </div>
               );
             })}

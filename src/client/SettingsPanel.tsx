@@ -6,7 +6,7 @@
 import { DEFAULT_APP_SETTINGS } from "@shared/defaults";
 import type { AppSettings } from "@shared/types";
 import { Loader2, RefreshCw, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { NumberDraftInput } from "./components/DraftInputs";
 import { useSettings, useUpdateSettings } from "./queries";
 import { useAppStore } from "./store";
@@ -54,7 +54,7 @@ function changedAutosaveSettings(
  * @returns React functional component.
  */
 export function SettingsPanel() {
-  const { setRightPanelView } = useUiStore();
+  const setRightPanelView = useUiStore((s) => s.setRightPanelView);
   const { data: settings, isLoading } = useSettings();
   const updateMut = useUpdateSettings();
 
@@ -64,22 +64,157 @@ export function SettingsPanel() {
   const lastPersistedStateRef = useRef<Partial<AppSettings> | null>(null);
   const hasHydratedRef = useRef(false);
   const saveTimeoutRef = useRef<number | null>(null);
+  const saveInFlightRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const pendingTasksRef = useRef<
+    Array<{ kind: "autosave" } | { kind: "modelsPath"; afterSave: () => void }>
+  >([]);
+  const [saveErrorMessage, setSaveErrorMessage] = useState<string | null>(null);
   const persistSettingsRef = useRef(updateMut.mutate);
   persistSettingsRef.current = updateMut.mutate;
 
   useEffect(() => {
-    if (!settings || hasHydratedRef.current) return;
-    setLocalState(settings);
-    lastPersistedStateRef.current = settings;
-    hasHydratedRef.current = true;
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  /**
+   * Updates `localState` while synchronously keeping `localStateRef` in sync so
+   * closing the panel immediately after an edit never drops the latest value.
+   *
+   * @param updater - Partial patch or functional updater for local settings state.
+   * @returns No return value.
+   */
+  const updateLocalSettings = (updater: (prev: Partial<AppSettings>) => Partial<AppSettings>) => {
+    const next = updater(localStateRef.current);
+    localStateRef.current = next;
+    setLocalState(next);
+  };
+
+  useEffect(() => {
+    if (!settings) return;
+    if (!hasHydratedRef.current) {
+      localStateRef.current = settings;
+      setLocalState(settings);
+      lastPersistedStateRef.current = settings;
+      hasHydratedRef.current = true;
+      return;
+    }
+    if (
+      !saveInFlightRef.current &&
+      lastPersistedStateRef.current &&
+      Object.keys(changedAutosaveSettings(lastPersistedStateRef.current, localStateRef.current))
+        .length === 0 &&
+      (localStateRef.current.modelsPath ?? "") === (lastPersistedStateRef.current.modelsPath ?? "")
+    ) {
+      localStateRef.current = settings;
+      setLocalState(settings);
+      lastPersistedStateRef.current = settings;
+    }
   }, [settings]);
+
+  /**
+   * Executes queued settings mutations strictly one at a time so rapid edits
+   * never send overlapping out-of-order `PUT /api/settings` requests.
+   *
+   * @returns No return value.
+   */
+  const drainSaveQueue = useCallback(() => {
+    if (saveInFlightRef.current) return;
+    while (pendingTasksRef.current.length > 0) {
+      const task = pendingTasksRef.current.shift();
+      if (!task) continue;
+      if (!hasHydratedRef.current || !lastPersistedStateRef.current) continue;
+
+      if (task.kind === "autosave") {
+        const updates = changedAutosaveSettings(
+          lastPersistedStateRef.current,
+          localStateRef.current,
+        );
+        if (Object.keys(updates).length === 0) continue;
+
+        saveInFlightRef.current = true;
+        persistSettingsRef.current(updates, {
+          onSuccess: () => {
+            lastPersistedStateRef.current = {
+              ...(lastPersistedStateRef.current ?? {}),
+              ...updates,
+            };
+            saveInFlightRef.current = false;
+            if (isMountedRef.current) setSaveErrorMessage(null);
+            // If more autosave edits arrived while this PUT was in flight, send the latest diff next.
+            if (
+              lastPersistedStateRef.current &&
+              Object.keys(
+                changedAutosaveSettings(lastPersistedStateRef.current, localStateRef.current),
+              ).length > 0 &&
+              !pendingTasksRef.current.some((queued) => queued.kind === "autosave")
+            ) {
+              pendingTasksRef.current.unshift({ kind: "autosave" });
+            }
+            drainSaveQueue();
+          },
+          onError: (error: unknown) => {
+            saveInFlightRef.current = false;
+            if (isMountedRef.current) {
+              setSaveErrorMessage(
+                error instanceof Error ? error.message : "Failed to save settings.",
+              );
+            }
+            // Drop any redundant queued autosaves after failure so recovery waits for a user edit or Retry.
+            pendingTasksRef.current = pendingTasksRef.current.filter(
+              (queued) => queued.kind !== "autosave",
+            );
+            drainSaveQueue();
+          },
+        });
+        return;
+      }
+
+      const modelsPath = localStateRef.current.modelsPath ?? "";
+      const previous = lastPersistedStateRef.current;
+      if (previous.modelsPath === modelsPath) {
+        task.afterSave();
+        continue;
+      }
+
+      saveInFlightRef.current = true;
+      persistSettingsRef.current(
+        { modelsPath },
+        {
+          onSuccess: () => {
+            lastPersistedStateRef.current = {
+              ...(lastPersistedStateRef.current ?? previous),
+              modelsPath,
+            };
+            saveInFlightRef.current = false;
+            if (isMountedRef.current) setSaveErrorMessage(null);
+            task.afterSave();
+            drainSaveQueue();
+          },
+          onError: (error: unknown) => {
+            saveInFlightRef.current = false;
+            if (isMountedRef.current) {
+              setSaveErrorMessage(
+                error instanceof Error ? error.message : "Failed to save settings.",
+              );
+            }
+            drainSaveQueue();
+          },
+        },
+      );
+      return;
+    }
+  }, []);
 
   /**
    * Immediately flushes any pending debounced autosave diff against the latest persisted state.
    *
    * @returns No return value.
    */
-  const flushPendingAutosave = () => {
+  const flushPendingAutosave = useCallback(() => {
     if (saveTimeoutRef.current !== null) {
       window.clearTimeout(saveTimeoutRef.current);
       saveTimeoutRef.current = null;
@@ -87,18 +222,15 @@ export function SettingsPanel() {
     if (!hasHydratedRef.current || !lastPersistedStateRef.current) return;
     const updates = changedAutosaveSettings(lastPersistedStateRef.current, localStateRef.current);
     if (Object.keys(updates).length === 0) return;
-    persistSettingsRef.current(updates, {
-      onSuccess: () => {
-        lastPersistedStateRef.current = {
-          ...(lastPersistedStateRef.current ?? {}),
-          ...updates,
-        };
-      },
-    });
-  };
+    if (!pendingTasksRef.current.some((task) => task.kind === "autosave")) {
+      pendingTasksRef.current.push({ kind: "autosave" });
+    }
+    drainSaveQueue();
+  }, [drainSaveQueue]);
 
   /**
    * Writes a committed numeric setting into the panel state that autosave watches.
+   * Updates `localStateRef` synchronously so unmounting right after blur flushes the edit.
    *
    * @param key - Settings field that was committed from a number draft.
    * @param value - Parsed number, or `undefined` when the draft was empty.
@@ -109,7 +241,7 @@ export function SettingsPanel() {
     value: number | undefined,
   ) => {
     if (value === undefined) return;
-    setLocalState((prev) => ({ ...prev, [key]: value }));
+    updateLocalSettings((prev) => ({ ...prev, [key]: value }));
   };
 
   useEffect(() => {
@@ -117,20 +249,15 @@ export function SettingsPanel() {
       return;
     }
 
-    const pendingState = localState;
-    const updates = changedAutosaveSettings(lastPersistedStateRef.current, pendingState);
+    const updates = changedAutosaveSettings(lastPersistedStateRef.current, localState);
     if (Object.keys(updates).length === 0) return;
 
     const timeoutId = window.setTimeout(() => {
       saveTimeoutRef.current = null;
-      persistSettingsRef.current(updates, {
-        onSuccess: () => {
-          lastPersistedStateRef.current = {
-            ...(lastPersistedStateRef.current ?? {}),
-            ...updates,
-          };
-        },
-      });
+      if (!pendingTasksRef.current.some((task) => task.kind === "autosave")) {
+        pendingTasksRef.current.push({ kind: "autosave" });
+      }
+      drainSaveQueue();
     }, 250);
     saveTimeoutRef.current = timeoutId;
 
@@ -140,15 +267,14 @@ export function SettingsPanel() {
         saveTimeoutRef.current = null;
       }
     };
-  }, [localState]);
+  }, [drainSaveQueue, localState]);
 
   // Flush any buffered autosave edits if the user closes the settings panel within 250ms.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: flushPendingAutosave reads refs and must run only on unmount
   useEffect(() => {
     return () => {
       flushPendingAutosave();
     };
-  }, []);
+  }, [flushPendingAutosave]);
 
   /**
    * Writes the models directory when it changed, then runs the follow-up scan.
@@ -157,24 +283,8 @@ export function SettingsPanel() {
    * @returns No return value.
    */
   const saveModelsPath = (afterSave: () => void) => {
-    const modelsPath = localState.modelsPath ?? "";
-    const previous = lastPersistedStateRef.current;
-    if (!previous || previous.modelsPath === modelsPath) {
-      afterSave();
-      return;
-    }
-    persistSettingsRef.current(
-      { modelsPath },
-      {
-        onSuccess: () => {
-          lastPersistedStateRef.current = {
-            ...(lastPersistedStateRef.current ?? previous),
-            modelsPath,
-          };
-          afterSave();
-        },
-      },
-    );
+    pendingTasksRef.current.push({ kind: "modelsPath", afterSave });
+    drainSaveQueue();
   };
 
   if (isLoading) {
@@ -214,7 +324,7 @@ export function SettingsPanel() {
               type="text"
               value={localState.llamaServerPath || ""}
               onChange={(e) =>
-                setLocalState((prev) => ({ ...prev, llamaServerPath: e.target.value }))
+                updateLocalSettings((prev) => ({ ...prev, llamaServerPath: e.target.value }))
               }
               placeholder="/usr/local/bin/llama-server"
               className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-3 py-1.5 text-sm focus:border-[var(--color-accent)] outline-none"
@@ -228,7 +338,9 @@ export function SettingsPanel() {
               id="modelsPath"
               type="text"
               value={localState.modelsPath || ""}
-              onChange={(e) => setLocalState((prev) => ({ ...prev, modelsPath: e.target.value }))}
+              onChange={(e) =>
+                updateLocalSettings((prev) => ({ ...prev, modelsPath: e.target.value }))
+              }
               onBlur={() => {
                 saveModelsPath(() => {
                   void useAppStore.getState().fetchModels();
@@ -260,7 +372,7 @@ export function SettingsPanel() {
                 type="text"
                 value={localState.nvidiaSmiPath || ""}
                 onChange={(e) =>
-                  setLocalState((prev) => ({ ...prev, nvidiaSmiPath: e.target.value }))
+                  updateLocalSettings((prev) => ({ ...prev, nvidiaSmiPath: e.target.value }))
                 }
                 placeholder="nvidia-smi"
                 className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-3 py-1.5 text-sm focus:border-[var(--color-accent)] outline-none"
@@ -275,7 +387,7 @@ export function SettingsPanel() {
                 type="text"
                 value={localState.rocmSmiPath || ""}
                 onChange={(e) =>
-                  setLocalState((prev) => ({ ...prev, rocmSmiPath: e.target.value }))
+                  updateLocalSettings((prev) => ({ ...prev, rocmSmiPath: e.target.value }))
                 }
                 placeholder="rocm-smi"
                 className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-3 py-1.5 text-sm focus:border-[var(--color-accent)] outline-none"
@@ -289,7 +401,9 @@ export function SettingsPanel() {
                 id="sysctlPath"
                 type="text"
                 value={localState.sysctlPath || ""}
-                onChange={(e) => setLocalState((prev) => ({ ...prev, sysctlPath: e.target.value }))}
+                onChange={(e) =>
+                  updateLocalSettings((prev) => ({ ...prev, sysctlPath: e.target.value }))
+                }
                 placeholder="sysctl"
                 className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-3 py-1.5 text-sm focus:border-[var(--color-accent)] outline-none"
               />
@@ -303,7 +417,7 @@ export function SettingsPanel() {
                 type="text"
                 value={localState.systemProfilerPath || ""}
                 onChange={(e) =>
-                  setLocalState((prev) => ({ ...prev, systemProfilerPath: e.target.value }))
+                  updateLocalSettings((prev) => ({ ...prev, systemProfilerPath: e.target.value }))
                 }
                 placeholder="system_profiler"
                 className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-3 py-1.5 text-sm focus:border-[var(--color-accent)] outline-none"
@@ -318,7 +432,7 @@ export function SettingsPanel() {
                 type="text"
                 value={localState.powershellPath || ""}
                 onChange={(e) =>
-                  setLocalState((prev) => ({ ...prev, powershellPath: e.target.value }))
+                  updateLocalSettings((prev) => ({ ...prev, powershellPath: e.target.value }))
                 }
                 placeholder="powershell"
                 className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-3 py-1.5 text-sm focus:border-[var(--color-accent)] outline-none"
@@ -374,7 +488,7 @@ export function SettingsPanel() {
               id="themeSelect"
               value={localState.theme || "system"}
               onChange={(e) =>
-                setLocalState((prev) => ({
+                updateLocalSettings((prev) => ({
                   ...prev,
                   theme: e.target.value as AppSettings["theme"],
                 }))
@@ -394,7 +508,7 @@ export function SettingsPanel() {
               type="checkbox"
               checked={!!localState.autonameEnabled}
               onChange={(e) =>
-                setLocalState((prev) => ({ ...prev, autonameEnabled: e.target.checked }))
+                updateLocalSettings((prev) => ({ ...prev, autonameEnabled: e.target.checked }))
               }
               className="w-4 h-4 accent-[var(--color-accent)]"
             />
@@ -408,7 +522,7 @@ export function SettingsPanel() {
               type="checkbox"
               checked={localState.autoloadLastModel ?? DEFAULT_APP_SETTINGS.autoloadLastModel}
               onChange={(e) =>
-                setLocalState((prev) => ({ ...prev, autoloadLastModel: e.target.checked }))
+                updateLocalSettings((prev) => ({ ...prev, autoloadLastModel: e.target.checked }))
               }
               className="w-4 h-4 accent-[var(--color-accent)]"
             />
@@ -422,7 +536,7 @@ export function SettingsPanel() {
               type="checkbox"
               checked={!!localState.showConsoleOnStartup}
               onChange={(e) =>
-                setLocalState((prev) => ({ ...prev, showConsoleOnStartup: e.target.checked }))
+                updateLocalSettings((prev) => ({ ...prev, showConsoleOnStartup: e.target.checked }))
               }
               className="w-4 h-4 accent-[var(--color-accent)]"
             />
@@ -445,7 +559,7 @@ export function SettingsPanel() {
                   key={color}
                   type="button"
                   aria-label={`Select accent color ${color}`}
-                  onClick={() => setLocalState((prev) => ({ ...prev, accentColor: color }))}
+                  onClick={() => updateLocalSettings((prev) => ({ ...prev, accentColor: color }))}
                   className={`w-6 h-6 rounded-full border-2 transition-transform hover:scale-110 ${localState.accentColor === color ? "border-white scale-110 shadow-sm" : "border-transparent"}`}
                   style={{ backgroundColor: color }}
                 />
@@ -460,7 +574,7 @@ export function SettingsPanel() {
                       : "#7b6ef6"
                   }
                   onChange={(e) =>
-                    setLocalState((prev) => ({ ...prev, accentColor: e.target.value }))
+                    updateLocalSettings((prev) => ({ ...prev, accentColor: e.target.value }))
                   }
                   className="absolute inset-0 w-[150%] h-[150%] -translate-x-[20%] -translate-y-[20%] cursor-pointer"
                 />
@@ -475,7 +589,7 @@ export function SettingsPanel() {
               id="chatStyle"
               value={localState.chatBubbleStyle || "bubble"}
               onChange={(e) =>
-                setLocalState((prev) => ({
+                updateLocalSettings((prev) => ({
                   ...prev,
                   chatBubbleStyle: e.target.value as AppSettings["chatBubbleStyle"],
                 }))
@@ -511,7 +625,7 @@ export function SettingsPanel() {
               type="checkbox"
               checked={localState.includeVideoAudio ?? DEFAULT_APP_SETTINGS.includeVideoAudio}
               onChange={(e) =>
-                setLocalState((prev) => ({ ...prev, includeVideoAudio: e.target.checked }))
+                updateLocalSettings((prev) => ({ ...prev, includeVideoAudio: e.target.checked }))
               }
               className="w-4 h-4 accent-[var(--color-accent)] shrink-0"
             />
@@ -524,7 +638,7 @@ export function SettingsPanel() {
               id="logLevel"
               value={localState.logLevel || "info"}
               onChange={(e) =>
-                setLocalState((prev) => ({
+                updateLocalSettings((prev) => ({
                   ...prev,
                   logLevel: e.target.value as AppSettings["logLevel"],
                 }))
@@ -551,7 +665,7 @@ export function SettingsPanel() {
               step="1"
               value={localState.fontSize || 14}
               onChange={(e) =>
-                setLocalState((prev) => ({ ...prev, fontSize: parseInt(e.target.value, 10) }))
+                updateLocalSettings((prev) => ({ ...prev, fontSize: parseInt(e.target.value, 10) }))
               }
               className="w-full"
             />
@@ -629,17 +743,29 @@ export function SettingsPanel() {
         </section>
       </div>
 
-      <div className="p-4 border-t border-[var(--color-border)] bg-[var(--color-surface-elevated)] text-xs text-[var(--color-text-muted)] flex items-center gap-2">
-        {updateMut.isPending ? <Loader2 className="animate-spin" size={14} /> : null}
-        <span>
-          {updateMut.isError
-            ? updateMut.error instanceof Error
-              ? updateMut.error.message
-              : "Failed to save settings."
-            : updateMut.isPending
-              ? "Saving settings..."
-              : "Changes save automatically."}
-        </span>
+      <div className="p-4 border-t border-[var(--color-border)] bg-[var(--color-surface-elevated)] text-xs text-[var(--color-text-muted)] flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          {updateMut.isPending ? <Loader2 className="animate-spin shrink-0" size={14} /> : null}
+          <span className="truncate">
+            {saveErrorMessage
+              ? saveErrorMessage
+              : updateMut.isError
+                ? updateMut.error instanceof Error
+                  ? updateMut.error.message
+                  : "Failed to save settings."
+                : updateMut.isPending
+                  ? "Saving settings..."
+                  : "Changes save automatically."}
+          </span>
+        </div>
+        {saveErrorMessage || updateMut.isError ? (
+          <button
+            type="button"
+            onClick={() => flushPendingAutosave()}
+            className="shrink-0 text-[var(--color-accent)] hover:underline font-medium">
+            Retry
+          </button>
+        ) : null}
       </div>
     </div>
   );

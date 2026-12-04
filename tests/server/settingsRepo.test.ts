@@ -68,4 +68,39 @@ describe("settingsRepo", () => {
       "includeVideoAudio",
     );
   });
+
+  it("deep-clones cached settings and strips unknown keys from persistence", async () => {
+    await saveSettings({
+      lastLoadConfig: {
+        modelPath: "/models/a.gguf",
+        contextSize: 4096,
+        contextShift: false,
+        gpuLayers: -1,
+        threads: 4,
+        batchSize: 512,
+        microBatchSize: 128,
+        ropeScaling: "none",
+        ropeFreqBase: 10000,
+        ropeFreqScale: 1,
+        kvCacheTypeK: "f16",
+        kvCacheTypeV: "f16",
+        mlock: false,
+        noMmap: false,
+        contBatching: true,
+        flashAttn: "auto",
+        swaFull: false,
+        noKvOffload: false,
+        cacheReuse: 0,
+      },
+      unknownExtraKey: "should-not-persist",
+    } as any);
+
+    const first = await loadSettings();
+    expect((first as unknown as Record<string, unknown>)["unknownExtraKey"]).toBeUndefined();
+    if (first.lastLoadConfig) {
+      first.lastLoadConfig.modelPath = "/mutated/in/caller.gguf";
+    }
+    const second = await loadSettings();
+    expect(second.lastLoadConfig?.modelPath).toBe("/models/a.gguf");
+  });
 });

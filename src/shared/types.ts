@@ -641,6 +641,14 @@ export interface ToolDefinition {
 }
 
 /**
+ * Execution context passed as an optional second argument to a tool's `execute` method.
+ */
+export interface ToolExecutionContext {
+  /** Signal aborted when the generation is cancelled or the tool execution times out. */
+  signal?: AbortSignal | undefined;
+}
+
+/**
  * Executable tool module shape used by built-in and user TypeScript tools.
  *
  * Every tool file must default-export an object matching this interface:
@@ -651,9 +659,13 @@ export interface LlamaForgeTool extends ToolDefinition {
    * Runs the tool with the model's parsed JSON arguments after user approval.
    *
    * @param args - Object decoded from the tool-call arguments JSON string.
+   * @param context - Optional execution context providing cancellation/timeout signaling.
    * @returns A JSON-serializable result, or a pre-serialized JSON string.
    */
-  execute(args: Record<string, unknown>): Promise<unknown> | unknown;
+  execute(
+    args: Record<string, unknown>,
+    context?: ToolExecutionContext,
+  ): Promise<unknown> | unknown;
 }
 
 /**
@@ -885,6 +897,17 @@ export interface Attachment {
 }
 
 /**
+ * Summary of multimodal attachment categories present anywhere in a chat transcript,
+ * including messages outside the currently loaded pagination window.
+ */
+export interface ChatMediaSummary {
+  /** Whether any message in the chat contains image or video attachments. */
+  hasVision: boolean;
+  /** Whether any message in the chat contains user-uploaded audio attachments. */
+  hasAudio: boolean;
+}
+
+/**
  * A logical chat session containing a sequence of messages.
  */
 export interface ChatSession {
@@ -910,6 +933,8 @@ export interface ChatSession {
   messages?: ChatMessage[] | undefined;
   /** Total message count when the payload is a paginated window of the full transcript. */
   totalMessages?: number | undefined;
+  /** Full-chat multimodal attachment summary spanning paginated and unpaginated turns. */
+  mediaSummary?: ChatMediaSummary | undefined;
 }
 
 /**

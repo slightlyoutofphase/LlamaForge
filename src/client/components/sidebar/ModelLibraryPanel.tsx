@@ -41,7 +41,7 @@ export function ModelLibraryPanel() {
   const isGenerating = useAppStore((s) => s.isGenerating);
   const isWaitingForToolApproval = useAppStore((s) => s.isWaitingForToolApproval);
   const rescanModels = useAppStore((s) => s.rescanModels);
-  const { setRightPanelView } = useUiStore();
+  const setRightPanelView = useUiStore((s) => s.setRightPanelView);
   const { data: loadPresets, isPending: loadPresetsPending } = useLoadPresets();
   const { data: settings } = useSettings();
   const [search, setSearch] = useState("");

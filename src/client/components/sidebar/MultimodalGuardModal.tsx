@@ -4,7 +4,8 @@
  */
 
 import { AlertTriangle } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
+import { useFocusTrap } from "../../useFocusTrap";
 
 /**
  * Properties for the MultimodalGuardModal component.
@@ -36,6 +37,9 @@ export function MultimodalGuardModal({
   reason,
   incompatibleMessages,
 }: MultimodalGuardModalProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(dialogRef, true);
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -49,6 +53,8 @@ export function MultimodalGuardModal({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-labelledby="multimodal-guard-title"

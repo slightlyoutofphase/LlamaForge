@@ -609,4 +609,52 @@ describe("chatRepo", () => {
     const reimportedId = await importChat(exported);
     expect(reimportedId).toBeTruthy();
   });
+
+  it("anchors resolveAttachmentPath strictly inside attachments/ and cleans up unpersisted sidecars on delete", async () => {
+    const { deleteMessageAndSubsequent, resolveAttachmentPath, updateChat } =
+      await import("../../src/server/persistence/chatRepo");
+
+    expect(resolveAttachmentPath("llamaforge.db")).toBeNull();
+    expect(resolveAttachmentPath("settings.json")).toBeNull();
+    expect(resolveAttachmentPath("")).toBeNull();
+    expect(resolveAttachmentPath("attachments")).toBeNull();
+    expect(resolveAttachmentPath("/etc/passwd")).toBeNull();
+    expect(resolveAttachmentPath("C:\\Windows\\win.ini")).toBeNull();
+    expect(resolveAttachmentPath("attachments/c1/m1/ok.png")).not.toBeNull();
+
+    expect(await updateChat("nonexistent-chat-id", { name: "Ghost" })).toBe(false);
+
+    const chat = await createChat("Sidecar Cleanup");
+    const msgId = Bun.randomUUIDv7();
+    await addMessage({
+      id: msgId,
+      chatId: chat.id,
+      role: "user",
+      content: "video",
+      rawContent: "video",
+      position: 0,
+      createdAt: Date.now(),
+    });
+    const relVideo = `attachments/${chat.id}/${msgId}/clip.mp4`;
+    const msgDir = path.join(getAppDataDir(), "attachments", chat.id, msgId);
+    await fs.mkdir(msgDir, { recursive: true });
+    await Bun.write(path.join(msgDir, "clip.mp4"), "vid");
+    await Bun.write(path.join(msgDir, "clip.no-audio"), "");
+    await Bun.write(path.join(msgDir, "clip.probe-failed"), "");
+    await Bun.write(path.join(msgDir, "clip.extracted-audio.wav"), "wav");
+    await Bun.write(path.join(msgDir, "clip.frame-001.jpg"), "jpg");
+
+    getDb()
+      .prepare(
+        "INSERT INTO attachments (id, message_id, mime_type, file_path, file_name, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(Bun.randomUUIDv7(), msgId, "video/mp4", relVideo, "clip.mp4", Date.now());
+
+    expect(await deleteMessageAndSubsequent(chat.id, msgId)).toBe(true);
+    expect(await Bun.file(path.join(msgDir, "clip.mp4")).exists()).toBe(false);
+    expect(await Bun.file(path.join(msgDir, "clip.no-audio")).exists()).toBe(false);
+    expect(await Bun.file(path.join(msgDir, "clip.probe-failed")).exists()).toBe(false);
+    expect(await Bun.file(path.join(msgDir, "clip.extracted-audio.wav")).exists()).toBe(false);
+    expect(await Bun.file(path.join(msgDir, "clip.frame-001.jpg")).exists()).toBe(false);
+  });
 });

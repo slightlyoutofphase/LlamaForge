@@ -157,4 +157,13 @@ describe("ggufReader", () => {
     expect(meta.attentionValueLength).toBe(128);
     expect(meta.feedForwardLength).toBe(6144);
   });
+
+  it("rejects remote URI schemes instead of allowing outbound HTTP requests", async () => {
+    await expect(parseGgufMetadata("https://example.com/model.gguf")).rejects.toThrow(
+      /Remote GGUF URIs are not permitted/,
+    );
+    await expect(parseGgufMetadata("http://127.0.0.1:8080/model.gguf")).rejects.toThrow(
+      /Remote GGUF URIs are not permitted/,
+    );
+  });
 });

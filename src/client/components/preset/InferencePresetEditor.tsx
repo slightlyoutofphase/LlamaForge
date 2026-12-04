@@ -5,8 +5,8 @@
 
 import { json } from "@codemirror/lang-json";
 import CodeMirror from "@uiw/react-codemirror";
-import { Copy, Plus, Save, Trash2, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Plus, Save } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import { createDefaultInferenceSampling } from "../../../shared/defaults";
 import { INFERENCE_PRESET_BOUNDS } from "../../../shared/presetBounds";
 import {
@@ -34,11 +34,12 @@ import {
   parseStopStrings,
   PresetSaveStatus,
   presetDraftIsDirty,
-  resolvePresetEditorState,
 } from "../DraftInputs";
 import { useAppStore } from "../../store";
 import { useUiStore } from "../../uiStore";
 import { useResolvedTheme } from "../../useResolvedTheme";
+import { PresetEditorHeader } from "./PresetEditorHeader";
+import { usePresetEditorState } from "./usePresetEditorState";
 
 /** Stable CodeMirror extension list for the JSON schema editor. */
 const JSON_EDITOR_EXTENSIONS = [json()];
@@ -147,7 +148,8 @@ function catalogTools(
  */
 export function InferencePresetEditor() {
   const codeMirrorTheme = useResolvedTheme();
-  const { setRightPanelView, activePresetId } = useUiStore();
+  const setRightPanelView = useUiStore((s) => s.setRightPanelView);
+  const activePresetId = useUiStore((s) => s.activePresetId);
   const { data: presets } = useInferencePresets();
   const { data: toolsCatalog, isPending: toolsPending, isError: toolsError } = useAvailableTools();
   const loadedModel = useAppStore((s) => s.loadedModel);
@@ -155,33 +157,62 @@ export function InferencePresetEditor() {
   const serverStatus = useAppStore((s) => s.serverStatus);
   const [schemaDraft, setSchemaDraft] = useState("{}");
   const [schemaError, setSchemaError] = useState<string | null>(null);
+  const [fieldValid, setFieldValid] = useState(true);
   const createMut = useCreateInferencePreset();
   const updateMut = useUpdateInferencePreset();
   const deleteMut = useDeleteInferencePreset();
 
   const activePreset = presets?.find((p) => p.id === activePresetId) || presets?.[0];
-  const listedPresets = (presets ?? []).filter((preset) => {
-    if (preset.id === activePreset?.id) return true;
-    if (!loadedModel?.primaryPath) return true;
-    return presetAppliesToModel(preset.sourceModelPath, loadedModel.primaryPath);
+  const listedPresets = useMemo(
+    () =>
+      (presets ?? []).filter((preset) => {
+        if (preset.id === activePreset?.id) return true;
+        if (!loadedModel?.primaryPath) return true;
+        return presetAppliesToModel(preset.sourceModelPath, loadedModel.primaryPath);
+      }),
+    [activePreset?.id, loadedModel?.primaryPath, presets],
+  );
+  const copySources = useMemo(
+    () =>
+      (presets ?? [])
+        .filter((preset) => preset.id !== activePreset?.id)
+        .slice()
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [activePreset?.id, presets],
+  );
+
+  const snappedActivePreset = useMemo(
+    () => (activePreset ? snapInferenceSliders(activePreset) : undefined),
+    [activePreset],
+  );
+
+  const schemaDirtyRef = useMemo(() => {
+    const parsed = readSchemaDraft(schemaDraft);
+    if (!parsed.ok) return true;
+    return presetDraftIsDirty(parsed.schema, snappedActivePreset?.structuredOutput?.schema ?? {});
+  }, [schemaDraft, snappedActivePreset?.structuredOutput?.schema]);
+
+  const {
+    localState,
+    setLocalState,
+    saveMessage,
+    saveError,
+    isDirty: baseIsDirty,
+    requestPresetChange,
+    validateAndAllocateName,
+    recordPendingSave,
+    reportSaveSuccess,
+    reportSaveError,
+  } = usePresetEditorState<InferencePreset>({
+    activePreset,
+    presets,
+    panelView: "inferencePreset",
+    normalizeBaseline: snapInferenceSliders,
+    extraDirty: !fieldValid || Boolean(schemaError),
   });
-  const copySources = (presets ?? [])
-    .filter((preset) => preset.id !== activePreset?.id)
-    .slice()
-    .sort((a, b) => a.name.localeCompare(b.name));
 
-  const [localState, setLocalState] = useState<Partial<InferencePreset> | null>(null);
-  const [saveMessage, setSaveMessage] = useState<string | null>(null);
-  const [saveError, setSaveError] = useState(false);
-  const [fieldValid, setFieldValid] = useState(true);
-  const pendingSavedJson = useRef<string | null>(null);
-
-  useEffect(() => {
-    if (!activePreset) return;
-    setLocalState((prev) =>
-      resolvePresetEditorState(prev, snapInferenceSliders(activePreset), pendingSavedJson),
-    );
-  }, [activePreset]);
+  const schemaDirty = Boolean(localState?.structuredOutput?.enabled && schemaDirtyRef);
+  const isDirty = baseIsDirty || schemaDirty;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset the schema editor when switching presets, not on every local keystroke
   useEffect(() => {
@@ -193,10 +224,70 @@ export function InferencePresetEditor() {
     setSchemaError(null);
   }, [localState?.id, localState?.structuredOutput?.schema]);
 
-  if (!localState) return <div className="w-80 shrink-0 bg-[var(--color-surface)] border-l" />;
+  const isMutating = createMut.isPending || updateMut.isPending || deleteMut.isPending;
+  const listedLabels = useMemo(() => presetMenuLabels(listedPresets), [listedPresets]);
+  const copyLabels = useMemo(() => presetMenuLabels(copySources), [copySources]);
 
-  const listedLabels = presetMenuLabels(listedPresets);
-  const copyLabels = presetMenuLabels(copySources);
+  /**
+   * Creates a brand-new inference preset with default sampling values.
+   *
+   * @returns No return value.
+   */
+  const handleNew = () => {
+    if (isMutating || !confirmDiscardUnsaved(isDirty)) return;
+    const newPreset: InferencePreset = {
+      id: crypto.randomUUID(),
+      name: allocateUniqueName(
+        "New Inference Preset",
+        (presets ?? []).map((preset) => preset.name),
+      ),
+      isDefault: false,
+      ...createDefaultInferenceSampling(),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    createMut.mutate(newPreset, {
+      onSuccess: () => {
+        reportSaveSuccess(null);
+        setRightPanelView("inferencePreset", newPreset.id);
+      },
+      onError: (error: unknown) => reportSaveError(error, "Create failed."),
+    });
+  };
+
+  if (!localState) {
+    return (
+      <div className="flex flex-col h-full bg-[var(--color-surface)] border-l border-[var(--color-border)] w-96 shadow-xl overflow-hidden shrink-0">
+        <PresetEditorHeader
+          title="Inference Preset"
+          selectAriaLabel="Inference preset"
+          closeAriaLabel="Close inference preset editor"
+          options={listedPresets}
+          labels={listedLabels}
+          selectedId={activePreset?.id || ""}
+          hasSelection={false}
+          isMutating={isMutating}
+          hideDelete
+          onSelectPreset={(nextId) => requestPresetChange(nextId)}
+          onNew={handleNew}
+          onDuplicate={() => {}}
+          onDelete={() => {}}
+          onClose={() => requestPresetChange(null)}
+        />
+        <div className="flex-1 p-6 flex flex-col items-center justify-center gap-4 text-center text-sm text-[var(--color-text-muted)]">
+          <p>No inference presets available.</p>
+          <button
+            type="button"
+            onClick={handleNew}
+            disabled={isMutating}
+            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-[var(--color-accent)] text-white text-xs font-semibold hover:opacity-90 disabled:opacity-50">
+            <Plus size={14} /> Create New Inference Preset
+          </button>
+          <PresetSaveStatus message={saveMessage} error={saveError} />
+        </div>
+      </div>
+    );
+  }
 
   const toolsSupported =
     serverStatus !== "running" ||
@@ -239,22 +330,6 @@ export function InferencePresetEditor() {
     });
   };
 
-  const snappedActivePreset = activePreset ? snapInferenceSliders(activePreset) : undefined;
-  const schemaDirty = Boolean(
-    localState.structuredOutput?.enabled &&
-    (() => {
-      const parsed = readSchemaDraft(schemaDraft);
-      if (!parsed.ok) return true;
-      return presetDraftIsDirty(parsed.schema, snappedActivePreset?.structuredOutput?.schema ?? {});
-    })(),
-  );
-  const isDirty =
-    presetDraftIsDirty(localState, snappedActivePreset) ||
-    !fieldValid ||
-    Boolean(schemaError) ||
-    schemaDirty;
-  const isMutating = createMut.isPending || updateMut.isPending || deleteMut.isPending;
-
   /**
    * Persists the currently edited inference preset.
    *
@@ -267,8 +342,10 @@ export function InferencePresetEditor() {
       const schema = readSchemaDraft(schemaDraft);
       if (!schema.ok) {
         setSchemaError(schema.error);
-        setSaveError(true);
-        setSaveMessage("Fix the JSON schema before saving.");
+        reportSaveError(
+          new Error("Fix the JSON schema before saving."),
+          "Fix the JSON schema before saving.",
+        );
         return;
       }
       setSchemaError(null);
@@ -282,48 +359,26 @@ export function InferencePresetEditor() {
       };
     }
     if (!fieldValid) {
-      setSaveError(true);
-      setSaveMessage("Fix the highlighted field before saving.");
+      reportSaveError(
+        new Error("Fix the highlighted field before saving."),
+        "Fix the highlighted field before saving.",
+      );
       return;
     }
-    const name = allocateUniqueName(
-      nextState.name ?? "",
-      (presets ?? []).filter((preset) => preset.id !== localState.id).map((preset) => preset.name),
-    );
-    const next = snapInferenceSliders({ ...nextState, name });
-    setLocalState(next);
-    pendingSavedJson.current = JSON.stringify(next);
+    const validated = validateAndAllocateName(nextState.name, localState.id);
+    if (!validated.ok) {
+      reportSaveError(new Error(validated.error), validated.error);
+      return;
+    }
+    const next = snapInferenceSliders({ ...nextState, name: validated.name });
+    recordPendingSave(next);
     updateMut.mutate(
       { id: localState.id, updates: next },
       {
-        onSuccess: () => {
-          setSaveError(false);
-          setSaveMessage("Saved.");
-        },
-        onError: (error: unknown) => {
-          setSaveError(true);
-          setSaveMessage(error instanceof Error ? error.message : "Save failed.");
-        },
+        onSuccess: () => reportSaveSuccess("Saved."),
+        onError: (error: unknown) => reportSaveError(error, "Save failed."),
       },
     );
-  };
-
-  /**
-   * Leaves the current preset after confirming when the draft has unsaved edits.
-   *
-   * @param nextId - Preset id to open, or `null` to close the editor.
-   * @returns No return value.
-   */
-  const requestPresetChange = (nextId: string | null) => {
-    if (!confirmDiscardUnsaved(isDirty)) {
-      return;
-    }
-    setSaveMessage(null);
-    if (nextId === null) {
-      setRightPanelView("settings");
-      return;
-    }
-    setRightPanelView("inferencePreset", nextId);
   };
 
   /**
@@ -351,8 +406,10 @@ export function InferencePresetEditor() {
       const schema = readSchemaDraft(schemaDraft);
       if (!schema.ok) {
         setSchemaError(schema.error);
-        setSaveError(true);
-        setSaveMessage("Fix the JSON schema before duplicating.");
+        reportSaveError(
+          new Error("Fix the JSON schema before duplicating."),
+          "Fix the JSON schema before duplicating.",
+        );
         return;
       }
       sourceState = {
@@ -377,45 +434,10 @@ export function InferencePresetEditor() {
     };
     createMut.mutate(newPreset, {
       onSuccess: () => {
-        setSaveError(false);
-        setSaveMessage(null);
+        reportSaveSuccess(null);
         setRightPanelView("inferencePreset", newPreset.id);
       },
-      onError: (error: unknown) => {
-        setSaveError(true);
-        setSaveMessage(error instanceof Error ? error.message : "Duplicate failed.");
-      },
-    });
-  };
-
-  /**
-   * Creates a brand-new inference preset with default sampling values.
-   *
-   * @returns No return value.
-   */
-  const handleNew = () => {
-    if (isMutating || !confirmDiscardUnsaved(isDirty)) return;
-    const newPreset: InferencePreset = {
-      id: crypto.randomUUID(),
-      name: allocateUniqueName(
-        "New Inference Preset",
-        (presets ?? []).map((preset) => preset.name),
-      ),
-      isDefault: false,
-      ...createDefaultInferenceSampling(),
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-    createMut.mutate(newPreset, {
-      onSuccess: () => {
-        setSaveError(false);
-        setSaveMessage(null);
-        setRightPanelView("inferencePreset", newPreset.id);
-      },
-      onError: (error: unknown) => {
-        setSaveError(true);
-        setSaveMessage(error instanceof Error ? error.message : "Create failed.");
-      },
+      onError: (error: unknown) => reportSaveError(error, "Duplicate failed."),
     });
   };
 
@@ -430,100 +452,40 @@ export function InferencePresetEditor() {
     const nextId = presets?.find((p) => p.id !== localState.id)?.id;
     deleteMut.mutate(localState.id, {
       onSuccess: () => {
-        setSaveError(false);
-        setSaveMessage("Deleted.");
+        reportSaveSuccess("Deleted.");
         setRightPanelView("inferencePreset", nextId);
       },
-      onError: (error: unknown) => {
-        setSaveError(true);
-        setSaveMessage(error instanceof Error ? error.message : "Delete failed.");
-      },
+      onError: (error: unknown) => reportSaveError(error, "Delete failed."),
     });
   };
 
   return (
     <div className="flex flex-col h-full bg-[var(--color-surface)] border-l border-[var(--color-border)] w-96 shadow-xl overflow-hidden shrink-0">
-      <div className="border-b border-[var(--color-border)]">
-        <div className="flex items-center justify-between p-4 gap-2">
-          <div className="flex flex-col flex-1 min-w-0">
-            <h2 className="font-semibold text-lg flex items-center gap-2 truncate">
-              Inference Preset
-            </h2>
-            <select
-              aria-label="Inference preset"
-              value={activePreset?.id || ""}
-              onChange={(e) => requestPresetChange(e.target.value)}
-              className="text-xs bg-transparent border-none text-[var(--color-text-muted)] outline-none focus:text-[var(--color-text-primary)] w-full">
-              {listedPresets.map((p) => (
-                <option key={p.id} value={p.id} className="bg-[var(--color-surface)]">
-                  {listedLabels.get(p.id) ?? p.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="flex gap-1">
-            <button
-              type="button"
-              onClick={handleNew}
-              disabled={isMutating}
-              className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors disabled:opacity-50"
-              title="Create New">
-              <Plus size={16} />
-            </button>
-            <button
-              type="button"
-              onClick={handleDuplicate}
-              disabled={isMutating}
-              className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors disabled:opacity-50"
-              title="Duplicate">
-              <Copy size={16} />
-            </button>
-            {!localState.isDefault && (
-              <button
-                type="button"
-                onClick={handleDelete}
-                disabled={isMutating}
-                className="p-1 hover:bg-red-900/30 text-red-400 rounded-md transition-colors disabled:opacity-50"
-                title="Delete">
-                <Trash2 size={16} />
-              </button>
-            )}
-            <button
-              type="button"
-              aria-label="Close inference preset editor"
-              onClick={() => requestPresetChange(null)}
-              className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors">
-              <X size={18} />
-            </button>
-          </div>
-        </div>
-        <div className="px-4 pb-3">
-          <label
-            htmlFor="inferenceCopyFrom"
-            className="mb-1 block text-[10px] font-bold uppercase tracking-wider text-[var(--color-text-muted)]">
-            Copy from
-          </label>
-          <select
-            id="inferenceCopyFrom"
-            value=""
-            disabled={copySources.length === 0}
-            title="Copies sampling, tools, and the other settings onto this preset. Its name and model stay put. Save to keep the change."
-            onChange={(e) => {
-              const sourceId = e.target.value;
-              if (sourceId) handleCopyFrom(sourceId);
-            }}
-            className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] px-2 py-1.5 rounded-md text-xs outline-none focus:border-[var(--color-accent)] disabled:opacity-50">
-            <option value="">
-              {copySources.length === 0 ? "No other presets" : "Choose a preset…"}
-            </option>
-            {copySources.map((preset) => (
-              <option key={preset.id} value={preset.id} className="bg-[var(--color-surface)]">
-                {copyLabels.get(preset.id) ?? preset.name}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
+      <PresetEditorHeader
+        title="Inference Preset"
+        selectAriaLabel="Inference preset"
+        closeAriaLabel="Close inference preset editor"
+        options={listedPresets}
+        labels={listedLabels}
+        selectedId={activePreset?.id || ""}
+        hasSelection
+        isMutating={isMutating}
+        hideDelete={Boolean(localState.isDefault)}
+        copyFrom={{
+          id: "inferenceCopyFrom",
+          sources: copySources,
+          labels: copyLabels,
+          disabled: copySources.length === 0,
+          title:
+            "Copies sampling, tools, and the other settings onto this preset. Its name and model stay put. Save to keep the change.",
+          onCopyFrom: handleCopyFrom,
+        }}
+        onSelectPreset={(nextId) => requestPresetChange(nextId, false, isDirty)}
+        onNew={handleNew}
+        onDuplicate={handleDuplicate}
+        onDelete={handleDelete}
+        onClose={() => requestPresetChange(null, true, isDirty)}
+      />
 
       <div className="flex-1 overflow-y-auto p-4 space-y-6">
         <div className="space-y-2">
@@ -1064,7 +1026,13 @@ export function InferencePresetEditor() {
                 value={schemaDraft}
                 extensions={JSON_EDITOR_EXTENSIONS}
                 theme={codeMirrorTheme}
-                onChange={(val) => setSchemaDraft(val)}
+                onChange={(val) => {
+                  setSchemaDraft(val);
+                  if (schemaError) {
+                    const parsed = readSchemaDraft(val);
+                    setSchemaError(parsed.ok ? null : parsed.error);
+                  }
+                }}
                 className="text-xs h-40"
               />
               {schemaError ? (

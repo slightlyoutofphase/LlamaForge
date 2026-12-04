@@ -90,7 +90,7 @@ describe("llamaServer", () => {
     expect(args[args.indexOf("--ctx-checkpoints") + 1]).toBe("32");
     expect(args).not.toContain("--chat-template-file");
     expect(args).toContain("--media-path");
-    expect(args[args.indexOf("--media-path") + 1]).toBe(getAppDataDir());
+    expect(args[args.indexOf("--media-path") + 1]).toBe(path.join(getAppDataDir(), "attachments"));
   });
 
   it("adds optional arguments when provided", () => {
@@ -518,15 +518,18 @@ describe("llamaServer", () => {
       .catch(() => undefined);
   }, 20000);
 
-  it("resolves health probes immediately once the status line arrives on keep-alive sockets", async () => {
+  it("resolves health probes immediately once a valid JSON ok payload arrives on keep-alive sockets", async () => {
     const server = Bun.listen({
       hostname: "127.0.0.1",
       port: 0,
       socket: {
         open() {},
         data(socket) {
+          const body = JSON.stringify({ status: "ok" });
           // Intentionally keep the socket open after writing HTTP/1.1 200 OK.
-          socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+          socket.write(
+            `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}`,
+          );
         },
       },
     });
@@ -537,6 +540,39 @@ describe("llamaServer", () => {
       expect(Date.now() - started).toBeLessThan(500);
     } finally {
       server.stop(true);
+    }
+  });
+
+  it("rejects HTTP 200 health probes whose body is not llama-server status ok JSON", async () => {
+    const nonJsonServer = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        open() {},
+        data(socket) {
+          socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+        },
+      },
+    });
+    const loadingServer = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        open() {},
+        data(socket) {
+          const body = JSON.stringify({ status: "loading model" });
+          socket.write(
+            `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}`,
+          );
+        },
+      },
+    });
+    try {
+      expect(await probeHealthEndpoint(nonJsonServer.port)).toBe(false);
+      expect(await probeHealthEndpoint(loadingServer.port)).toBe(false);
+    } finally {
+      nonJsonServer.stop(true);
+      loadingServer.stop(true);
     }
   });
 

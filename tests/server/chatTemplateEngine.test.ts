@@ -47,6 +47,19 @@ describe("chatTemplateEngine", () => {
       expect(config.enableToken).toBe("<|think|>");
     });
 
+    it("allows clearing Gemma 4 enableToken with an explicit empty string override", () => {
+      const config = detectThinkingConfig("gemma4", {
+        openTag: "<|channel>thought",
+        closeTag: "<channel|>",
+        enableToken: "",
+      });
+      expect(config).toEqual({
+        openTag: "<|channel>thought",
+        closeTag: "<channel|>",
+        enableToken: undefined,
+      });
+    });
+
     it("keeps a complete user override on a non-Gemma architecture", () => {
       const config = detectThinkingConfig("llama", {
         openTag: "<a>",
@@ -355,6 +368,57 @@ describe("chatTemplateEngine", () => {
       expect(state.usedNativeReasoning).toBe(true);
       expect(state.prevThinking).toBe("plan");
       expect(state.prevContent).toBe("<think>not a tag parse</think>answer");
+    });
+
+    it("does not flip usedNativeReasoning mid-stream after tag scanning has started", () => {
+      const state = {
+        fullRawContent: "",
+        prevContent: "",
+        prevThinking: "",
+        usedNativeReasoning: false,
+      };
+      const s1 = applyAssistantStreamDelta(state, "<think>step 1", "", "<think>", "</think>");
+      expect(s1.isThinking).toBe(true);
+      expect(state.usedNativeReasoning).toBe(false);
+
+      // Stray late reasoning_content must not flip to native mode and leak </think>.
+      const s2 = applyAssistantStreamDelta(state, "</think>answer", "stray", "<think>", "</think>");
+      expect(state.usedNativeReasoning).toBe(false);
+      expect(s2.contentDelta).toBe("answer");
+      expect(state.prevContent).toBe("answer");
+      expect(state.prevThinking).toBe("step 1");
+    });
+
+    it("parses long character-by-character streams incrementally without quadratic slowdown", () => {
+      const state = {
+        fullRawContent: "",
+        prevContent: "",
+        prevThinking: "",
+        usedNativeReasoning: false,
+      };
+      const payload = `<|channel>thought\n${"a".repeat(5000)}<channel|>${"b".repeat(5000)}`;
+      let contentAcc = "";
+      let thinkingAcc = "";
+      for (const ch of payload) {
+        const res = applyAssistantStreamDelta(
+          state,
+          ch,
+          "",
+          GEMMA4_THINKING_CONFIG.openTag,
+          GEMMA4_THINKING_CONFIG.closeTag,
+        );
+        contentAcc += res.contentDelta;
+        thinkingAcc += res.thinkingDelta;
+      }
+      finalizeAssistantStreamState(
+        state,
+        GEMMA4_THINKING_CONFIG.openTag,
+        GEMMA4_THINKING_CONFIG.closeTag,
+      );
+      expect(thinkingAcc).toBe("a".repeat(5000));
+      expect(contentAcc).toBe("b".repeat(5000));
+      expect(state.prevThinking).toBe("a".repeat(5000));
+      expect(state.prevContent).toBe("b".repeat(5000));
     });
   });
 

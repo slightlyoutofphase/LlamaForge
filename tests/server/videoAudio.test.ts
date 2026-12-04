@@ -126,12 +126,16 @@ describe("videoAudio", () => {
     expect(args.includes("-i")).toBe(false);
   });
 
-  it("builds an ffmpeg extract that writes PCM WAV without video", () => {
+  it("builds an ffmpeg extract that downmixes to bounded 16 kHz mono PCM WAV without video", () => {
     const args = buildFfmpegExtractAudioArgs("/tmp/clip.mp4", "/tmp/clip.extracted-audio.wav");
     expect(args[args.indexOf("-i") + 1]).toBe("/tmp/clip.mp4");
     expect(args).toContain("-vn");
     expect(args).toContain("0:a:0");
     expect(args).toContain("pcm_s16le");
+    expect(args[args.indexOf("-ac") + 1]).toBe("1");
+    expect(args[args.indexOf("-ar") + 1]).toBe("16000");
+    expect(Number(args[args.indexOf("-t") + 1])).toBeGreaterThan(0);
+    expect(Number(args[args.indexOf("-fs") + 1])).toBeGreaterThan(0);
     expect(args.at(-1)).toBe("/tmp/clip.extracted-audio.wav");
   });
 

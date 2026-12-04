@@ -4,8 +4,9 @@
  */
 
 import { Loader2 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useAppStore } from "../store";
+import { useFocusTrap } from "../useFocusTrap";
 
 /**
  * Renders a blocking spinner while the inference server status is `loading`.
@@ -18,13 +19,18 @@ export function ModelLoadOverlay() {
   const serverStatus = useAppStore((s) => s.serverStatus);
   const unloadModel = useAppStore((s) => s.unloadModel);
   const [cancelling, setCancelling] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const isLoading = serverStatus === "loading";
+  useFocusTrap(dialogRef, isLoading);
 
-  if (serverStatus !== "loading") {
+  if (!isLoading) {
     return null;
   }
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60 backdrop-blur-sm animate-in fade-in px-6"
       role="alertdialog"
       aria-modal="true"

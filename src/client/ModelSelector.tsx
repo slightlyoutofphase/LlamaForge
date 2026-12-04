@@ -42,7 +42,11 @@ export function ModelSelector() {
   });
 
   useEffect(() => {
-    localStorage.setItem("lf_selectedLoadPresets", JSON.stringify(selectedPresets));
+    try {
+      localStorage.setItem("lf_selectedLoadPresets", JSON.stringify(selectedPresets));
+    } catch {
+      // Ignore storage quota / privacy-mode errors.
+    }
   }, [selectedPresets]);
 
   const catalog = models.filter((model) => !model.metadata?.isDraftModel);

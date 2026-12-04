@@ -7,7 +7,7 @@
  * known, presets bound to a different GGUF are not candidates.
  */
 
-import { presetAppliesToModel } from "./presetScope";
+import { inferencePresetsForModel } from "./presetScope";
 import { modelPathsMatch } from "./templateCapabilities";
 
 /**
@@ -54,9 +54,7 @@ export function resolveInferencePreset<T extends InferencePresetRef>(
   options: InferencePresetResolveOptions = {},
 ): T | undefined {
   const modelPath = options.modelPath?.trim() ? options.modelPath : undefined;
-  const scoped = modelPath
-    ? presets.filter((preset) => presetAppliesToModel(preset.sourceModelPath, modelPath))
-    : presets;
+  const scoped = inferencePresetsForModel(presets, modelPath);
   if (scoped.length === 0) return undefined;
 
   const byId = (id: string | null | undefined): T | undefined => {

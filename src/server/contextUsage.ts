@@ -23,7 +23,7 @@ let contextUsageCache: { key: string; usage: ChatContextUsage } | null = null;
  * @returns No return value.
  */
 export function recordChatOccupancy(chatId: string, usedTokens: number): void {
-  if (!Number.isFinite(usedTokens) || usedTokens < 0) return;
+  if (!Number.isFinite(usedTokens) || usedTokens <= 0) return;
   lastOccupancyByChat.delete(chatId);
   lastOccupancyByChat.set(chatId, Math.floor(usedTokens));
   if (lastOccupancyByChat.size > MAX_OCCUPANCY_CACHE_ENTRIES) {

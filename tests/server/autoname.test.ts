@@ -248,4 +248,103 @@ describe("autoname", () => {
       statusSpy.mockRestore();
     }
   });
+
+  it("strips active thinkingTagOverride delimiters, skips empty tool-call assistant turns, and serializes concurrent autonames", async () => {
+    const chat1 = await createChat("New Chat");
+    await addMessage({
+      id: "u1-tool",
+      chatId: chat1.id,
+      role: "user",
+      content: "Calculate 2+2",
+      rawContent: "Calculate 2+2",
+      position: 0,
+      createdAt: Date.now(),
+    });
+    await addMessage({
+      id: "a1-empty-tool",
+      chatId: chat1.id,
+      role: "assistant",
+      content: "",
+      rawContent: "",
+      toolCallsJson: JSON.stringify([
+        { id: "c1", type: "function", function: { name: "calculate", arguments: "{}" } },
+      ]),
+      position: 1,
+      createdAt: Date.now(),
+    });
+    await addMessage({
+      id: "a2-real",
+      chatId: chat1.id,
+      role: "assistant",
+      content: "The sum of 2 and 2 is 4.",
+      rawContent: "The sum of 2 and 2 is 4.",
+      position: 2,
+      createdAt: Date.now(),
+    });
+
+    const chat2 = await createChat("New Chat");
+    await addMessage({
+      id: "u2-conc",
+      chatId: chat2.id,
+      role: "user",
+      content: "Explain TypeScript generics",
+      rawContent: "Explain TypeScript generics",
+      position: 0,
+      createdAt: Date.now(),
+    });
+    await addMessage({
+      id: "a2-conc",
+      chatId: chat2.id,
+      role: "assistant",
+      content: "Generics parameterize types.",
+      rawContent: "Generics parameterize types.",
+      position: 1,
+      createdAt: Date.now(),
+    });
+
+    const statusSpy = spyOn(llamaServer, "getServerStatus").mockReturnValue({
+      status: "running",
+      port: 8080,
+      config: null,
+    });
+    const overrideSpy = spyOn(llamaServer, "getActiveThinkingTagOverride").mockReturnValue({
+      openTag: "<reason>",
+      closeTag: "</reason>",
+      enableToken: undefined,
+    });
+
+    let activeFetches = 0;
+    let maxConcurrentFetches = 0;
+    const capturedPrompts: string[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = asFetch(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      activeFetches += 1;
+      maxConcurrentFetches = Math.max(maxConcurrentFetches, activeFetches);
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        messages?: Array<{ content?: string }>;
+      };
+      capturedPrompts.push(body.messages?.[0]?.content ?? "");
+      await Bun.sleep(25);
+      activeFetches -= 1;
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "<reason>internal</reason>Simple Math Addition" } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    try {
+      await Promise.all([triggerAutoname(chat1.id), triggerAutoname(chat2.id)]);
+      expect(maxConcurrentFetches).toBe(1);
+      expect(capturedPrompts[0]).toContain("<transcript>");
+      expect(capturedPrompts[0]).toContain("The sum of 2 and 2 is 4.");
+      expect((await getChat(chat1.id))?.name).toBe("Simple Math Addition");
+      expect((await getChat(chat2.id))?.name).toBe("Simple Math Addition");
+    } finally {
+      globalThis.fetch = originalFetch;
+      overrideSpy.mockRestore();
+      statusSpy.mockRestore();
+    }
+  });
 });

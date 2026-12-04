@@ -827,8 +827,8 @@ describe("ModelSelector Component", () => {
 
     expect(screen.getByRole("dialog")).toBeTruthy();
     expect(loadSpy).not.toHaveBeenCalled();
-    expect(
-      useAppStore.getState().notifications.some((n) => n.message.includes("Failed to create chat")),
-    ).toBe(true);
+    expect(useAppStore.getState().notifications.some((n) => n.message.includes("disk full"))).toBe(
+      true,
+    );
   });
 });

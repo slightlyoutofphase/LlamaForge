@@ -37,6 +37,7 @@ describe("ToolCard", () => {
     cleanup();
     useAppStore.setState({
       isWaitingForToolApproval: false,
+      pendingToolCallId: null,
       messages: [],
       notifications: [],
       currentChatId: null,
@@ -207,5 +208,71 @@ describe("ToolCard", () => {
       await Promise.resolve();
     });
     expect((approveBtn as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("activates Approve/Reject only for the tool call matching pendingToolCallId (H4)", () => {
+    useAppStore.setState({
+      isWaitingForToolApproval: true,
+      pendingToolCallId: "tc-1",
+      messages: [assistantMessage],
+    });
+    render(
+      <div>
+        <ToolCard
+          messageId="asst-1"
+          toolCall={{
+            id: "tc-1",
+            type: "function",
+            function: { name: "firstTool", arguments: "{}" },
+          }}
+          onApprove={() => {}}
+          onReject={() => {}}
+        />
+        <ToolCard
+          messageId="asst-1"
+          toolCall={{
+            id: "tc-2",
+            type: "function",
+            function: { name: "secondTool", arguments: "{}" },
+          }}
+          onApprove={() => {}}
+          onReject={() => {}}
+        />
+      </div>,
+    );
+
+    expect(screen.getAllByRole("button", { name: /approve/i })).toHaveLength(1);
+    expect(screen.getByText("Awaiting Action")).toBeTruthy();
+    expect(screen.getByText("Incomplete")).toBeTruthy();
+  });
+
+  it("stays in edit mode and preserves edited arguments when onApprove fails (M21)", async () => {
+    enableToolApproval();
+    const onApprove = mock(async () => false);
+    render(
+      <ToolCard
+        messageId="asst-1"
+        toolCall={{
+          id: "tc-edit-fail",
+          type: "function",
+          function: { name: "calculate", arguments: '{"expression":"1+1"}' },
+        }}
+        onApprove={onApprove}
+        onReject={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /edit/i }));
+    const editor = screen.getByTestId("tool-args-editor") as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: '{"expression":"42*2"}' } });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /save & execute/i }));
+      await Promise.resolve();
+    });
+
+    expect(onApprove).toHaveBeenCalledWith("tc-edit-fail", '{"expression":"42*2"}');
+    const stillEditing = screen.getByTestId("tool-args-editor") as HTMLTextAreaElement;
+    expect(stillEditing.value).toBe('{"expression":"42*2"}');
   });
 });

@@ -292,7 +292,15 @@ export async function buildApiMessages(
     ) {
       finalContent = replaceApiMessageText(
         finalContent,
-        reconstructPreservedAssistantContent(message, thinkingConfig),
+        reconstructPreservedAssistantContent(
+          {
+            content: message.content,
+            rawContent: message.rawContent,
+            thinkingContent: message.thinkingContent,
+            thinkingSource: message.metrics?.thinkingSource,
+          },
+          thinkingConfig,
+        ),
       );
     }
 

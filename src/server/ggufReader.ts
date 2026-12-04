@@ -130,6 +130,29 @@ function readGgufNumericOrAverage(value: unknown, requirePositive = false): numb
   return undefined;
 }
 
+/** Matches URI schemes such as `http://` or `https://` that would trigger network fetches. */
+const REMOTE_URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+
+/**
+ * Ensures a GGUF path refers to a local filesystem path rather than a remote URL.
+ *
+ * `@huggingface/gguf` still performs HTTP(S) fetches when `allowLocalFile: true` is
+ * passed if the string begins with a URL scheme. Rejecting schemes keeps LlamaForge
+ * strictly offline.
+ *
+ * @param filePath - Candidate GGUF path.
+ * @returns No return value.
+ * @throws {Error} If the path is empty or uses a URI scheme such as `http://` or `https://`.
+ */
+export function assertLocalGgufPath(filePath: string): void {
+  if (!filePath || typeof filePath !== "string" || !filePath.trim()) {
+    throw new Error("GGUF path must be a non-empty local filesystem path.");
+  }
+  if (REMOTE_URI_SCHEME_RE.test(filePath.trim())) {
+    throw new Error(`Remote GGUF URIs are not permitted in offline mode: ${filePath}`);
+  }
+}
+
 /**
  * Parses a GGUF file and extracts display metadata.
  *
@@ -138,6 +161,7 @@ function readGgufNumericOrAverage(value: unknown, requirePositive = false): numb
  * @throws {Error} If the GGUF file cannot be parsed or access is denied.
  */
 export async function parseGgufMetadata(fileAbsolutePath: string): Promise<GgufDisplayMetadata> {
+  assertLocalGgufPath(fileAbsolutePath);
   const { metadata } = (await gguf(fileAbsolutePath, { allowLocalFile: true })) as {
     metadata: Record<string, string | number | bigint | boolean | unknown>;
   };

@@ -187,4 +187,15 @@ describe("contextUsage", () => {
     await deleteMessageAndSubsequent(chat.id, "inv-1");
     expect((await getChatContextUsage(chat.id))?.usedTokens).toBe(0);
   });
+
+  it("ignores non-positive occupancy values so missing timings do not clobber cached occupancy", async () => {
+    const { recordChatOccupancy } = await import("../../src/server/contextUsage");
+    const chat = await createChat("Zero Occupancy Guard");
+    recordChatOccupancy(chat.id, 777);
+    expect((await getChatContextUsage(chat.id))?.usedTokens).toBe(777);
+
+    recordChatOccupancy(chat.id, 0);
+    recordChatOccupancy(chat.id, -5);
+    expect((await getChatContextUsage(chat.id))?.usedTokens).toBe(777);
+  });
 });

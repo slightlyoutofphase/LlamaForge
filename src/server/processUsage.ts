@@ -185,7 +185,9 @@ export function parseNvidiaSmiProcessTable(text: string): GpuProcessUsage[] {
   const rows: GpuProcessUsage[] = [];
   for (const line of text.split(/\r?\n/)) {
     if (!line.includes("|") || /GPU\s+Memory|Processes:|===/.test(line)) continue;
-    const match = line.match(/\|\s*\S+\s+\S+\s+\S+\s+(\d+)\s+[CG]\s+(\S.*?)\s+([\d.,]+)\s*MiB/i);
+    const match = line.match(
+      /\|\s*\S+\s+\S+\s+\S+\s+(\d+)\s+(?:C\s*\+\s*G|[CG])\s+(\S.*?)\s+([\d.,]+)\s*MiB/i,
+    );
     if (!match?.[1]) continue;
     const pid = Number.parseInt(match[1], 10);
     if (!Number.isInteger(pid) || pid <= 0) continue;
@@ -221,16 +223,27 @@ export function parseWindowsGpuProcessMemory(counterText: string): Map<number, n
 
 /**
  * Sums GPU memory for PIDs that belong to LlamaForge, including name-based matches
- * and multi-GPU tensor-split rows that share the same PID across multiple devices.
+ * when active owned PIDs exist and multi-GPU tensor-split rows that share the same
+ * PID across multiple devices.
+ *
+ * When `ownedPids` is empty (idle server), returns `0` so foreign `llama-server`
+ * processes are never attributed to LlamaForge.
  *
  * @param rows - GPU process samples.
  * @param ownedPids - Process identifiers in the LlamaForge tree.
+ * @param matchByLlamaName - Whether to also match by `llama-server` executable name when `ownedPids` is non-empty.
  * @returns Attributed VRAM in bytes.
  */
-export function attributeGpuMemoryBytes(rows: GpuProcessUsage[], ownedPids: Set<number>): number {
+export function attributeGpuMemoryBytes(
+  rows: GpuProcessUsage[],
+  ownedPids: Set<number>,
+  matchByLlamaName = true,
+): number {
+  if (ownedPids.size === 0) return 0;
   let total = 0;
   for (const row of rows) {
-    const owned = ownedPids.has(row.pid) || isLlamaServerProcessName(row.processName);
+    const owned =
+      ownedPids.has(row.pid) || (matchByLlamaName && isLlamaServerProcessName(row.processName));
     if (!owned || row.memoryBytes === null) continue;
     total += row.memoryBytes;
   }
@@ -390,17 +403,16 @@ async function loadWindowsProcessRecords(powershellPath: string): Promise<Window
 }
 
 /**
- * Executes a command and returns stdout, treating launch failures as empty output.
- *
- * Stderr is drained in parallel so nvidia-smi cannot deadlock on a full pipe.
- * Non-zero exit codes still return stdout because nvidia-smi often prints a
- * usable table while exiting with a warning status.
+ * Executes a command and returns stdout along with its exit status.
  *
  * @param command - Executable path and arguments.
  * @param timeoutMs - Wall-clock limit before the process is killed.
- * @returns Captured standard output, or an empty string on failure.
+ * @returns Captured standard output and exit code (`null` on spawn error or timeout).
  */
-async function execQuiet(command: string[], timeoutMs = 8000): Promise<string> {
+async function execQuietWithStatus(
+  command: string[],
+  timeoutMs = 8000,
+): Promise<{ stdout: string; exitCode: number | null }> {
   processSpawnObserver?.(command);
   try {
     const proc = spawn(command, {
@@ -408,8 +420,10 @@ async function execQuiet(command: string[], timeoutMs = 8000): Promise<string> {
       stderr: "pipe",
       windowsHide: true,
     });
+    let timedOut = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     const timeout = setTimeout(() => {
+      timedOut = true;
       try {
         proc.kill();
       } catch {
@@ -424,19 +438,34 @@ async function execQuiet(command: string[], timeoutMs = 8000): Promise<string> {
       }, 1000);
     }, timeoutMs);
     try {
-      const [stdout] = await Promise.all([
+      const [stdout, , exitCode] = await Promise.all([
         new Response(proc.stdout).text(),
         new Response(proc.stderr).text(),
         proc.exited,
       ]);
-      return stdout;
+      return { stdout, exitCode: timedOut ? null : exitCode };
     } finally {
       clearTimeout(timeout);
       if (killTimer) clearTimeout(killTimer);
     }
   } catch {
-    return "";
+    return { stdout: "", exitCode: null };
   }
+}
+
+/**
+ * Executes a command and returns stdout, treating launch failures as empty output.
+ *
+ * Stderr is drained in parallel so nvidia-smi cannot deadlock on a full pipe.
+ * Non-zero exit codes still return stdout because nvidia-smi often prints a
+ * usable table while exiting with a warning status.
+ *
+ * @param command - Executable path and arguments.
+ * @param timeoutMs - Wall-clock limit before the process is killed.
+ * @returns Captured standard output, or an empty string on failure.
+ */
+async function execQuiet(command: string[], timeoutMs = 8000): Promise<string> {
+  return (await execQuietWithStatus(command, timeoutMs)).stdout;
 }
 
 /**
@@ -505,17 +534,18 @@ async function listChildPids(parentPid: number, powershellPath: string): Promise
       .filter((pid) => Number.isInteger(pid) && pid > 0);
   }
 
-  const powershellOutput = await execQuiet([
+  const powershellResult = await execQuietWithStatus([
     powershellPath,
     "-NoProfile",
     "-Command",
     `Get-CimInstance Win32_Process -Filter "ParentProcessId=${parentPid}" | Select-Object -ExpandProperty ProcessId`,
   ]);
-  const fromPowershell = powershellOutput
-    .split(/\s+/)
-    .map((value) => Number.parseInt(value, 10))
-    .filter((pid) => Number.isInteger(pid) && pid > 0);
-  if (fromPowershell.length > 0) return fromPowershell;
+  if (powershellResult.exitCode === 0) {
+    return powershellResult.stdout
+      .split(/\s+/)
+      .map((value) => Number.parseInt(value, 10))
+      .filter((pid) => Number.isInteger(pid) && pid > 0);
+  }
 
   const output = await execQuiet([
     "wmic",
@@ -552,39 +582,6 @@ async function collectProcessTree(rootPid: number, powershellPath: string): Prom
     for (const child of children) queue.push(child);
   }
   return [...seen];
-}
-
-/**
- * Discovers llama-server PIDs by image name so VRAM/RAM attribution does not
- * depend on a complete parent/child walk (wmic is often missing on Windows).
- *
- * @returns PIDs whose executable name matches llama-server, paired with RSS when known.
- */
-async function findLlamaServerProcessesByName(): Promise<Map<number, number>> {
-  const found = new Map<number, number>();
-  if (process.platform === "win32") {
-    const output = await execQuiet([
-      "tasklist",
-      "/FI",
-      "IMAGENAME eq llama-server.exe",
-      "/FO",
-      "CSV",
-      "/NH",
-    ]);
-    for (const line of output.split(/\r?\n/)) {
-      const parsed = parseTasklistRow(line);
-      if (parsed && isLlamaServerProcessName(parsed.imageName)) {
-        found.set(parsed.pid, parsed.workingSetBytes);
-      }
-    }
-    return found;
-  }
-  const output = await execQuiet(["pgrep", "-x", "llama-server"]);
-  for (const token of output.split(/\s+/)) {
-    const pid = Number.parseInt(token, 10);
-    if (Number.isInteger(pid) && pid > 0) found.set(pid, 0);
-  }
-  return found;
 }
 
 /**
@@ -701,16 +698,8 @@ export async function getAppProcessUsage(): Promise<AppProcessUsage> {
 async function sampleAppProcessUsage(): Promise<AppProcessUsage> {
   const bunPid = process.pid;
   const llamaPid = getActiveServerPid();
-  const settings = await loadSettings();
-  const powershellPath = settings.powershellPath || "powershell";
-  const windowsRecords =
-    process.platform === "win32" ? await loadWindowsProcessRecords(powershellPath) : null;
-  const hasWindowsRecords = windowsRecords !== null && windowsRecords.length > 0;
-  const namedLlama = hasWindowsRecords
-    ? summarizeWindowsProcessSnapshot(windowsRecords, null).llamaServer
-    : await findLlamaServerProcessesByName();
-
-  if (!llamaPid && namedLlama.size === 0) {
+  if (!llamaPid) {
+    // No model loaded by LlamaForge — never attribute unrelated foreign llama-server processes.
     lastProcessUsage = {
       ramBytes: process.memoryUsage().rss,
       vramBytes: 0,
@@ -720,44 +709,34 @@ async function sampleAppProcessUsage(): Promise<AppProcessUsage> {
     return lastProcessUsage;
   }
 
+  const settings = await loadSettings();
+  const powershellPath = settings.powershellPath || "powershell";
+  const windowsRecords =
+    process.platform === "win32" ? await loadWindowsProcessRecords(powershellPath) : null;
+  const hasWindowsRecords = windowsRecords !== null && windowsRecords.length > 0;
   const nvidiaSmi = settings.nvidiaSmiPath || "nvidia-smi";
   const windowsSummary = hasWindowsRecords
     ? summarizeWindowsProcessSnapshot(windowsRecords, llamaPid)
     : null;
   const llamaTree = windowsSummary
     ? windowsSummary.treePids
-    : llamaPid
-      ? await collectProcessTree(llamaPid, powershellPath)
-      : [];
-  const ramPids = new Set<number>([bunPid, ...llamaTree, ...namedLlama.keys()]);
+    : await collectProcessTree(llamaPid, powershellPath);
+  const ownedPids = new Set<number>([bunPid, ...llamaTree]);
   const gpuRows = await collectGpuProcessUsage(nvidiaSmi, powershellPath);
-  for (const row of gpuRows) {
-    if (isLlamaServerProcessName(row.processName) || (llamaPid !== null && row.pid === llamaPid)) {
-      ramPids.add(row.pid);
-    }
-  }
 
   let ramBytes = 0;
   const countedRam = new Set<number>();
   ramBytes += process.memoryUsage().rss;
   countedRam.add(bunPid);
 
-  for (const [pid, workingSet] of namedLlama) {
-    if (countedRam.has(pid)) continue;
-    const known = windowsSummary?.rssByPid.get(pid);
-    ramBytes +=
-      workingSet > 0 ? workingSet : known && known > 0 ? known : await readProcessRssBytes(pid);
-    countedRam.add(pid);
-  }
-
-  for (const pid of ramPids) {
+  for (const pid of ownedPids) {
     if (countedRam.has(pid)) continue;
     const known = windowsSummary?.rssByPid.get(pid);
     ramBytes += known && known > 0 ? known : await readProcessRssBytes(pid);
     countedRam.add(pid);
   }
 
-  const vramBytes = attributeGpuMemoryBytes(gpuRows, ramPids);
+  const vramBytes = attributeGpuMemoryBytes(gpuRows, ownedPids, false);
 
   lastProcessUsage = {
     ramBytes,

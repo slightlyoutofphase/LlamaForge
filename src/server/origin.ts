@@ -7,6 +7,45 @@
  */
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
+const STRICT_HOST_HEADER_RE = /^(?:(\[[0-9a-fA-F:.]+\])|([a-zA-Z0-9.-]+))(?::(\d{1,5}))?$/;
+const DIST_BUNDLE_PATH_RE = /(?:^|[\\/])dist[\\/]server[\\/]/;
+
+/**
+ * Parses and validates an HTTP `Host` header value using strict `host[:port]` syntax.
+ *
+ * Rejects userinfo (`user@host`), paths, queries, fragments, and out-of-range ports
+ * that `new URL("http://" + hostHeader)` would otherwise accept.
+ *
+ * @param hostHeader - Raw HTTP `Host` header value.
+ * @returns Normalized hostname when valid, or `null` when malformed.
+ */
+function parseStrictHostHeader(hostHeader: string): string | null {
+  const trimmed = hostHeader.trim();
+  const match = STRICT_HOST_HEADER_RE.exec(trimmed);
+  if (!match) return null;
+  const rawPort = match[3];
+  if (rawPort !== undefined) {
+    const portNum = Number(rawPort);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return null;
+    }
+  }
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return null;
+    }
+    return normalizeHostname(parsed.hostname) || null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Normalizes a hostname for loopback comparison, stripping optional IPv6 brackets.
@@ -36,10 +75,15 @@ function effectivePort(parsed: URL): string {
 /**
  * Returns whether the current process is running in production mode.
  *
- * @returns `true` when `NODE_ENV === "production"` or running from a built `dist` bundle.
+ * @param nodeEnv - Optional `NODE_ENV` value (defaults to `process.env.NODE_ENV`).
+ * @param entrypoint - Optional script entrypoint path (defaults to `Bun.argv[1]`).
+ * @returns `true` when `NODE_ENV === "production"` or running from a built `dist/server/` bundle.
  */
-function isProductionMode(): boolean {
-  return process.env.NODE_ENV === "production" || Boolean(Bun.argv[1]?.includes("dist"));
+export function isProductionMode(
+  nodeEnv: string | undefined = process.env.NODE_ENV,
+  entrypoint: string = Bun.argv[1] ?? "",
+): boolean {
+  return nodeEnv === "production" || DIST_BUNDLE_PATH_RE.test(entrypoint);
 }
 
 /**
@@ -92,12 +136,8 @@ export function parseOriginHostname(origin: string | null): string | null {
  */
 export function getRequestHostname(req: Request): string {
   const hostHeader = req.headers.get("Host");
-  if (hostHeader) {
-    try {
-      return normalizeHostname(new URL(`http://${hostHeader}`).hostname);
-    } catch {
-      return "";
-    }
+  if (hostHeader !== null) {
+    return parseStrictHostHeader(hostHeader) ?? "";
   }
   try {
     return normalizeHostname(new URL(req.url).hostname);
@@ -122,12 +162,8 @@ export function isAllowedHostHeader(
 ): boolean {
   const hostHeader = req.headers.get("Host");
   if (hostHeader !== null) {
-    try {
-      const parsedHost = normalizeHostname(new URL(`http://${hostHeader}`).hostname);
-      if (!parsedHost || !allowedHosts.has(parsedHost)) {
-        return false;
-      }
-    } catch {
+    const parsedHost = parseStrictHostHeader(hostHeader);
+    if (!parsedHost || !allowedHosts.has(parsedHost)) {
       return false;
     }
   }

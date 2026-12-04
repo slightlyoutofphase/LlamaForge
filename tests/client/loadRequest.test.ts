@@ -275,4 +275,45 @@ describe("planModelLoad", () => {
     expect(plan.request.chatTemplateContent).toBeUndefined();
     expect(plan.request.thinkingTagOverride).toBeUndefined();
   });
+
+  it("strips stale specDraftModelPath when specType is off", () => {
+    const plan = planModelLoad(
+      model({ draftModelPath: "D:/models/detected.gguf", draftSpecType: "draft-simple" }),
+      preset({
+        config: {
+          ...createDefaultLoadConfig(modelPath),
+          specType: "off",
+          specDraftModelPath: "D:/models/stale-draft.gguf",
+        },
+      }),
+      [],
+    );
+    expect(plan.kind).toBe("load");
+    if (plan.kind !== "load") return;
+    expect(plan.request.specDraftModelPath).toBeUndefined();
+  });
+
+  it("guards incompatible media from chatMediaSummary even when attachments are outside the loaded page", () => {
+    const textOnlyModel = model({
+      metadata: ggufDisplayMetadata({ hasVisionEncoder: false, hasAudioEncoder: false }),
+    });
+    const visionGuard = planModelLoad(textOnlyModel, preset(), [textMessage("recent-1")], {
+      hasVision: true,
+      hasAudio: false,
+    });
+    expect(visionGuard.kind).toBe("guard");
+    if (visionGuard.kind === "guard") {
+      expect(visionGuard.reason).toBe("vision");
+      expect(visionGuard.messages).toEqual([]);
+    }
+
+    const bothGuard = planModelLoad(textOnlyModel, preset(), [textMessage("recent-1")], {
+      hasVision: true,
+      hasAudio: true,
+    });
+    expect(bothGuard.kind).toBe("guard");
+    if (bothGuard.kind === "guard") {
+      expect(bothGuard.reason).toBe("both");
+    }
+  });
 });

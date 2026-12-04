@@ -354,4 +354,116 @@ describe("tools", () => {
     expect(resolveToolApproval("tc-dup", true, undefined, "chat-dup")).toBe("resolved");
     expect((await dup2).approved).toBe(true);
   });
+
+  it("scopes pending approvals by chatId so concurrent chats reusing call_0 do not cancel each other", async () => {
+    const chatA = waitForToolApproval("chat-A", "call_0", "gen-A");
+    const chatB = waitForToolApproval("chat-B", "call_0", "gen-B");
+
+    expect(resolveToolApproval("call_0", true, '{"a":1}', "chat-A")).toBe("resolved");
+    expect(resolveToolApproval("call_0", false, undefined, "chat-B")).toBe("resolved");
+
+    expect(await chatA).toEqual({ approved: true, editedArguments: '{"a":1}', reason: "approved" });
+    expect(await chatB).toEqual({
+      approved: false,
+      editedArguments: undefined,
+      reason: "rejected",
+    });
+  });
+
+  it("enforces allowedTools, execution timeouts, abort signals, and result clamping in executeTool", async () => {
+    const { MAX_TOOL_RESULT_CHARS } = await import("../../src/server/tools");
+    const fsMod = await import("node:fs/promises");
+    const osMod = await import("node:os");
+    const pathMod = await import("node:path");
+    const { __setUserToolDirectories } = await import("../../src/server/toolRegistry");
+
+    // Allowlist check blocks enabled-in-registry tools not in the active preset set.
+    const blocked = JSON.parse(
+      await executeTool("calculate", JSON.stringify({ expression: "2+2" }), {
+        allowedTools: new Set(["get_datetime"]),
+      }),
+    );
+    expect(blocked.error).toContain("not enabled in the active inference preset");
+
+    // User tools testing timeout, abort signal propagation, and oversized output clamping.
+    const tmpToolsDir = await fsMod.mkdtemp(
+      pathMod.join(osMod.tmpdir(), "llamaforge-tools-guard-"),
+    );
+    await Bun.write(
+      pathMod.join(tmpToolsDir, "slow_tool.ts"),
+      `export default {
+        name: "slow_tool",
+        description: "Waits for timeout or abort",
+        parameters: { type: "object", properties: {} },
+        execute(_args, ctx) {
+          return new Promise((resolve) => {
+            const timer = setTimeout(() => resolve({ ok: true }), 5000);
+            ctx?.signal?.addEventListener("abort", () => {
+              clearTimeout(timer);
+              resolve({ aborted: true });
+            });
+          });
+        },
+      };`,
+    );
+    await Bun.write(
+      pathMod.join(tmpToolsDir, "huge_tool.ts"),
+      `export default {
+        name: "huge_tool",
+        description: "Returns a giant payload",
+        parameters: { type: "object", properties: {} },
+        execute() {
+          return { text: "Z".repeat(300000) };
+        },
+      };`,
+    );
+    __setUserToolDirectories([tmpToolsDir]);
+    try {
+      const timedOut = JSON.parse(await executeTool("slow_tool", "{}", { timeoutMs: 30 }));
+      expect(timedOut.error).toContain("timed out");
+
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 15);
+      const cancelled = JSON.parse(
+        await executeTool("slow_tool", "{}", { signal: ac.signal, timeoutMs: 5000 }),
+      );
+      expect(cancelled.error).toContain("cancelled");
+
+      const hugeRaw = await executeTool("huge_tool", "{}");
+      expect(hugeRaw.length).toBeLessThanOrEqual(MAX_TOOL_RESULT_CHARS);
+      const hugeParsed = JSON.parse(hugeRaw);
+      expect(hugeParsed.truncated).toBe(true);
+      expect(hugeParsed.originalLength).toBeGreaterThan(MAX_TOOL_RESULT_CHARS);
+    } finally {
+      __setUserToolDirectories(null);
+      await fsMod.rm(tmpToolsDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks oversized matrix multiplication and broadcasted elementwise allocations in calculate", async () => {
+    for (const expr of [
+      "ones(1000, 1) * ones(1, 1000)",
+      "ones(1000, 1) + ones(1, 1000)",
+      "ones(1000, 1) - ones(1, 1000)",
+      "ones(1000, 1) .* ones(1, 1000)",
+      "ones(1000, 1) ./ ones(1, 1000)",
+      "ones(1000, 1) .^ ones(1, 1000)",
+      "ones(1000, 1) / ones(1000, 1)",
+    ]) {
+      const parsed = JSON.parse(
+        await executeTool("calculate", JSON.stringify({ expression: expr })),
+      );
+      expect(parsed.error).toContain("10,000");
+    }
+
+    // Small matrix multiplication and scalar arithmetic continue to work normally.
+    const smallMat = JSON.parse(
+      await executeTool(
+        "calculate",
+        JSON.stringify({ expression: "[[1, 2], [3, 4]] * [[2, 0], [1, 2]]" }),
+      ),
+    );
+    expect(smallMat.error).toBeUndefined();
+    expect(smallMat.result).toBe("[[4, 4], [10, 8]]");
+  });
 });

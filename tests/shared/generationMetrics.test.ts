@@ -110,6 +110,25 @@ describe("generationMetrics", () => {
     });
     delete legacyEvaluated.tokens_cached;
     expect(contextOccupancyTokens(legacyEvaluated)).toBe(25);
+
+    const legacyCachedWithoutEvaluated = timings({
+      tokens_cached: 120,
+      prompt_n: 15,
+    });
+    delete legacyCachedWithoutEvaluated.tokens_evaluated;
+    expect(readPromptCacheCounts(legacyCachedWithoutEvaluated)).toEqual({
+      cachedPromptTokens: 120,
+      evaluatedPromptTokens: 135,
+    });
+
+    const legacyCachedExceedsEvaluated = timings({
+      tokens_cached: 50,
+      tokens_evaluated: 20,
+    });
+    expect(readPromptCacheCounts(legacyCachedExceedsEvaluated)).toEqual({
+      cachedPromptTokens: 50,
+      evaluatedPromptTokens: 50,
+    });
   });
 
   it("builds thinking headers for live and completed traces", () => {

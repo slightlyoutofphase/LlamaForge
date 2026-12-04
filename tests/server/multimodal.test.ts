@@ -288,7 +288,7 @@ describe("multimodal", () => {
     expect(Array.isArray(res)).toBe(true);
     const parts = res as any[];
     expect(parts[0].type).toBe("image_url");
-    expect(parts[0].image_url.url).toBe("file://attachments/img.png");
+    expect(parts[0].image_url.url).toBe("file://img.png");
     expect(parts[1].type).toBe("text");
     expect(parts[1].text).toBe("Look at this");
   });
@@ -328,7 +328,7 @@ describe("multimodal", () => {
     expect(Array.isArray(res)).toBe(true);
     const parts = res as any[];
     expect(parts[0].type).toBe("input_audio");
-    expect(parts[0].input_audio.url).toBe("file://attachments/audio.wav");
+    expect(parts[0].input_audio.url).toBe("file://audio.wav");
     expect(parts[1].type).toBe("text");
     expect(parts[1].text).toBe("Listen to this");
   });
@@ -350,7 +350,7 @@ describe("multimodal", () => {
     expect(Array.isArray(res)).toBe(true);
     const parts = res as any[];
     expect(parts[0].type).toBe("input_video");
-    expect(parts[0].input_video.url).toBe("file://attachments/video.mp4");
+    expect(parts[0].input_video.url).toBe("file://video.mp4");
     expect(parts[1].type).toBe("text");
     expect(parts[1].text).toBe("Watch this");
   });
@@ -398,7 +398,7 @@ describe("multimodal", () => {
     expect(Array.isArray(res)).toBe(true);
     const parts = res as any[];
     expect(parts[0].type).toBe("image_url");
-    expect(parts[0].image_url.url).toBe("file://attachments/video-frame-001.jpg");
+    expect(parts[0].image_url.url).toBe("file://video-frame-001.jpg");
     expect(parts[1].type).toBe("text");
     expect(parts[1].text).toBe("Watch this");
   });
@@ -522,8 +522,8 @@ describe("multimodal", () => {
     expect(Array.isArray(res)).toBe(true);
     const parts = res as any[];
     expect(parts.map((part) => part.type)).toEqual(["input_audio", "input_video", "text"]);
-    expect(parts[0].input_audio.url).toBe("file://attachments/video.extracted-audio.wav");
-    expect(parts[1].input_video.url).toBe("file://attachments/video.mp4");
+    expect(parts[0].input_audio.url).toBe("file://video.extracted-audio.wav");
+    expect(parts[1].input_video.url).toBe("file://video.mp4");
     expect(parts[2].text).toBe("Watch this");
   });
 
@@ -861,10 +861,10 @@ describe("multimodal", () => {
       "input_video",
       "text",
     ]);
-    expect(parts[0].input_audio.url).toBe("file://attachments/video.extracted-audio.wav");
-    expect(parts[1].input_audio.url).toBe("file://attachments/voice.wav");
-    expect(parts[2].image_url.url).toBe("file://attachments/pic.jpg");
-    expect(parts[3].input_video.url).toBe("file://attachments/video.mp4");
+    expect(parts[0].input_audio.url).toBe("file://video.extracted-audio.wav");
+    expect(parts[1].input_audio.url).toBe("file://voice.wav");
+    expect(parts[2].image_url.url).toBe("file://pic.jpg");
+    expect(parts[3].input_video.url).toBe("file://video.mp4");
   });
 
   it("rejects traversal in processUpload and restricts resolveStoredAttachmentPath to attachments/", async () => {
@@ -906,6 +906,47 @@ describe("multimodal", () => {
     ]);
     expect(res as string).toContain("First notes");
     expect(res as string).toContain("Second notes");
+  });
+
+  it("caps text decoding on processUpload and rolls back written files when DB insert fails", async () => {
+    const db = getDb();
+    db.prepare("INSERT INTO chats (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)").run(
+      "chat-cap",
+      "Cap Chat",
+      1,
+      1,
+    );
+    db.prepare(
+      "INSERT INTO messages (id, chat_id, role, content, raw_content, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run("msg-cap", "chat-cap", "user", "hi", "hi", 0, 1);
+
+    const largeBytes = new TextEncoder().encode("X".repeat(300_000));
+    const uploaded = await processUpload(
+      "chat-cap",
+      "msg-cap",
+      "huge.txt",
+      "text/plain",
+      largeBytes.buffer,
+    );
+    expect(uploaded.textTruncated).toBe(true);
+    expect(uploaded.extractedText?.length ?? 0).toBeLessThanOrEqual(12_000);
+    const absWritten = path.join(getAppDataDir(), ...uploaded.filePath.split("/"));
+    await fs.rm(absWritten, { force: true });
+
+    // Violate foreign key (non-existent message_id) so SQLite INSERT throws; file must be unlinked.
+    const failDir = path.join(getAppDataDir(), "attachments", "chat-cap", "missing-msg-rollback");
+    await expect(
+      processUpload(
+        "chat-cap",
+        "missing-msg-rollback",
+        "leak.txt",
+        "text/plain",
+        new TextEncoder().encode("should not leak").buffer,
+      ),
+    ).rejects.toThrow();
+    const entries = await fs.readdir(failDir).catch(() => []);
+    expect(entries).toEqual([]);
+    await fs.rm(failDir, { recursive: true, force: true });
   });
 
   afterAll(() => {

@@ -203,9 +203,45 @@ function hasSameAttachments(
       attachment?.filePath === nextAttachment?.filePath &&
       attachment?.fileName === nextAttachment?.fileName &&
       attachment?.virBudget === nextAttachment?.virBudget &&
+      attachment?.textTruncated === nextAttachment?.textTruncated &&
       attachment?.createdAt === nextAttachment?.createdAt
     );
   });
+}
+
+/**
+ * Compares the tool-result entries relevant to a single message so unrelated
+ * tool results later in the transcript do not invalidate memoized historical bubbles.
+ *
+ * @param toolCallsJson - Raw tool-call JSON on the message.
+ * @param prevMap - Previous map of toolCallId to tool-result message.
+ * @param nextMap - Next map of toolCallId to tool-result message.
+ * @returns `true` when every tool call on this message has the same result entry.
+ */
+function hasSameToolResults(
+  toolCallsJson: string | undefined,
+  prevMap: ReadonlyMap<string, ChatMessage> | undefined,
+  nextMap: ReadonlyMap<string, ChatMessage> | undefined,
+): boolean {
+  if (prevMap === nextMap) return true;
+  if (!toolCallsJson) return true;
+  const calls = parseToolCallsJson(toolCallsJson);
+  if (!calls || calls.length === 0) return true;
+  return calls.every((call) => prevMap?.get(call.id) === nextMap?.get(call.id));
+}
+
+/**
+ * Encodes each segment of a relative attachment path for safe inclusion in `/api/attachments/...` URLs.
+ *
+ * @param filePath - Stored relative attachment path.
+ * @returns Path with each segment percent-encoded while preserving `/` separators.
+ */
+export function encodeAttachmentPath(filePath: string): string {
+  return filePath
+    .replace(/\\/g, "/")
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
 }
 
 /**
@@ -221,7 +257,7 @@ export function resolveVideoAttachmentSrc(
   isGenerating: boolean,
 ): string | undefined {
   if (isGenerating) return undefined;
-  return `/api/attachments/${filePath}`;
+  return `/api/attachments/${encodeAttachmentPath(filePath)}`;
 }
 
 /**
@@ -250,6 +286,12 @@ interface MessageBubbleProps {
   bubbleStyle?: "bubble" | "flat" | "compact";
   /** Whether this message is currently being streamed/written by the assistant. */
   isStreaming?: boolean;
+  /** Precomputed map from `toolCallId` to its tool-result message. */
+  toolResultsByCallId?: ReadonlyMap<string, ChatMessage>;
+  /** Whether this message is the latest assistant message in the chat. */
+  isLatestAssistant?: boolean;
+  /** Active tool call ID awaiting user approval for this message (`"__any__"` when unspecified), or `null`. */
+  activePendingToolCallId?: string | null;
   /** Callback triggered when the user saves an edit to their own or assistant's message. */
   onEdit: (id: string, newContent: string) => void | Promise<void>;
   /** Callback to branch the chat history from this message. */
@@ -280,6 +322,9 @@ export const MessageBubble = React.memo(
     message,
     bubbleStyle = "bubble",
     isStreaming,
+    toolResultsByCallId,
+    isLatestAssistant,
+    activePendingToolCallId,
     onEdit,
     onBranch,
     onRegenerate,
@@ -364,7 +409,7 @@ export const MessageBubble = React.memo(
      * @returns No return value.
      */
     const handleCopy = async () => {
-      const copied = await copyTextToClipboard(message.content);
+      const copied = await copyTextToClipboard(renderedContent);
       if (!copied) {
         useAppStore
           .getState()
@@ -415,7 +460,7 @@ export const MessageBubble = React.memo(
                 return (
                   <img
                     key={att.id}
-                    src={`/api/attachments/${att.filePath}`}
+                    src={`/api/attachments/${encodeAttachmentPath(att.filePath)}`}
                     alt={att.fileName}
                     className="max-h-32 rounded-xl border border-[var(--color-border)] object-contain bg-black/20"
                     referrerPolicy="no-referrer"
@@ -426,7 +471,7 @@ export const MessageBubble = React.memo(
                 return (
                   <audio
                     key={att.id}
-                    src={`/api/attachments/${att.filePath}`}
+                    src={`/api/attachments/${encodeAttachmentPath(att.filePath)}`}
                     controls
                     className="h-10 border border-[var(--color-border)] rounded-full">
                     <track kind="captions" />
@@ -508,6 +553,8 @@ export const MessageBubble = React.memo(
                   !!isStreaming,
                   message.thinkingContent,
                   message.content,
+                  Boolean(toolCalls && toolCalls.length > 0),
+                  metrics?.thinkingDurationMs,
                 )}
                 durationMs={metrics?.thinkingDurationMs}
               />
@@ -536,11 +583,25 @@ export const MessageBubble = React.memo(
         {toolCalls &&
           Array.isArray(toolCalls) &&
           toolCalls.map((tc) => {
+            const precomputedResult = toolResultsByCallId
+              ? (toolResultsByCallId.get(tc.id) ?? null)
+              : undefined;
+            const precomputedPending =
+              isLatestAssistant !== undefined && activePendingToolCallId !== undefined
+                ? Boolean(
+                    isLatestAssistant &&
+                    activePendingToolCallId !== null &&
+                    (activePendingToolCallId === "__any__" || activePendingToolCallId === tc.id),
+                  )
+                : undefined;
             return (
               <ToolCard
                 key={tc.id}
                 messageId={message.id}
                 toolCall={tc}
+                resultMsg={precomputedResult}
+                isLatestAssistant={isLatestAssistant}
+                isPendingApproval={precomputedPending}
                 onApprove={(id, args) => approveToolCall(message.id, id, true, args)}
                 onReject={(id) => approveToolCall(message.id, id, false)}
               />
@@ -571,15 +632,28 @@ export const MessageBubble = React.memo(
   },
   (prev, next) => {
     return (
+      prev.message.id === next.message.id &&
+      prev.message.role === next.message.role &&
       prev.message.content === next.message.content &&
       prev.message.rawContent === next.message.rawContent &&
       prev.message.thinkingContent === next.message.thinkingContent &&
       hasSameAttachments(prev.message.attachments, next.message.attachments) &&
       hasSameMetrics(prev.message.metrics, next.message.metrics) &&
       prev.message.toolCallsJson === next.message.toolCallsJson &&
+      hasSameToolResults(
+        next.message.toolCallsJson,
+        prev.toolResultsByCallId,
+        next.toolResultsByCallId,
+      ) &&
       prev.isStreaming === next.isStreaming &&
-      prev.message.id === next.message.id &&
-      prev.bubbleStyle === next.bubbleStyle
+      prev.isLatestAssistant === next.isLatestAssistant &&
+      prev.activePendingToolCallId === next.activePendingToolCallId &&
+      prev.bubbleStyle === next.bubbleStyle &&
+      prev.onEdit === next.onEdit &&
+      prev.onBranch === next.onBranch &&
+      prev.onRegenerate === next.onRegenerate &&
+      prev.onContinue === next.onContinue &&
+      prev.onDelete === next.onDelete
     );
   },
 );

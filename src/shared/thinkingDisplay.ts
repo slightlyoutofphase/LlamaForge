@@ -34,18 +34,28 @@ export function normalizeThinkingTrace(content: string): string {
  * Whether the thinking block should show the live timer and spinner.
  *
  * Thinking is live only while thoughts are still arriving. The first visible
- * answer character means the model has left the think block, even if tokens
- * are still streaming into the final message.
+ * answer character, an emitted tool call, or a finalized thinking duration all
+ * mean the model has left the think block, even if tokens are still streaming.
  *
  * @param isStreaming - Whether this assistant row is the in-flight generation.
  * @param thinkingContent - Thinking trace captured so far, if any.
  * @param visibleContent - Visible assistant reply text captured so far.
+ * @param hasToolCalls - Whether the assistant message already has tool calls.
+ * @param thinkingDurationMs - Finalized thinking duration once the think block closed.
  * @returns `true` when the thought bubble should keep counting.
  */
 export function isThinkingTraceLive(
   isStreaming: boolean,
   thinkingContent: string | undefined,
   visibleContent: string,
+  hasToolCalls = false,
+  thinkingDurationMs?: number,
 ): boolean {
-  return Boolean(isStreaming && thinkingContent && visibleContent.length === 0);
+  return Boolean(
+    isStreaming &&
+    thinkingContent &&
+    visibleContent.length === 0 &&
+    !hasToolCalls &&
+    thinkingDurationMs === undefined,
+  );
 }

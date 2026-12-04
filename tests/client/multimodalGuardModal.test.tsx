@@ -71,4 +71,39 @@ describe("MultimodalGuardModal", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("traps keyboard focus within the dialog and restores trigger focus on close (M21)", () => {
+    const trigger = document.createElement("button");
+    trigger.textContent = "Trigger";
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    try {
+      const view = render(
+        <MultimodalGuardModal
+          reason="vision"
+          incompatibleMessages={[{ id: "m1", position: 0 }]}
+          onClose={() => {}}
+          onNewChat={() => {}}
+        />,
+      );
+
+      const cancelBtn = screen.getByRole("button", { name: /cancel switch/i });
+      const newChatBtn = screen.getByRole("button", { name: /start new chat/i });
+      expect(document.activeElement).toBe(cancelBtn);
+
+      // Shift+Tab on first focusable wraps to last focusable.
+      fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+      expect(document.activeElement).toBe(newChatBtn);
+
+      // Tab on last focusable wraps back to first focusable.
+      fireEvent.keyDown(document, { key: "Tab" });
+      expect(document.activeElement).toBe(cancelBtn);
+
+      view.unmount();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      trigger.remove();
+    }
+  });
 });

@@ -79,4 +79,22 @@ describe("gemma4ChatTemplate", () => {
     const qwen = "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}";
     expect(ensureGemma4GenerationOpensThought(qwen)).toBe(qwen);
   });
+
+  it("does not inject a duplicate thought open when the template already opens thought without LlamaForge's marker", () => {
+    const alreadyOpen = wrapGemma4(`{%- if add_generation_prompt -%}
+ {%- if ns.prev_message_type != 'tool_response' -%}
+ {{- '<|turn>model\\n' -}}
+ {%- if enable_thinking -%}
+ {{- '<|channel>thought\\n' -}}
+ {%- endif -%}
+ {%- endif -%}
+{%- endif -%}`);
+    expect(ensureGemma4GenerationOpensThought(alreadyOpen)).toBe(alreadyOpen);
+
+    const directOpen = wrapGemma4(`{%- if add_generation_prompt -%}
+ {{- '<|turn>model\\n' -}}
+ {{- '<|channel>thought\\n' -}}
+{%- endif -%}`);
+    expect(ensureGemma4GenerationOpensThought(directOpen)).toBe(directOpen);
+  });
 });

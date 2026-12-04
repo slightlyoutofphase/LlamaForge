@@ -10,6 +10,7 @@ import {
   isAllowedOriginHost,
   isAllowedWebSocketOrigin,
   isLoopbackHostname,
+  isProductionMode,
 } from "../../src/server/origin";
 
 describe("origin checks", () => {
@@ -104,5 +105,37 @@ describe("origin checks", () => {
         process.env["NODE_ENV"] = prevEnv;
       }
     }
+  });
+
+  it("rejects Host headers containing userinfo, paths, or invalid ports", () => {
+    for (const badHost of [
+      "evil@127.0.0.1:11435",
+      "127.0.0.1:11435/extra",
+      "127.0.0.1:99999",
+      "127.0.0.1:0",
+      "localhost:abc",
+    ]) {
+      const req = new Request("http://127.0.0.1:11435/api/settings", {
+        headers: { Host: badHost },
+      });
+      expect(isAllowedHostHeader(req)).toBe(false);
+    }
+    expect(
+      isAllowedHostHeader(
+        new Request("http://[::1]:11435/api/settings", { headers: { Host: "[::1]:11435" } }),
+      ),
+    ).toBe(true);
+  });
+
+  it("only treats dist/server entrypoints as production mode, not arbitrary paths containing dist", () => {
+    expect(
+      isProductionMode("development", "/home/user/distributed-apps/llamaforge/src/server/index.ts"),
+    ).toBe(false);
+    expect(
+      isProductionMode("development", "C:\\users\\dist\\llamaforge\\src\\server\\index.ts"),
+    ).toBe(false);
+    expect(isProductionMode("development", "/app/dist/server/index.js")).toBe(true);
+    expect(isProductionMode("development", "D:\\llamaforge\\dist\\server\\index.js")).toBe(true);
+    expect(isProductionMode("production", "/app/src/server/index.ts")).toBe(true);
   });
 });

@@ -124,6 +124,20 @@ export function attachmentContentDisposition(fileName: string, mimeType: string)
 }
 
 /**
+ * Checks whether a `Range` header specifies multiple comma-separated byte ranges.
+ *
+ * Per RFC 9110, servers that do not synthesize `multipart/byteranges` responses
+ * should ignore multi-range headers and return `200 OK` with the full resource
+ * rather than `416 Range Not Satisfiable`.
+ *
+ * @param rangeHeader - Raw `Range` header value.
+ * @returns `true` when multiple byte ranges are requested.
+ */
+function isMultiByteRange(rangeHeader: string): boolean {
+  return /^bytes\s*=.*,/i.test(rangeHeader.trim());
+}
+
+/**
  * Serves a local attachment file, honouring `Range` requests for media playback.
  *
  * @param absPath - Absolute path of a file already verified to be inside the attachments root.
@@ -145,24 +159,27 @@ export async function serveAttachmentFile(
   const fileName = cleanedName || path.basename(absPath);
   const mimeType = resolveAttachmentMime(absPath, file.type || "application/octet-stream");
   const size = file.size;
+  const inlineMedia = isInlineMediaMime(mimeType);
   const disposition = attachmentContentDisposition(fileName, mimeType);
   const baseHeaders: Record<string, string> = {
     "Content-Type": mimeType,
-    "Accept-Ranges": "bytes",
+    ...(inlineMedia ? { "Accept-Ranges": "bytes" } : {}),
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": "default-src 'none'",
     "Content-Disposition": disposition,
   };
 
   const rangeHeader = request.headers.get("Range");
-  if (rangeHeader && isInlineMediaMime(mimeType)) {
+  if (rangeHeader && inlineMedia && !isMultiByteRange(rangeHeader)) {
     const range = parseByteRange(rangeHeader, size);
     if (!range) {
       return new Response("Range Not Satisfiable", {
         status: 416,
         headers: {
-          ...baseHeaders,
+          "Content-Type": "text/plain; charset=utf-8",
           "Content-Range": `bytes */${size}`,
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "default-src 'none'",
         },
       });
     }

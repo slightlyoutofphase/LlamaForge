@@ -17,6 +17,50 @@ const DEFAULT_SETTINGS: AppSettings = {
 const MIN_PORT = 1;
 const MAX_PORT = 65535;
 
+/** Allowed top-level keys of {@link AppSettings}; unknown fields are stripped on read and write. */
+const APP_SETTINGS_KEYS = new Set<string>([
+  "serverPort",
+  "modelsPath",
+  "llamaServerPath",
+  "nvidiaSmiPath",
+  "rocmSmiPath",
+  "sysctlPath",
+  "systemProfilerPath",
+  "powershellPath",
+  "theme",
+  "accentColor",
+  "fontSize",
+  "chatBubbleStyle",
+  "autonameEnabled",
+  "defaultInferencePresetId",
+  "defaultSystemPromptPresetId",
+  "autoloadLastModel",
+  "includeVideoAudio",
+  "llamaPortRangeMin",
+  "llamaPortRangeMax",
+  "requestTimeoutSeconds",
+  "logLevel",
+  "showConsoleOnStartup",
+  "lastLoadConfig",
+  "lastLoadThinkingTagOverride",
+]);
+
+/**
+ * Copies only whitelisted {@link AppSettings} keys from an arbitrary object.
+ *
+ * @param input - Raw settings object from persistence or an HTTP payload.
+ * @returns Partial settings containing only recognized keys.
+ */
+function pickAllowedSettings(input: Partial<AppSettings>): Partial<AppSettings> {
+  const picked: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (APP_SETTINGS_KEYS.has(key)) {
+      picked[key] = value;
+    }
+  }
+  return picked as Partial<AppSettings>;
+}
+
 export class InvalidSettingsError extends Error {}
 
 /**
@@ -97,14 +141,18 @@ function normalizeAccentColor(value: string | undefined): string {
  * @returns Fully normalized application settings.
  */
 function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
-  const merged = { ...DEFAULT_SETTINGS, ...raw } as AppSettings;
-  const normalizedServerPort = normalizeOptionalPort(raw.serverPort, DEFAULT_SETTINGS.serverPort);
+  const whitelisted = pickAllowedSettings(raw);
+  const merged = { ...DEFAULT_SETTINGS, ...whitelisted } as AppSettings;
+  const normalizedServerPort = normalizeOptionalPort(
+    whitelisted.serverPort,
+    DEFAULT_SETTINGS.serverPort,
+  );
   let llamaPortRangeMin = normalizeOptionalPort(
-    raw.llamaPortRangeMin,
+    whitelisted.llamaPortRangeMin,
     DEFAULT_SETTINGS.llamaPortRangeMin,
   ) as number;
   let llamaPortRangeMax = normalizeOptionalPort(
-    raw.llamaPortRangeMax,
+    whitelisted.llamaPortRangeMax,
     DEFAULT_SETTINGS.llamaPortRangeMax,
   ) as number;
 
@@ -116,17 +164,17 @@ function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
   const normalizedSettings: AppSettings = {
     ...mergedWithoutServerPort,
     fontSize: clampInteger(
-      normalizePositiveNumber(raw.fontSize, DEFAULT_SETTINGS.fontSize),
+      normalizePositiveNumber(whitelisted.fontSize, DEFAULT_SETTINGS.fontSize),
       10,
       32,
     ),
     llamaPortRangeMin,
     llamaPortRangeMax,
     requestTimeoutSeconds: normalizeNonNegativeNumber(
-      raw.requestTimeoutSeconds,
+      whitelisted.requestTimeoutSeconds,
       DEFAULT_SETTINGS.requestTimeoutSeconds,
     ),
-    accentColor: normalizeAccentColor(raw.accentColor ?? merged.accentColor),
+    accentColor: normalizeAccentColor(whitelisted.accentColor ?? merged.accentColor),
     includeVideoAudio:
       typeof merged.includeVideoAudio === "boolean"
         ? merged.includeVideoAudio
@@ -256,7 +304,7 @@ function shouldUseSettingsCache(): boolean {
 export async function loadSettings(): Promise<AppSettings> {
   const dbGeneration = getDbGeneration();
   if (shouldUseSettingsCache() && _cachedSettings && _cachedSettingsGeneration === dbGeneration) {
-    return { ..._cachedSettings };
+    return structuredClone(_cachedSettings);
   }
 
   const db = getDb();
@@ -267,32 +315,32 @@ export async function loadSettings(): Promise<AppSettings> {
 
   if (!row) {
     if (shouldUseSettingsCache()) {
-      _cachedSettings = { ...DEFAULT_SETTINGS };
+      _cachedSettings = structuredClone(DEFAULT_SETTINGS);
       _cachedSettingsGeneration = dbGeneration;
     }
     const { setConfiguredLogLevel } = await import("../logger");
     setConfiguredLogLevel(DEFAULT_SETTINGS.logLevel);
-    return { ...DEFAULT_SETTINGS };
+    return structuredClone(DEFAULT_SETTINGS);
   }
 
   try {
     const parsed = JSON.parse(row.settings_json);
     const normalizedSettings = normalizeSettings(parsed as Partial<AppSettings>);
     if (shouldUseSettingsCache()) {
-      _cachedSettings = normalizedSettings;
+      _cachedSettings = structuredClone(normalizedSettings);
       _cachedSettingsGeneration = dbGeneration;
     }
     const { setConfiguredLogLevel } = await import("../logger");
     setConfiguredLogLevel(normalizedSettings.logLevel);
-    return { ...normalizedSettings };
+    return structuredClone(normalizedSettings);
   } catch (_err) {
     if (shouldUseSettingsCache()) {
-      _cachedSettings = { ...DEFAULT_SETTINGS };
+      _cachedSettings = structuredClone(DEFAULT_SETTINGS);
       _cachedSettingsGeneration = dbGeneration;
     }
     const { setConfiguredLogLevel } = await import("../logger");
     setConfiguredLogLevel(DEFAULT_SETTINGS.logLevel);
-    return { ...DEFAULT_SETTINGS };
+    return structuredClone(DEFAULT_SETTINGS);
   }
 }
 
@@ -336,16 +384,17 @@ export async function saveSettings(updates: Partial<AppSettings>): Promise<void>
     _cachedSettings = null;
     _cachedSettingsGeneration = null;
     const current = await loadSettings();
-    const merged = { ...current, ...updates } as AppSettings;
+    const whitelistedUpdates = pickAllowedSettings(updates);
+    const merged = { ...current, ...whitelistedUpdates } as AppSettings;
     validateMergedSettings(merged);
     const normalized = normalizeSettings(merged);
 
     const db = getDb();
     const stmt = db.prepare("INSERT OR REPLACE INTO settings (id, settings_json) VALUES (1, ?)");
     stmt.run(JSON.stringify(normalized));
-    // Update cache with the merged result
+    // Update cache with an isolated clone of the merged result
     if (shouldUseSettingsCache()) {
-      _cachedSettings = normalized;
+      _cachedSettings = structuredClone(normalized);
       _cachedSettingsGeneration = getDbGeneration();
     }
     const { setConfiguredLogLevel } = await import("../logger");

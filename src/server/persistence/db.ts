@@ -88,8 +88,18 @@ function migrateChatsParentDeleteSetNull(db: Database): void {
           model_path, system_preset_id, inference_preset_id
         )
         SELECT
-          id, name, created_at, updated_at, parent_id, is_branch,
-          model_path, system_preset_id, inference_preset_id
+          id,
+          name,
+          created_at,
+          updated_at,
+          CASE
+            WHEN parent_id IS NOT NULL AND parent_id IN (SELECT id FROM chats) THEN parent_id
+            ELSE NULL
+          END,
+          is_branch,
+          model_path,
+          system_preset_id,
+          inference_preset_id
         FROM chats;
       `);
       db.exec("DROP TABLE chats;");
@@ -208,6 +218,73 @@ export function getDbGeneration(): number {
   return _dbGeneration;
 }
 
+const LATEST_DB_VERSION = 5;
+
+/**
+ * Returns whether an error thrown by SQLite indicates on-disk database corruption
+ * (`SQLITE_CORRUPT` or `SQLITE_NOTADB`) rather than a transient operational error
+ * such as `SQLITE_BUSY`, `EACCES`, or `EMFILE`.
+ *
+ * @param err - Error thrown while opening or probing the SQLite database.
+ * @returns `true` only when SQLite reported file corruption or a non-database file.
+ */
+export function isSqliteCorruptionError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    const text = String(err).toLowerCase();
+    return (
+      text.includes("sqlite_corrupt") ||
+      text.includes("sqlite_notadb") ||
+      text.includes("database disk image is malformed") ||
+      text.includes("file is not a database")
+    );
+  }
+  const record = err as { code?: unknown; errno?: unknown; message?: unknown };
+  const code = typeof record.code === "string" ? record.code.toUpperCase() : "";
+  if (code.startsWith("SQLITE_CORRUPT") || code.startsWith("SQLITE_NOTADB")) {
+    return true;
+  }
+  if (record.errno === 11 || record.errno === 26) {
+    return true;
+  }
+  const message = typeof record.message === "string" ? record.message.toLowerCase() : "";
+  return (
+    message.includes("sqlite_corrupt") ||
+    message.includes("sqlite_notadb") ||
+    message.includes("database disk image is malformed") ||
+    message.includes("file is not a database")
+  );
+}
+
+/**
+ * Opens a SQLite database, sets `busy_timeout` before any locking pragmas, and
+ * probes the header/schema so lazy `SQLITE_CORRUPT`/`SQLITE_NOTADB` errors surface
+ * immediately.
+ *
+ * @param resolvedPath - Database file path or `":memory:"`.
+ * @returns The opened database handle and its current `user_version`.
+ */
+function openAndProbeDb(resolvedPath: string): { db: Database; currentVersion: number } {
+  const db = new Database(resolvedPath);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec("PRAGMA foreign_keys = ON;");
+    const currentVersion =
+      db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
+    if (currentVersion <= LATEST_DB_VERSION) {
+      db.exec("PRAGMA journal_mode = WAL;");
+    }
+    db.query("SELECT count(*) FROM sqlite_master").get();
+    return { db, currentVersion };
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // Ignore close error on failed open
+    }
+    throw err;
+  }
+}
+
 /**
  * Returns the singleton Database instance, creating it if necessary.
  *
@@ -227,16 +304,17 @@ export function getDb(path?: string): Database {
     resetDb();
   }
 
-  // M5 fix: graceful handling of DB corruption — attempt recovery instead of dying
+  let currentVersion = 0;
   try {
-    _db = new Database(resolvedPath);
+    const opened = openAndProbeDb(resolvedPath);
+    _db = opened.db;
+    currentVersion = opened.currentVersion;
   } catch (err) {
-    if (resolvedPath === ":memory:") {
-      throw err; // Can't recover in-memory DBs
+    if (resolvedPath === ":memory:" || !isSqliteCorruptionError(err)) {
+      throw err;
     }
     logError(
-      `[db] Failed to open database at ${resolvedPath}. ` +
-        `The file may be corrupted. Attempting recovery by creating a fresh database.`,
+      `[db] Database at ${resolvedPath} is corrupted. Attempting recovery by creating a fresh database.`,
       err,
     );
     // Rename the corrupt file and any WAL/SHM sidecars so the fresh DB starts cleanly
@@ -262,56 +340,11 @@ export function getDb(path?: string): Database {
           `Original error: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
-    _db = new Database(resolvedPath);
+    const fresh = openAndProbeDb(resolvedPath);
+    _db = fresh.db;
+    currentVersion = fresh.currentVersion;
   }
   _dbPath = resolvedPath;
-  // Enable WAL mode for better concurrency and foreign keys
-  _db.exec("PRAGMA journal_mode = WAL;");
-  _db.exec("PRAGMA foreign_keys = ON;");
-  _db.exec("PRAGMA busy_timeout = 5000;");
-  _db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
-  _db.exec("PRAGMA incremental_vacuum;");
-
-  // Every 10 minutes, vacuum 200 unused pages to reclaim space
-  // S3 fix: store interval ID so resetDb() can clear it
-  _vacuumInterval = setInterval(
-    () => {
-      if (_db) {
-        try {
-          _db.exec("PRAGMA incremental_vacuum(200)");
-        } catch (err) {
-          logError("Incremental vacuum failed:", err);
-        }
-      }
-    },
-    10 * 60 * 1000,
-  );
-  _vacuumInterval.unref?.();
-
-  const currentVersion =
-    _db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
-  const LATEST_DB_VERSION = 5;
-  const CHATS_PARENT_FK_MIGRATION_INDEX = 3;
-  const AUTO_VACUUM_MIGRATION_INDEX = 4;
-  const MIGRATIONS: Array<((d: Database) => void) | undefined> = [
-    undefined, // v0 -> v1: initial schema creation is handled by initDbSchema.
-    (d: Database) => {
-      if (hasTable(d, "messages") && !hasColumn(d, "messages", "metrics_json")) {
-        d.run("ALTER TABLE messages ADD COLUMN metrics_json TEXT");
-      }
-    },
-    (d: Database) => {
-      if (hasTable(d, "model_cache") && !hasColumn(d, "model_cache", "mmproj_path")) {
-        d.run("ALTER TABLE model_cache ADD COLUMN mmproj_path TEXT NOT NULL DEFAULT ''");
-      }
-      if (hasTable(d, "model_cache") && !hasColumn(d, "model_cache", "mmproj_mtime")) {
-        d.run("ALTER TABLE model_cache ADD COLUMN mmproj_mtime INTEGER NOT NULL DEFAULT 0");
-      }
-    },
-    (d: Database) => {
-      migrateChatsParentDeleteSetNull(d);
-    },
-  ];
 
   if (currentVersion > LATEST_DB_VERSION) {
     logWarn(
@@ -321,6 +354,9 @@ export function getDb(path?: string): Database {
     _db.exec("PRAGMA query_only = ON;");
     return _db;
   }
+
+  _db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+  _db.exec("PRAGMA incremental_vacuum;");
 
   if (currentVersion < LATEST_DB_VERSION) {
     // Skip migration noise for brand-new databases that have no tables yet.
@@ -335,20 +371,36 @@ export function getDb(path?: string): Database {
       logInfo(`Migrating database from version ${currentVersion} to ${LATEST_DB_VERSION}...`);
     }
     try {
-      _db.exec("BEGIN TRANSACTION;");
-      for (let i = currentVersion; i < LATEST_DB_VERSION; i++) {
-        if (i === CHATS_PARENT_FK_MIGRATION_INDEX || i === AUTO_VACUUM_MIGRATION_INDEX) continue;
-        const migration = MIGRATIONS[i];
-        if (migration) migration(_db);
+      if (currentVersion < 1) {
+        _db.exec("PRAGMA user_version = 1;");
       }
-      _db.exec("COMMIT;");
+      if (currentVersion < 2) {
+        _db.exec("BEGIN TRANSACTION;");
+        if (hasTable(_db, "messages") && !hasColumn(_db, "messages", "metrics_json")) {
+          _db.run("ALTER TABLE messages ADD COLUMN metrics_json TEXT");
+        }
+        _db.exec("PRAGMA user_version = 2;");
+        _db.exec("COMMIT;");
+      }
+      if (currentVersion < 3) {
+        _db.exec("BEGIN TRANSACTION;");
+        if (hasTable(_db, "model_cache") && !hasColumn(_db, "model_cache", "mmproj_path")) {
+          _db.run("ALTER TABLE model_cache ADD COLUMN mmproj_path TEXT NOT NULL DEFAULT ''");
+        }
+        if (hasTable(_db, "model_cache") && !hasColumn(_db, "model_cache", "mmproj_mtime")) {
+          _db.run("ALTER TABLE model_cache ADD COLUMN mmproj_mtime INTEGER NOT NULL DEFAULT 0");
+        }
+        _db.exec("PRAGMA user_version = 3;");
+        _db.exec("COMMIT;");
+      }
       if (currentVersion < 4) {
         migrateChatsParentDeleteSetNull(_db);
+        _db.exec("PRAGMA user_version = 4;");
       }
       if (currentVersion < 5) {
         enableIncrementalAutoVacuum(_db);
+        _db.exec("PRAGMA user_version = 5;");
       }
-      _db.exec(`PRAGMA user_version = ${LATEST_DB_VERSION};`);
       if (hasAnyTables) {
         logInfo(`Migration to version ${LATEST_DB_VERSION} complete.`);
       }
@@ -356,12 +408,30 @@ export function getDb(path?: string): Database {
       try {
         _db.exec("ROLLBACK;");
       } catch {
-        // No active transaction (failure happened after COMMIT).
+        // No active transaction (failure happened outside a transaction).
       }
       logError("Database migration failed:", e);
       resetDb();
       throw e;
     }
+  }
+
+  const queryOnly = _db.query<{ query_only: number }, []>("PRAGMA query_only").get()?.query_only;
+  if (queryOnly !== 1) {
+    // Every 10 minutes, vacuum 200 unused pages to reclaim space when DB is writable.
+    _vacuumInterval = setInterval(
+      () => {
+        if (_db) {
+          try {
+            _db.exec("PRAGMA incremental_vacuum(200)");
+          } catch (err) {
+            logError("Incremental vacuum failed:", err);
+          }
+        }
+      },
+      10 * 60 * 1000,
+    );
+    _vacuumInterval.unref?.();
   }
 
   return _db;
@@ -519,7 +589,7 @@ export async function initDb(path?: string): Promise<void> {
   initDbSchema(db);
 
   // Seed default presets if empty
-  const hasInference = db.prepare("SELECT 1 FROM inference_presets LIMIT 1").get();
+  const hasInference = db.query("SELECT 1 FROM inference_presets LIMIT 1").get();
   if (!hasInference) {
     const defaultInference = {
       id: Bun.randomUUIDv7(),
@@ -529,7 +599,7 @@ export async function initDb(path?: string): Promise<void> {
       created_at: Date.now(),
       updated_at: Date.now(),
     };
-    db.prepare(
+    db.query(
       "INSERT INTO inference_presets (id, name, is_default, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
     ).run(
       defaultInference.id,
@@ -541,7 +611,7 @@ export async function initDb(path?: string): Promise<void> {
     );
   }
 
-  const hasSystem = db.prepare("SELECT 1 FROM system_presets LIMIT 1").get();
+  const hasSystem = db.query("SELECT 1 FROM system_presets LIMIT 1").get();
   if (!hasSystem) {
     const defaultSystem = {
       id: Bun.randomUUIDv7(),
@@ -550,7 +620,7 @@ export async function initDb(path?: string): Promise<void> {
       created_at: Date.now(),
       updated_at: Date.now(),
     };
-    db.prepare(
+    db.query(
       "INSERT INTO system_presets (id, name, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
     ).run(
       defaultSystem.id,
@@ -561,7 +631,7 @@ export async function initDb(path?: string): Promise<void> {
     );
   }
 
-  const hasLoad = db.prepare("SELECT 1 FROM load_presets LIMIT 1").get();
+  const hasLoad = db.query("SELECT 1 FROM load_presets LIMIT 1").get();
   if (!hasLoad) {
     const defaultLoad = {
       id: Bun.randomUUIDv7(),
@@ -575,7 +645,7 @@ export async function initDb(path?: string): Promise<void> {
       created_at: Date.now(),
       updated_at: Date.now(),
     };
-    db.prepare(
+    db.query(
       "INSERT INTO load_presets (id, name, model_path, is_default, is_readonly, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     ).run(
       defaultLoad.id,

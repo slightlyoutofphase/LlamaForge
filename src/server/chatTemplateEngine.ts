@@ -213,6 +213,247 @@ export function parseThinkTagsWithFallback(
   return primary;
 }
 
+type TagPair = {
+  openTag: string;
+  closeTag: string;
+};
+
+/**
+ * Incremental cursor state used by {@link applyAssistantStreamDelta} and
+ * {@link finalizeAssistantStreamState} to parse thinking tags in O(delta) time
+ * instead of re-scanning `fullRawContent` from index 0 on every token.
+ */
+interface IncrementalTagParserState {
+  configuredOpenTag: string;
+  configuredCloseTag: string;
+  activePair: TagPair | null;
+  isThinking: boolean;
+  skippingOpenWhitespace: boolean;
+  pending: string;
+  emittedContent: string;
+  emittedThinking: string;
+  processedLength: number;
+  hasScannedTags: boolean;
+}
+
+/**
+ * Returns the ordered candidate tag pairs (preferred first, then built-in fallbacks).
+ *
+ * @param openTag - Preferred open delimiter.
+ * @param closeTag - Preferred close delimiter.
+ * @returns Deduplicated candidate pairs.
+ */
+function candidateTagPairs(openTag: string, closeTag: string): TagPair[] {
+  const pairs: TagPair[] = [];
+  if (openTag && closeTag) {
+    pairs.push({ openTag, closeTag });
+  }
+  for (const alt of [GEMMA4_THINKING_CONFIG, DEFAULT_THINKING_CONFIG]) {
+    if (alt.openTag === openTag && alt.closeTag === closeTag) continue;
+    pairs.push({ openTag: alt.openTag, closeTag: alt.closeTag });
+  }
+  return pairs;
+}
+
+/**
+ * Advances an incremental tag parser by one incoming text chunk (or flushes on `final`).
+ *
+ * @param parser - Mutable incremental parser cursor.
+ * @param chunk - New raw text fragment appended to `pending`.
+ * @param final - When `true`, flushes all held-back partial tag prefixes.
+ * @returns No return value.
+ */
+function advanceIncrementalTagParser(
+  parser: IncrementalTagParserState,
+  chunk: string,
+  final: boolean,
+): void {
+  if (chunk) {
+    parser.pending += chunk;
+    parser.processedLength += chunk.length;
+  }
+
+  const holdBackEnabled = Boolean(parser.configuredOpenTag && parser.configuredCloseTag);
+
+  while (parser.pending.length > 0) {
+    if (parser.isThinking && parser.activePair) {
+      const { closeTag } = parser.activePair;
+      if (parser.skippingOpenWhitespace) {
+        let wsEnd = 0;
+        while (wsEnd < parser.pending.length && /\s/.test(parser.pending[wsEnd] ?? "")) {
+          wsEnd += 1;
+        }
+        if (wsEnd > 0) {
+          parser.pending = parser.pending.slice(wsEnd);
+        }
+        if (parser.pending.length === 0) break;
+        parser.skippingOpenWhitespace = false;
+      }
+
+      const closeIdx = parser.pending.indexOf(closeTag);
+      if (closeIdx !== -1) {
+        if (closeIdx > 0) {
+          parser.emittedThinking += parser.pending.slice(0, closeIdx);
+        }
+        parser.pending = parser.pending.slice(closeIdx + closeTag.length);
+        parser.isThinking = false;
+        continue;
+      }
+
+      if (final) {
+        parser.emittedThinking += parser.pending;
+        parser.pending = "";
+        break;
+      }
+
+      const hold = longestTrailingTagPrefix(parser.pending, [closeTag]);
+      const emitEnd = parser.pending.length - hold;
+      if (emitEnd > 0) {
+        parser.emittedThinking += parser.pending.slice(0, emitEnd);
+        parser.pending = parser.pending.slice(emitEnd);
+      }
+      break;
+    }
+
+    const pairs = parser.activePair
+      ? [parser.activePair]
+      : candidateTagPairs(parser.configuredOpenTag, parser.configuredCloseTag);
+
+    let bestDefinite: { idx: number; pair: TagPair } | null = null;
+    let bestAmbiguousIdx: number | null = null;
+
+    for (const pair of pairs) {
+      const needsBoundary = /[A-Za-z0-9]$/.test(pair.openTag);
+      let searchFrom = 0;
+      while (searchFrom < parser.pending.length) {
+        const idx = parser.pending.indexOf(pair.openTag, searchFrom);
+        if (idx === -1) break;
+        if (bestDefinite !== null && idx >= bestDefinite.idx) break;
+
+        if (!needsBoundary) {
+          bestDefinite = { idx, pair };
+          break;
+        }
+
+        const endIdx = idx + pair.openTag.length;
+        if (endIdx >= parser.pending.length) {
+          if (final) {
+            bestDefinite = { idx, pair };
+          } else if (bestAmbiguousIdx === null || idx < bestAmbiguousIdx) {
+            bestAmbiguousIdx = idx;
+          }
+          break;
+        }
+
+        const after = parser.pending.slice(endIdx);
+        if (/^\s/.test(after) || (pair.closeTag && after.startsWith(pair.closeTag))) {
+          bestDefinite = { idx, pair };
+          break;
+        }
+        if (!final && pair.closeTag && pair.closeTag.startsWith(after)) {
+          if (bestAmbiguousIdx === null || idx < bestAmbiguousIdx) {
+            bestAmbiguousIdx = idx;
+          }
+          break;
+        }
+        searchFrom = idx + 1;
+      }
+    }
+
+    if (
+      bestDefinite !== null &&
+      (bestAmbiguousIdx === null || bestDefinite.idx <= bestAmbiguousIdx)
+    ) {
+      if (bestDefinite.idx > 0) {
+        parser.emittedContent += parser.pending.slice(0, bestDefinite.idx);
+      }
+      parser.activePair = bestDefinite.pair;
+      parser.isThinking = true;
+      parser.skippingOpenWhitespace = /[A-Za-z0-9]$/.test(bestDefinite.pair.openTag);
+      parser.pending = parser.pending.slice(bestDefinite.idx + bestDefinite.pair.openTag.length);
+      continue;
+    }
+
+    if (bestAmbiguousIdx !== null) {
+      if (bestAmbiguousIdx > 0) {
+        parser.emittedContent += parser.pending.slice(0, bestAmbiguousIdx);
+        parser.pending = parser.pending.slice(bestAmbiguousIdx);
+      }
+      break;
+    }
+
+    if (final || !holdBackEnabled) {
+      parser.emittedContent += parser.pending;
+      parser.pending = "";
+      break;
+    }
+
+    const hold = longestTrailingTagPrefix(
+      parser.pending,
+      pairs.map((p) => p.openTag),
+    );
+    const emitEnd = parser.pending.length - hold;
+    if (emitEnd > 0) {
+      parser.emittedContent += parser.pending.slice(0, emitEnd);
+      parser.pending = parser.pending.slice(emitEnd);
+    }
+    break;
+  }
+}
+
+/**
+ * Creates or returns an up-to-date incremental tag parser bound to `state`.
+ *
+ * When `state.fullRawContent` was pre-populated before streaming began (e.g.,
+ * when continuing an existing assistant message), the pre-existing prefix is
+ * ingested once and all subsequent token chunks advance in O(delta) time.
+ *
+ * @param state - Mutable assistant stream state.
+ * @param openTag - Preferred thinking open delimiter.
+ * @param closeTag - Preferred thinking close delimiter.
+ * @returns Synchronized incremental parser cursor.
+ */
+function ensureIncrementalTagParser(
+  state: AssistantStreamState,
+  openTag: string,
+  closeTag: string,
+): IncrementalTagParserState {
+  const existing = state._tagParser;
+  if (
+    existing &&
+    existing.configuredOpenTag === openTag &&
+    existing.configuredCloseTag === closeTag &&
+    existing.processedLength <= state.fullRawContent.length
+  ) {
+    if (existing.processedLength < state.fullRawContent.length) {
+      advanceIncrementalTagParser(
+        existing,
+        state.fullRawContent.slice(existing.processedLength),
+        false,
+      );
+    }
+    return existing;
+  }
+
+  const parser: IncrementalTagParserState = {
+    configuredOpenTag: openTag,
+    configuredCloseTag: closeTag,
+    activePair: null,
+    isThinking: false,
+    skippingOpenWhitespace: false,
+    pending: "",
+    emittedContent: "",
+    emittedThinking: "",
+    processedLength: 0,
+    hasScannedTags: false,
+  };
+  if (state.fullRawContent.length > 0) {
+    advanceIncrementalTagParser(parser, state.fullRawContent, false);
+  }
+  state._tagParser = parser;
+  return parser;
+}
+
 /**
  * Accumulated assistant text while a chat-completion SSE stream is in flight.
  */
@@ -228,15 +469,19 @@ export type AssistantStreamState = {
    * visible answer and must not be tag-scanned (the server already split them).
    */
   usedNativeReasoning: boolean;
+  /** Internal incremental tag-parser cursor maintained by {@link applyAssistantStreamDelta}. */
+  _tagParser?: IncrementalTagParserState | undefined;
 };
 
 /**
- * Folds one SSE token delta into assistant stream state.
+ * Folds one SSE token delta into assistant stream state in O(delta) time.
  *
- * llama-server `reasoning_content` (when present) is the thinking trace.
- * Otherwise {@link parseThinkTags} splits in-content delimiters so the visible
- * answer can stream as soon as the close tag arrives. Both are never applied
- * to the same tokens.
+ * llama-server `reasoning_content` (when present before tag scanning begins) is
+ * treated as the native thinking trace. Otherwise an incremental tag parser
+ * splits in-content delimiters so the visible answer streams as soon as the
+ * close tag arrives. Once tag scanning has begun on a stream, `usedNativeReasoning`
+ * is locked to `false` so a stray late `reasoning_content` piece cannot flip
+ * modes mid-stream and leak literal close tags into visible content.
  *
  * @param state - Mutable accumulation for the current assistant message.
  * @param contentPiece - `choices[0].delta.content`, or an empty string.
@@ -254,24 +499,32 @@ export function applyAssistantStreamDelta(
 ): { contentDelta: string; thinkingDelta: string; isThinking: boolean } {
   const contentBefore = state.prevContent;
   const thinkingBefore = state.prevThinking;
-  let isThinking = false;
+  const tagModeLocked =
+    !state.usedNativeReasoning &&
+    (Boolean(state._tagParser?.hasScannedTags) || state.fullRawContent.length > 0);
+  let isThinking = state._tagParser?.isThinking ?? false;
 
   if (reasoningPiece) {
-    state.usedNativeReasoning = true;
-    state.prevThinking += reasoningPiece;
-    isThinking = true;
+    if (!tagModeLocked) {
+      state.usedNativeReasoning = true;
+      state.prevThinking += reasoningPiece;
+      isThinking = true;
+    }
   }
 
   if (contentPiece) {
-    state.fullRawContent += contentPiece;
     if (state.usedNativeReasoning) {
+      state.fullRawContent += contentPiece;
       state.prevContent += contentPiece;
       isThinking = false;
     } else {
-      const parsed = parseThinkTagsWithFallback(state.fullRawContent, openTag, closeTag);
-      state.prevContent = parsed.content;
-      state.prevThinking = parsed.thinking;
-      isThinking = parsed.isThinking;
+      const parser = ensureIncrementalTagParser(state, openTag, closeTag);
+      parser.hasScannedTags = true;
+      state.fullRawContent += contentPiece;
+      advanceIncrementalTagParser(parser, contentPiece, false);
+      state.prevContent = parser.emittedContent;
+      state.prevThinking = parser.emittedThinking;
+      isThinking = parser.isThinking;
     }
   }
 
@@ -301,6 +554,18 @@ export function finalizeAssistantStreamState(
   closeTag: string,
 ): void {
   if (state.usedNativeReasoning) return;
+  const parser = state._tagParser;
+  if (
+    parser &&
+    parser.configuredOpenTag === openTag &&
+    parser.configuredCloseTag === closeTag &&
+    parser.processedLength === state.fullRawContent.length
+  ) {
+    advanceIncrementalTagParser(parser, "", true);
+    state.prevContent = parser.emittedContent;
+    state.prevThinking = parser.emittedThinking;
+    return;
+  }
   const parsed = parseThinkTagsWithFallback(state.fullRawContent, openTag, closeTag, {
     final: true,
   });

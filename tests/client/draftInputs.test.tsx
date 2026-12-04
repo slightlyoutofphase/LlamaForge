@@ -161,4 +161,34 @@ describe("ParsedTextDraftInput", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(onValidityChange).toHaveBeenLastCalledWith(true);
   });
+
+  it("re-validates on change instead of clearing invalid state while input is still invalid (M21)", () => {
+    const onValidityChange = mock();
+    render(
+      <ParsedTextDraftInput
+        id="tensorSplit"
+        committedText="1,1"
+        parse={parseTensorSplit}
+        onCommit={() => {}}
+        onValidityChange={onValidityChange}
+      />,
+    );
+
+    const input = screen.getByRole("textbox") as HTMLInputElement;
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "3,,1" } });
+    fireEvent.blur(input);
+    expect(onValidityChange).toHaveBeenLastCalledWith(false);
+    expect(screen.getByRole("alert")).toBeTruthy();
+
+    // Still invalid after first keystroke — must remain invalid!
+    fireEvent.change(input, { target: { value: "3,,2" } });
+    expect(onValidityChange).toHaveBeenLastCalledWith(false);
+    expect(screen.getByRole("alert")).toBeTruthy();
+
+    // Once valid, clears the alert and reports valid immediately.
+    fireEvent.change(input, { target: { value: "3,2" } });
+    expect(onValidityChange).toHaveBeenLastCalledWith(true);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

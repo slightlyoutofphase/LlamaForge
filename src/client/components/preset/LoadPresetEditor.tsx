@@ -6,9 +6,9 @@
 
 import { markdown } from "@codemirror/lang-markdown";
 import CodeMirror from "@uiw/react-codemirror";
-import { ChevronDown, ChevronRight, Copy, Plus, Save, Trash2, X, Zap } from "lucide-react";
+import { ChevronDown, ChevronRight, Plus, Save, Zap } from "lucide-react";
 import type React from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   clampVideoFps,
   createDefaultLoadConfig,
@@ -50,13 +50,13 @@ import {
   ParsedTextDraftInput,
   parseTensorSplit,
   PresetSaveStatus,
-  presetDraftIsDirty,
-  resolvePresetEditorState,
 } from "../DraftInputs";
 import { useAppStore } from "../../store";
 import { useUiStore } from "../../uiStore";
 import { useResolvedTheme } from "../../useResolvedTheme";
 import { HardwareOptimizationModal } from "./HardwareOptimizationModal";
+import { PresetEditorHeader } from "./PresetEditorHeader";
+import { usePresetEditorState } from "./usePresetEditorState";
 
 /** Stable CodeMirror extension list for the Jinja chat template editor. */
 const MARKDOWN_EXTENSIONS = [markdown()];
@@ -264,7 +264,8 @@ function Accordion({
  */
 export function LoadPresetEditor() {
   const codeMirrorTheme = useResolvedTheme();
-  const { setRightPanelView, activePresetId } = useUiStore();
+  const setRightPanelView = useUiStore((s) => s.setRightPanelView);
+  const activePresetId = useUiStore((s) => s.activePresetId);
   const models = useAppStore((s) => s.models);
   const loadedModel = useAppStore((s) => s.loadedModel);
   const { data: presets } = useLoadPresets();
@@ -273,27 +274,63 @@ export function LoadPresetEditor() {
   const deleteMut = useDeleteLoadPreset();
 
   const activePreset = presets?.find((p) => p.id === activePresetId) || presets?.[0];
-  const listedPresets = (presets ?? []).filter((preset) => {
-    if (preset.id === activePreset?.id) return true;
-    if (!loadedModel?.primaryPath) return true;
-    return presetAppliesToModel(preset.modelPath, loadedModel.primaryPath);
-  });
-  const copySources = (presets ?? [])
-    .filter((preset) => preset.id !== activePreset?.id)
-    .slice()
-    .sort((a, b) => a.name.localeCompare(b.name));
+  const listedPresets = useMemo(
+    () =>
+      (presets ?? []).filter((preset) => {
+        if (preset.id === activePreset?.id) return true;
+        if (!loadedModel?.primaryPath) return true;
+        return presetAppliesToModel(preset.modelPath, loadedModel.primaryPath);
+      }),
+    [activePreset?.id, loadedModel?.primaryPath, presets],
+  );
+  const copySources = useMemo(
+    () =>
+      (presets ?? [])
+        .filter((preset) => preset.id !== activePreset?.id)
+        .slice()
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [activePreset?.id, presets],
+  );
 
-  const [localState, setLocalState] = useState<Partial<LoadPreset> | null>(null);
   const [showOptimization, setShowOptimization] = useState(false);
-  const [saveMessage, setSaveMessage] = useState<string | null>(null);
-  const [saveError, setSaveError] = useState(false);
   const [fieldValid, setFieldValid] = useState(true);
-  const pendingSavedJson = useRef<string | null>(null);
 
-  useEffect(() => {
-    if (!activePreset) return;
-    setLocalState((prev) => resolvePresetEditorState(prev, activePreset, pendingSavedJson));
-  }, [activePreset]);
+  const normalizeSpecModeForModels = useCallback(
+    (preset: LoadPreset): LoadPreset => {
+      if (preset.isReadonly || models.length === 0) return preset;
+      const matching = models.find(
+        (m) => m.primaryPath === preset.config.modelPath || m.primaryPath === preset.modelPath,
+      );
+      if (matching === undefined) return preset;
+      const availability = getSpeculativeDecodingAvailability(matching, models);
+      const currentType = preset.config.specType ?? "off";
+      if (isSpecModeAvailable(currentType, availability)) return preset;
+      return {
+        ...preset,
+        config: { ...preset.config, specType: "off" },
+      };
+    },
+    [models],
+  );
+
+  const {
+    localState,
+    setLocalState,
+    saveMessage,
+    saveError,
+    isDirty,
+    requestPresetChange,
+    validateAndAllocateName,
+    recordPendingSave,
+    reportSaveSuccess,
+    reportSaveError,
+  } = usePresetEditorState<LoadPreset>({
+    activePreset,
+    presets,
+    panelView: "loadPreset",
+    normalizeBaseline: normalizeSpecModeForModels,
+    extraDirty: !fieldValid,
+  });
 
   useEffect(() => {
     const config = localState?.config;
@@ -308,7 +345,7 @@ export function LoadPresetEditor() {
     setLocalState((prev) =>
       prev?.config ? { ...prev, config: { ...prev.config, specType: "off" } } : prev,
     );
-  }, [localState?.config, localState?.isReadonly, localState?.modelPath, models]);
+  }, [localState?.config, localState?.isReadonly, localState?.modelPath, models, setLocalState]);
 
   const templateCapabilities = useMemo(() => {
     const matching = models.find(
@@ -326,8 +363,72 @@ export function LoadPresetEditor() {
     models,
   ]);
 
-  if (!localState?.config)
-    return <div className="w-80 shrink-0 bg-[var(--color-surface)] border-l" />;
+  const isMutating = createMut.isPending || updateMut.isPending || deleteMut.isPending;
+  const listedLabels = useMemo(() => presetMenuLabels(listedPresets), [listedPresets]);
+  const copyLabels = useMemo(() => presetMenuLabels(copySources), [copySources]);
+
+  /**
+   * Creates a new load preset seeded with baseline llama-server defaults.
+   *
+   * @returns No return value.
+   */
+  const handleNew = () => {
+    if (isMutating || !confirmDiscardUnsaved(isDirty)) return;
+    const newPreset: LoadPreset = {
+      id: crypto.randomUUID(),
+      name: allocateUniqueName(
+        "New Load Preset",
+        (presets ?? []).map((preset) => preset.name),
+      ),
+      modelPath: "",
+      isDefault: false,
+      isReadonly: false,
+      config: createDefaultLoadConfig(""),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    createMut.mutate(newPreset, {
+      onSuccess: () => {
+        reportSaveSuccess(null);
+        setRightPanelView("loadPreset", newPreset.id);
+      },
+      onError: (error: unknown) => reportSaveError(error, "Create failed."),
+    });
+  };
+
+  if (!localState?.config) {
+    return (
+      <div className="flex flex-col h-full bg-[var(--color-surface)] border-l border-[var(--color-border)] w-[400px] shadow-xl overflow-hidden shrink-0">
+        <PresetEditorHeader
+          title="Load Preset"
+          selectAriaLabel="Load preset"
+          closeAriaLabel="Close load preset editor"
+          options={listedPresets}
+          labels={listedLabels}
+          selectedId={activePreset?.id || ""}
+          hasSelection={false}
+          isMutating={isMutating}
+          hideDelete
+          onSelectPreset={(nextId) => requestPresetChange(nextId)}
+          onNew={handleNew}
+          onDuplicate={() => {}}
+          onDelete={() => {}}
+          onClose={() => requestPresetChange(null)}
+        />
+        <div className="flex-1 p-6 flex flex-col items-center justify-center gap-4 text-center text-sm text-[var(--color-text-muted)]">
+          <p>No load presets available.</p>
+          <button
+            type="button"
+            onClick={handleNew}
+            disabled={isMutating}
+            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-[var(--color-accent)] text-white text-xs font-semibold hover:opacity-90 disabled:opacity-50">
+            <Plus size={14} /> Create New Load Preset
+          </button>
+          <PresetSaveStatus message={saveMessage} error={saveError} />
+        </div>
+      </div>
+    );
+  }
 
   const matchingModel = models.find(
     (m) => m.primaryPath === localState.modelPath || m.primaryPath === localState.config?.modelPath,
@@ -386,9 +487,6 @@ export function LoadPresetEditor() {
     setShowOptimization(false);
   };
 
-  const isDirty = presetDraftIsDirty(localState, activePreset) || !fieldValid;
-  const isMutating = createMut.isPending || updateMut.isPending || deleteMut.isPending;
-
   /**
    * Persists the currently edited load preset.
    *
@@ -397,61 +495,41 @@ export function LoadPresetEditor() {
   const handleSave = () => {
     if (!localState.id || isMutating) return;
     if (!fieldValid) {
-      setSaveError(true);
-      setSaveMessage("Fix the highlighted field before saving.");
+      reportSaveError(
+        new Error("Fix the highlighted field before saving."),
+        "Fix the highlighted field before saving.",
+      );
       return;
     }
     const specNMin = localState.config?.specDraftNMin ?? 0;
     const specNMax = localState.config?.specDraftNMax ?? 8;
     if (specNMin > specNMax) {
-      setSaveError(true);
-      setSaveMessage("Min draft tokens cannot exceed max draft tokens.");
+      reportSaveError(
+        new Error("Min draft tokens cannot exceed max draft tokens."),
+        "Min draft tokens cannot exceed max draft tokens.",
+      );
       return;
     }
-    const name = allocateUniqueName(
-      localState.name ?? "",
-      (presets ?? []).filter((preset) => preset.id !== localState.id).map((preset) => preset.name),
-    );
+    const validated = validateAndAllocateName(localState.name, localState.id);
+    if (!validated.ok) {
+      reportSaveError(new Error(validated.error), validated.error);
+      return;
+    }
     const preserveThinking = templateCapabilities?.hasPreserveThinking
       ? (localState.preserveThinking ?? templateCapabilities.preserveThinkingDefault ?? false)
       : false;
-    const next = { ...localState, name, preserveThinking };
-    setLocalState(next);
-    pendingSavedJson.current = JSON.stringify(next);
+    const next = { ...localState, name: validated.name, preserveThinking };
+    recordPendingSave(next);
     updateMut.mutate(
       {
         id: localState.id,
         updates: { ...next, chatTemplateOverride: next.chatTemplateOverride ?? null },
       },
       {
-        onSuccess: () => {
-          setSaveError(false);
-          setSaveMessage("Saved.");
-        },
-        onError: (error: unknown) => {
-          setSaveError(true);
-          setSaveMessage(error instanceof Error ? error.message : "Save failed.");
-        },
+        onSuccess: () => reportSaveSuccess("Saved."),
+        onError: (error: unknown) => reportSaveError(error, "Save failed."),
       },
     );
-  };
-
-  /**
-   * Leaves the current load preset after confirming when the draft is dirty.
-   *
-   * @param nextId - Preset id to open, or `null` to close the editor.
-   * @returns No return value.
-   */
-  const requestPresetChange = (nextId: string | null) => {
-    if (!confirmDiscardUnsaved(isDirty)) {
-      return;
-    }
-    setSaveMessage(null);
-    if (nextId === null) {
-      setRightPanelView("settings");
-      return;
-    }
-    setRightPanelView("loadPreset", nextId);
   };
 
   /**
@@ -488,47 +566,10 @@ export function LoadPresetEditor() {
     };
     createMut.mutate(newPreset, {
       onSuccess: () => {
-        setSaveError(false);
-        setSaveMessage(null);
+        reportSaveSuccess(null);
         setRightPanelView("loadPreset", newPreset.id);
       },
-      onError: (error: unknown) => {
-        setSaveError(true);
-        setSaveMessage(error instanceof Error ? error.message : "Duplicate failed.");
-      },
-    });
-  };
-
-  /**
-   * Creates a new load preset seeded with baseline llama-server defaults.
-   *
-   * @returns No return value.
-   */
-  const handleNew = () => {
-    if (isMutating || !confirmDiscardUnsaved(isDirty)) return;
-    const newPreset: LoadPreset = {
-      id: crypto.randomUUID(),
-      name: allocateUniqueName(
-        "New Load Preset",
-        (presets ?? []).map((preset) => preset.name),
-      ),
-      modelPath: "",
-      isDefault: false,
-      isReadonly: false,
-      config: createDefaultLoadConfig(""),
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-    createMut.mutate(newPreset, {
-      onSuccess: () => {
-        setSaveError(false);
-        setSaveMessage(null);
-        setRightPanelView("loadPreset", newPreset.id);
-      },
-      onError: (error: unknown) => {
-        setSaveError(true);
-        setSaveMessage(error instanceof Error ? error.message : "Create failed.");
-      },
+      onError: (error: unknown) => reportSaveError(error, "Duplicate failed."),
     });
   };
 
@@ -543,103 +584,43 @@ export function LoadPresetEditor() {
     const nextId = presets?.find((p) => p.id !== localState.id)?.id;
     deleteMut.mutate(localState.id, {
       onSuccess: () => {
-        setSaveError(false);
-        setSaveMessage("Deleted.");
+        reportSaveSuccess("Deleted.");
         setRightPanelView("loadPreset", nextId);
       },
-      onError: (error: unknown) => {
-        setSaveError(true);
-        setSaveMessage(error instanceof Error ? error.message : "Delete failed.");
-      },
+      onError: (error: unknown) => reportSaveError(error, "Delete failed."),
     });
   };
 
   const config = localState.config;
   const isReadonly = localState.isReadonly;
-  const listedLabels = presetMenuLabels(listedPresets);
-  const copyLabels = presetMenuLabels(copySources);
 
   return (
     <div className="flex flex-col h-full bg-[var(--color-surface)] border-l border-[var(--color-border)] w-[400px] shadow-xl overflow-hidden shrink-0">
-      <div className="border-b border-[var(--color-border)]">
-        <div className="flex items-center justify-between p-4 gap-2">
-          <div className="flex flex-col flex-1 min-w-0">
-            <h2 className="font-semibold text-lg flex items-center gap-2 truncate">Load Preset</h2>
-            <select
-              aria-label="Load preset"
-              value={activePreset?.id || ""}
-              onChange={(e) => requestPresetChange(e.target.value)}
-              className="text-xs bg-transparent border-none text-[var(--color-text-muted)] outline-none focus:text-[var(--color-text-primary)] w-full">
-              {listedPresets.map((p) => (
-                <option key={p.id} value={p.id} className="bg-[var(--color-surface)]">
-                  {listedLabels.get(p.id) ?? p.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="flex gap-1">
-            <button
-              type="button"
-              onClick={handleNew}
-              disabled={isMutating}
-              className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors disabled:opacity-50"
-              title="Create New">
-              <Plus size={16} />
-            </button>
-            <button
-              type="button"
-              onClick={handleDuplicate}
-              disabled={isMutating}
-              className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors disabled:opacity-50"
-              title="Duplicate">
-              <Copy size={16} />
-            </button>
-            {!isReadonly && (
-              <button
-                type="button"
-                onClick={handleDelete}
-                disabled={isMutating}
-                className="p-1 hover:bg-red-900/30 text-red-400 rounded-md transition-colors disabled:opacity-50"
-                title="Delete">
-                <Trash2 size={16} />
-              </button>
-            )}
-            <button
-              type="button"
-              aria-label="Close load preset editor"
-              onClick={() => requestPresetChange(null)}
-              className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors">
-              <X size={18} />
-            </button>
-          </div>
-        </div>
-        <div className="px-4 pb-3">
-          <label
-            htmlFor="loadCopyFrom"
-            className="mb-1 block text-[10px] font-bold uppercase tracking-wider text-[var(--color-text-muted)]">
-            Copy from
-          </label>
-          <select
-            id="loadCopyFrom"
-            value=""
-            disabled={isReadonly || copySources.length === 0}
-            title="Copies load settings onto this preset. Its name, primary GGUF, mmproj, and draft model path stay put. Save to keep the change."
-            onChange={(e) => {
-              const sourceId = e.target.value;
-              if (sourceId) handleCopyFrom(sourceId);
-            }}
-            className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] px-2 py-1.5 rounded-md text-xs outline-none focus:border-[var(--color-accent)] disabled:opacity-50">
-            <option value="">
-              {copySources.length === 0 ? "No other presets" : "Choose a preset…"}
-            </option>
-            {copySources.map((preset) => (
-              <option key={preset.id} value={preset.id} className="bg-[var(--color-surface)]">
-                {copyLabels.get(preset.id) ?? preset.name}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
+      <PresetEditorHeader
+        title="Load Preset"
+        selectAriaLabel="Load preset"
+        closeAriaLabel="Close load preset editor"
+        options={listedPresets}
+        labels={listedLabels}
+        selectedId={activePreset?.id || ""}
+        hasSelection
+        isMutating={isMutating}
+        hideDelete={Boolean(isReadonly)}
+        copyFrom={{
+          id: "loadCopyFrom",
+          sources: copySources,
+          labels: copyLabels,
+          disabled: Boolean(isReadonly) || copySources.length === 0,
+          title:
+            "Copies load settings onto this preset. Its name, primary GGUF, mmproj, and draft model path stay put. Save to keep the change.",
+          onCopyFrom: handleCopyFrom,
+        }}
+        onSelectPreset={(nextId) => requestPresetChange(nextId)}
+        onNew={handleNew}
+        onDuplicate={handleDuplicate}
+        onDelete={handleDelete}
+        onClose={() => requestPresetChange(null)}
+      />
 
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
         <div className="space-y-2">
@@ -1543,17 +1524,22 @@ export function LoadPresetEditor() {
                 id="thinkingEnableToken"
                 type="text"
                 value={localState.thinkingTagOverride?.enableToken ?? ""}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const archDefaults = detectThinkingTagOverride(
+                    matchingModel?.metadata?.architecture,
+                  );
+                  const nextEnableToken =
+                    e.target.value.length > 0
+                      ? e.target.value
+                      : archDefaults.enableToken !== undefined
+                        ? ""
+                        : undefined;
                   updatePresetField("thinkingTagOverride", {
-                    openTag:
-                      localState.thinkingTagOverride?.openTag ??
-                      detectThinkingTagOverride(matchingModel?.metadata?.architecture).openTag,
-                    closeTag:
-                      localState.thinkingTagOverride?.closeTag ??
-                      detectThinkingTagOverride(matchingModel?.metadata?.architecture).closeTag,
-                    enableToken: e.target.value || undefined,
-                  })
-                }
+                    openTag: localState.thinkingTagOverride?.openTag ?? archDefaults.openTag,
+                    closeTag: localState.thinkingTagOverride?.closeTag ?? archDefaults.closeTag,
+                    enableToken: nextEnableToken,
+                  });
+                }}
                 disabled={isReadonly}
                 className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-2 py-1 outline-none font-mono text-sm"
                 placeholder={

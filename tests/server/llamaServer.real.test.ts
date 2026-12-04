@@ -181,11 +181,15 @@ async function requireDataFixture(fileName: string): Promise<void> {
 }
 
 async function stageMediaFixture(fileName: string, messageId: string): Promise<string> {
-  const relativePath = `attachments/${REAL_MEDIA_CHAT_ID}/${messageId}/${fileName}`;
-  const absolutePath = path.join(TEST_APP_DATA_DIR, ...relativePath.split("/"));
+  const relativeFromAttachments = `${REAL_MEDIA_CHAT_ID}/${messageId}/${fileName}`;
+  const absolutePath = path.join(
+    TEST_APP_DATA_DIR,
+    "attachments",
+    ...relativeFromAttachments.split("/"),
+  );
   await fs.mkdir(path.dirname(absolutePath), { recursive: true });
   await Bun.write(absolutePath, Bun.file(new URL(`../data/${fileName}`, import.meta.url)));
-  return `file://${relativePath}`;
+  return `file://${relativeFromAttachments}`;
 }
 
 async function createFixtureFile(fileName: string, mimeType: string): Promise<File> {
@@ -614,7 +618,7 @@ describeReal("llamaServer real integration", () => {
       },
     });
     const videoUrl = await stageMediaFixture(TEST_VIDEO_FILE, "msg-mp4");
-    const relativePath = videoUrl.replace(/^file:\/\//, "");
+    const relativePath = `attachments/${videoUrl.replace(/^file:\/\//, "")}`;
     const stagedAbs = path.join(TEST_APP_DATA_DIR, ...relativePath.split("/"));
     expect(await Bun.file(stagedAbs).exists()).toBe(true);
     expect(Bun.file(stagedAbs).size).toBeGreaterThan(32);
@@ -865,8 +869,8 @@ describeReal("llamaServer real integration", () => {
         id: Bun.randomUUIDv7(),
         chatId,
         role: "assistant",
-        content: `MIDDLE TURN ${FILLER}${FILLER}`,
-        rawContent: `MIDDLE TURN ${FILLER}${FILLER}`,
+        content: "FIRST REPLY",
+        rawContent: "FIRST REPLY",
         position: 1,
         createdAt: Date.now(),
       });
@@ -874,8 +878,8 @@ describeReal("llamaServer real integration", () => {
         id: Bun.randomUUIDv7(),
         chatId,
         role: "user",
-        content: `SECOND USER ${FILLER}`,
-        rawContent: `SECOND USER ${FILLER}`,
+        content: `MIDDLE TURN ${FILLER}${FILLER}`,
+        rawContent: `MIDDLE TURN ${FILLER}${FILLER}`,
         position: 2,
         createdAt: Date.now(),
       });

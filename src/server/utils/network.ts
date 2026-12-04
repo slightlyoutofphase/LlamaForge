@@ -11,6 +11,16 @@
  * @throws Error if no ports are available in the range.
  */
 export async function findFreePort(minPort: number, maxPort: number): Promise<number> {
+  if (
+    !Number.isInteger(minPort) ||
+    !Number.isInteger(maxPort) ||
+    minPort < 1 ||
+    maxPort > 65535 ||
+    minPort > maxPort
+  ) {
+    throw new Error(`Invalid port range: ${minPort}-${maxPort}`);
+  }
+
   /**
    * Tests whether a single TCP port can be bound on the loopback interface.
    *

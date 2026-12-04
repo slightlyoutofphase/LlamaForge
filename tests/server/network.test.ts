@@ -46,4 +46,11 @@ describe("findFreePort", () => {
       listener.stop();
     }
   });
+
+  it("rejects invalid port ranges including minPort < 1, maxPort > 65535, and inverted bounds", async () => {
+    await expect(findFreePort(0, 10)).rejects.toThrow(/Invalid port range/);
+    await expect(findFreePort(-1, 10)).rejects.toThrow(/Invalid port range/);
+    await expect(findFreePort(1000, 70000)).rejects.toThrow(/Invalid port range/);
+    await expect(findFreePort(5000, 4000)).rejects.toThrow(/Invalid port range/);
+  });
 });

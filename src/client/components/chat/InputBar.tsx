@@ -248,7 +248,7 @@ export function InputBar({
   return (
     <div
       {...getRootProps()}
-      className={`flex flex-col border rounded-2xl bg-[var(--color-surface)] shadow-sm transition-colors ${
+      className={`relative flex flex-col border rounded-2xl bg-[var(--color-surface)] shadow-sm transition-colors ${
         isDragActive
           ? "border-[var(--color-accent)] bg-[var(--color-surface-elevated)]"
           : "border-[var(--color-border)]"
@@ -282,6 +282,7 @@ export function InputBar({
               <span className="truncate max-w-[150px] font-medium">{file.name}</span>
               <button
                 type="button"
+                aria-label={`Remove attachment ${file.name}`}
                 onClick={() => {
                   const nextFiles: PendingAttachment[] = [];
                   for (const item of filesRef.current) {
@@ -294,7 +295,7 @@ export function InputBar({
                   filesRef.current = nextFiles;
                   setFiles(nextFiles);
                 }}
-                className="text-[var(--color-text-muted)] hover:bg-[var(--color-surface-elevated)] p-0.5 rounded opacity-0 group-hover:opacity-100 transition-opacity">
+                className="text-[var(--color-text-muted)] hover:bg-[var(--color-surface-elevated)] p-0.5 rounded opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity">
                 <X size={14} />
               </button>
             </div>
@@ -304,6 +305,7 @@ export function InputBar({
       <div className="flex items-end p-2 relative z-0">
         <button
           type="button"
+          aria-label="Attach files"
           onClick={open}
           disabled={composerLocked || isGenerating || isSending}
           className="p-2 text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-elevated)] rounded-xl transition-all mr-2 shrink-0 mb-1 disabled:opacity-50 disabled:cursor-not-allowed"

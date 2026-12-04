@@ -1026,4 +1026,71 @@ describe("Preset Editors Integration", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("LoadPresetEditor and InferencePresetEditor offer Create New on empty lists and validate blank names (M21, A4)", async () => {
+    queryClient.setQueryData(queryKeys.presetsLoad(), []);
+    queryClient.setQueryData(queryKeys.presetsInference(), []);
+    useUiStore.setState({ rightPanelView: "loadPreset", activePresetId: null });
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <LoadPresetEditor />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole("button", { name: /Create New Load Preset/i })).toBeTruthy();
+
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <InferencePresetEditor />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole("button", { name: /Create New Inference Preset/i })).toBeTruthy();
+
+    // Validate blank preset names in LoadPresetEditor and InferencePresetEditor.
+    queryClient.setQueryData(queryKeys.presetsLoad(), [mockLoadPreset]);
+    useUiStore.setState({ rightPanelView: "loadPreset", activePresetId: "test-load-id" });
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <LoadPresetEditor />
+      </QueryClientProvider>,
+    );
+    const loadName = (await screen.findByLabelText("Preset Name")) as HTMLInputElement;
+    fireEvent.change(loadName, { target: { value: "   " } });
+    fireEvent.click(screen.getByRole("button", { name: /Save Changes/i }));
+    expect(await screen.findByText("Preset name cannot be empty.")).toBeTruthy();
+  });
+
+  it("LoadPresetEditor does not dirty a saved preset on open when unavailable specType normalizes to off (M21)", async () => {
+    queryClient.setQueryData(queryKeys.presetsLoad(), [
+      {
+        ...mockLoadPreset,
+        config: { ...mockLoadPreset.config, specType: "draft-mtp" },
+      },
+    ]);
+    useAppStore.setState({
+      models: [
+        {
+          publisher: "test",
+          modelName: "test-model",
+          primaryPath: "/models/test.gguf",
+          metadata: { name: "test-model" } as any,
+        },
+      ],
+    });
+    useUiStore.setState({ rightPanelView: "loadPreset", activePresetId: "test-load-id" });
+    const confirmSpy = spyOn(window, "confirm").mockReturnValue(false);
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LoadPresetEditor />
+        </QueryClientProvider>,
+      );
+      expect(await screen.findByDisplayValue("Test Load")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Close load preset editor" }));
+      expect(confirmSpy).not.toHaveBeenCalled();
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
 });

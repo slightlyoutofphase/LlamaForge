@@ -46,9 +46,15 @@ export default function App() {
   const unloadModel = useAppStore((s) => s.unloadModel);
   const currentChatId = useAppStore((s) => s.currentChatId);
   const isGenerating = useAppStore((s) => s.isGenerating);
+  const isWaitingForToolApproval = useAppStore((s) => s.isWaitingForToolApproval);
+  const addNotification = useAppStore((s) => s.addNotification);
   const isGeneratingRef = useRef(isGenerating);
   isGeneratingRef.current = isGenerating;
-  const { setRightPanelView, rightPanelView, toggleConsole, isConsoleVisible } = useUiStore();
+  const setRightPanelView = useUiStore((s) => s.setRightPanelView);
+  const rightPanelView = useUiStore((s) => s.rightPanelView);
+  const toggleConsole = useUiStore((s) => s.toggleConsole);
+  const isConsoleVisible = useUiStore((s) => s.isConsoleVisible);
+  const unloadDisabled = isGenerating || isWaitingForToolApproval;
   const { data: settings } = useSettings();
   const createChatMut = useCreateChat();
   const queryClient = useQueryClient();
@@ -82,6 +88,10 @@ export default function App() {
       }
     } catch (error) {
       logError("Failed to open chat workspace", error);
+      addNotification(
+        error instanceof Error ? error.message : "Failed to create a new chat.",
+        "error",
+      );
     } finally {
       createWorkspaceLockRef.current = false;
     }
@@ -128,6 +138,8 @@ export default function App() {
   useEffect(() => {
     if (settings?.accentColor) {
       document.documentElement.style.setProperty("--color-accent", settings.accentColor);
+    } else {
+      document.documentElement.style.removeProperty("--color-accent");
     }
   }, [settings?.accentColor]);
 
@@ -276,8 +288,17 @@ export default function App() {
             {serverStatus === "running" && (
               <button
                 type="button"
-                onClick={() => unloadModel()}
-                className="rounded-xl border border-[var(--color-error)] text-[var(--color-error)] px-3 py-1 hover:bg-[var(--color-error)] hover:text-white transition-colors">
+                disabled={unloadDisabled}
+                title={
+                  unloadDisabled
+                    ? "Stop generation before unloading the active model"
+                    : "Unload active model"
+                }
+                onClick={() => {
+                  if (unloadDisabled) return;
+                  void unloadModel();
+                }}
+                className="rounded-xl border border-[var(--color-error)] text-[var(--color-error)] px-3 py-1 hover:bg-[var(--color-error)] hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-[var(--color-error)]">
                 Unload Model
               </button>
             )}
@@ -303,8 +324,10 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      errorAction();
                       clearError();
+                      void Promise.resolve()
+                        .then(() => errorAction())
+                        .catch(() => {});
                     }}
                     className="px-3 py-1.5 rounded-xl bg-white text-[var(--color-error)] text-xs font-semibold hover:bg-white/90 transition-colors">
                     {errorActionLabel}
@@ -359,8 +382,10 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => {
-                          notification.action?.();
                           removeNotification(notification.id);
+                          void Promise.resolve()
+                            .then(() => notification.action?.())
+                            .catch(() => {});
                         }}
                         className="w-full rounded-xl bg-[var(--color-accent)] px-3 py-2 text-sm font-semibold text-white hover:bg-[var(--color-accent-dim)] transition-colors">
                         {notification.actionLabel}

@@ -1724,4 +1724,223 @@ describe("router", () => {
     cancelPendingApprovals("other-chat");
     await mismatched;
   });
+
+  it("POST /api/server/load validates load config fields before spawning llama-server", async () => {
+    await saveSettings({
+      modelsPath: settings.modelsPath,
+      llamaServerPath: settings.llamaServerPath,
+    });
+    const loadSpy = spyOn(llamaServerModule, "loadModel").mockResolvedValue(12000);
+    try {
+      const router = createRouter();
+      const res = await router.fetch(
+        new Request("http://localhost/api/server/load", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            modelPath: "/tmp/models/main.gguf",
+            contextSize: "not-a-number",
+            extraUnsafeField: "--smuggle",
+          }),
+        }),
+        noUpgradeServer,
+      );
+      expect(res?.status).toBe(400);
+      expect(loadSpy).not.toHaveBeenCalled();
+    } finally {
+      loadSpy.mockRestore();
+    }
+  });
+
+  it("returns 404 for missing chats on PUT, branch, and markdown export, and 400 on regenerate without user messages", async () => {
+    const router = createRouter();
+
+    const putMissing = await router.fetch(
+      new Request("http://localhost/api/chats/does-not-exist", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Nope" }),
+      }),
+      noUpgradeServer,
+    );
+    expect(putMissing?.status).toBe(404);
+
+    const branchMissing = await router.fetch(
+      new Request("http://localhost/api/chats/does-not-exist/branch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messageId: "m1" }),
+      }),
+      noUpgradeServer,
+    );
+    expect(branchMissing?.status).toBe(404);
+
+    const exportMissing = await router.fetch(
+      new Request("http://localhost/api/chats/does-not-exist/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ format: "markdown" }),
+      }),
+      noUpgradeServer,
+    );
+    expect(exportMissing?.status).toBe(404);
+
+    // Regenerate on a chat with no user message returns 400.
+    const emptyChat = await createChat("No User Chat");
+    const statusSpy = spyOn(llamaServerModule, "getServerStatus").mockReturnValue({
+      status: "running",
+      port: 8080,
+      config: null,
+    });
+    try {
+      const regenEmpty = await router.fetch(
+        new Request(`http://localhost/api/chats/${emptyChat.id}/regenerate`, {
+          method: "POST",
+        }),
+        noUpgradeServer,
+      );
+      expect(regenEmpty?.status).toBe(400);
+    } finally {
+      statusSpy.mockRestore();
+    }
+  });
+
+  it("enforces MAX_MESSAGE_CONTENT_LENGTH on PUT message and branch-and-edit, and cleans up orphaned branches on failure", async () => {
+    const router = createRouter();
+    const chat = await createChat("Length & Branch Cleanup");
+    const userId = Bun.randomUUIDv7();
+    await addMessage({
+      id: userId,
+      chatId: chat.id,
+      role: "user",
+      content: "hello",
+      rawContent: "hello",
+      position: 0,
+      createdAt: Date.now(),
+    });
+
+    const tooLong = "A".repeat(25_001);
+    const putTooLong = await router.fetch(
+      new Request(`http://localhost/api/chats/${chat.id}/messages/${userId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: tooLong }),
+      }),
+      noUpgradeServer,
+    );
+    expect(putTooLong?.status).toBe(400);
+
+    const branchEditTooLong = await router.fetch(
+      new Request(`http://localhost/api/chats/${chat.id}/branch-and-edit`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messageId: userId, newContent: tooLong }),
+      }),
+      noUpgradeServer,
+    );
+    expect(branchEditTooLong?.status).toBe(400);
+
+    // If proxyCompletion fails during branch-and-regenerate, the temporary branch must be deleted.
+    const statusSpy = spyOn(llamaServerModule, "getServerStatus").mockReturnValue({
+      status: "running",
+      port: 8080,
+      config: null,
+    });
+    const streamProxyModule = await import("../../src/server/streamProxy.ts");
+    const proxySpy = spyOn(streamProxyModule, "proxyCompletion").mockRejectedValue(
+      new Error("boom during branch"),
+    );
+    const chatsBefore = (await (
+      await router.fetch(new Request("http://localhost/api/chats"), noUpgradeServer)
+    )?.json()) as Array<{ id: string }>;
+    try {
+      const failedBranch = await router.fetch(
+        new Request(`http://localhost/api/chats/${chat.id}/branch-and-regenerate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ messageId: userId }),
+        }),
+        noUpgradeServer,
+      );
+      expect(failedBranch?.status).toBe(500);
+      const chatsAfter = (await (
+        await router.fetch(new Request("http://localhost/api/chats"), noUpgradeServer)
+      )?.json()) as Array<{ id: string }>;
+      expect(chatsAfter.length).toBe(chatsBefore.length);
+    } finally {
+      proxySpy.mockRestore();
+      statusSpy.mockRestore();
+    }
+  });
+
+  it("POST /api/hardware/optimize uses the injected hardware probe implementation", async () => {
+    const chatRepoModule = await import("../../src/server/persistence/chatRepo.ts");
+    const metaSpy = spyOn(chatRepoModule, "getMetadataForPath").mockResolvedValue(
+      ggufDisplayMetadata({
+        architecture: "llama",
+        name: "Test Model",
+        fileSizeBytes: 2 * 1024 * 1024 * 1024,
+        blockCount: 24,
+        contextLength: 4096,
+      }),
+    );
+    try {
+      const router = createRouter();
+      const res = await router.fetch(
+        new Request("http://localhost/api/hardware/optimize", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ modelPath: "/tmp/models/opt.gguf" }),
+        }),
+        noUpgradeServer,
+      );
+      expect(res?.status).toBe(200);
+      const body = (await res?.json()) as { gpuLayers?: number; threads?: number };
+      // beforeAll injected 4 CPU threads and 0 GPUs; verify optimize used that probe.
+      expect(body.gpuLayers).toBe(0);
+      expect(body.threads).toBe(3);
+    } finally {
+      metaSpy.mockRestore();
+    }
+  });
+
+  it("GET /api/attachments resolves stored filenames regardless of whether URL includes attachments/ prefix", async () => {
+    const chat = await createChat("Attachment Lookup");
+    const msgId = Bun.randomUUIDv7();
+    await addMessage({
+      id: msgId,
+      chatId: chat.id,
+      role: "user",
+      content: "doc",
+      rawContent: "doc",
+      position: 0,
+      createdAt: Date.now(),
+    });
+    const rel = `${chat.id}/${msgId}/stored.txt`;
+    const storedPath = `attachments/${rel}`;
+    const absPath = path.join(getAppDataDir(), "attachments", chat.id, msgId, "stored.txt");
+    await fs.mkdir(path.dirname(absPath), { recursive: true });
+    await Bun.write(absPath, "lookup-ok");
+    const { getDb } = await import("../../src/server/persistence/db");
+    getDb()
+      .prepare(
+        "INSERT INTO attachments (id, message_id, file_path, mime_type, file_name, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(Bun.randomUUIDv7(), msgId, storedPath, "text/plain", "Original Report.txt", Date.now());
+
+    try {
+      const router = createRouter();
+      const withoutPrefix = await router.fetch(
+        new Request(`http://localhost/api/attachments/${rel}`),
+        noUpgradeServer,
+      );
+      expect(withoutPrefix?.status).toBe(200);
+      expect(withoutPrefix?.headers.get("Content-Disposition")).toContain("Original Report.txt");
+    } finally {
+      await fs.rm(path.join(getAppDataDir(), "attachments", chat.id), {
+        recursive: true,
+        force: true,
+      });
+    }
+  });
 });

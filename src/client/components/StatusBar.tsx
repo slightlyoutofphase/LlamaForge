@@ -36,9 +36,9 @@ function formatGib(bytes: number): string {
 export function resolveContextDisplay(
   contextUsage: ChatContextUsage | null,
   generationStats: {
-    promptTokens?: number;
-    totalPredicted?: number;
-    contextSize?: number;
+    promptTokens?: number | undefined;
+    totalPredicted?: number | undefined;
+    contextSize?: number | undefined;
   } | null,
   loadedConfig: ModelLoadConfig | null,
   isGenerating: boolean,

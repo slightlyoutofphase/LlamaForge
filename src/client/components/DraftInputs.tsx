@@ -378,10 +378,17 @@ export function ParsedTextDraftInput<T>({
           focusedRef.current = true;
         }}
         onChange={(event) => {
-          setDraft(event.target.value);
+          const next = event.target.value;
+          setDraft(next);
           if (error) {
-            setError(null);
-            onValidityChange?.(true);
+            const result = parse(next);
+            if (result.ok) {
+              setError(null);
+              onValidityChange?.(true);
+            } else {
+              setError(result.message);
+              onValidityChange?.(false);
+            }
           }
         }}
         onBlur={() => {

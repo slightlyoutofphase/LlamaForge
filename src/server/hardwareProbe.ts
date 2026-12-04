@@ -23,6 +23,80 @@ function readWmiMemoryBytes(value: unknown): number {
 }
 
 /**
+ * PowerShell script that reads Windows `Win32_VideoController` plus the 64-bit
+ * `HardwareInformation.qwMemorySize` registry value (supporting 8-byte REG_BINARY,
+ * 4-byte REG_BINARY, and numeric DWORD/QWORD representations without throwing).
+ *
+ * @internal
+ */
+export const WINDOWS_WMI_VIDEO_CONTROLLER_SCRIPT =
+  "$controllers = Get-CimInstance Win32_VideoController; $results = foreach ($ctrl in $controllers) { $ram = 0L; if ($null -ne $ctrl.AdapterRAM) { $ram = [int64]$ctrl.AdapterRAM }; if ($ram -lt 0) { $ram = $ram + 4294967296 }; $qword = 0L; $classRoot = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}'; if (Test-Path -LiteralPath $classRoot) { foreach ($key in (Get-ChildItem -LiteralPath $classRoot -ErrorAction SilentlyContinue)) { $props = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction SilentlyContinue; if (-not $props) { continue }; if ([string]$props.DriverDesc -ne [string]$ctrl.Name) { continue }; $value = $props.'HardwareInformation.qwMemorySize'; if ($null -eq $value) { continue }; $parsed = 0L; if ($value -is [byte[]]) { if ($value.Length -ge 8) { $parsed = [int64]([BitConverter]::ToUInt64([byte[]]$value, 0)) } elseif ($value.Length -ge 4) { $parsed = [int64]([BitConverter]::ToUInt32([byte[]]$value, 0)) } } else { try { $parsed = [int64]$value } catch { $parsed = 0L } }; if ($parsed -gt $qword) { $qword = $parsed } } }; if ($qword -gt $ram) { $ram = $qword }; [PSCustomObject]@{ Name = $ctrl.Name; AdapterRAM = $ram; qwMemorySize = $qword } }; $results | ConvertTo-Json -Compress";
+
+/**
+ * Parses a human-readable macOS `system_profiler SPDisplaysDataType` VRAM field
+ * (e.g., `VRAM (Total): 4 GB` or `VRAM (Dynamic, Max): 1536 MB`) into bytes.
+ *
+ * @param text - Display section text for a single GPU.
+ * @returns VRAM in bytes, or `0` when no explicit VRAM line is present.
+ */
+function parseDarwinVramBytes(text: string): number {
+  const match = text.match(/VRAM[^:\n]*:\s*([\d.,]+)\s*(GB|MB|GiB|MiB)/i);
+  if (!match?.[1] || !match[2]) return 0;
+  const amount = Number.parseFloat(match[1].replace(/,/g, ""));
+  if (!Number.isFinite(amount) || amount <= 0) return 0;
+  const unit = match[2].toLowerCase();
+  if (unit === "gb" || unit === "gib") return Math.round(amount * 1024 * 1024 * 1024);
+  return Math.round(amount * 1024 * 1024);
+}
+
+/**
+ * Parses `system_profiler SPDisplaysDataType` output into {@link GpuInfo} entries.
+ *
+ * Only Apple Silicon (`arm64`) machines share unified memory (~75% of system RAM).
+ * Intel Macs (`x64`) parse explicit VRAM figures from `SPDisplaysDataType` and
+ * never fabricate unified Metal VRAM from host RAM.
+ *
+ * @param output - Raw stdout from `system_profiler SPDisplaysDataType`.
+ * @param arch - Host CPU architecture (`process.arch`).
+ * @param totalRamBytes - Total system RAM in bytes.
+ * @returns Detected macOS GPUs.
+ * @internal
+ */
+export function __parseDarwinDisplaysOutput(
+  output: string,
+  arch: string,
+  totalRamBytes: number,
+): GpuInfo[] {
+  if (arch === "arm64") {
+    const nameMatch = output.match(/Chipset Model:\s*(.+)/);
+    const name = nameMatch?.[1]?.trim() || "Apple Metal GPU";
+    return [
+      {
+        name,
+        vramBytes: Math.floor(totalRamBytes * 0.75),
+        backend: "metal",
+      },
+    ];
+  }
+
+  const gpus: GpuInfo[] = [];
+  const blocks = output.split(/(?=Chipset Model:)/);
+  for (const block of blocks) {
+    const nameMatch = block.match(/Chipset Model:\s*(.+)/);
+    const name = nameMatch?.[1]?.trim();
+    if (!name) continue;
+    const vramBytes = parseDarwinVramBytes(block);
+    if (vramBytes <= 0) continue;
+    const metalUnsupported = /Metal[^:\n]*:\s*Not Supported/i.test(block);
+    gpus.push({
+      name,
+      vramBytes,
+      backend: metalUnsupported ? "unknown" : "metal",
+    });
+  }
+  return gpus;
+}
+/**
  * Parses Windows WMI video controller output into descriptive-only GPU entries.
  *
  * `qwMemorySize` is the 64-bit registry value. It replaces `AdapterRAM` when it
@@ -180,7 +254,7 @@ async function collectHardwareInfo(): Promise<HardwareInfo> {
           commandPaths.powershell,
           "-NoProfile",
           "-Command",
-          "$controllers = Get-CimInstance Win32_VideoController; $results = foreach ($ctrl in $controllers) { $ram = 0L; if ($null -ne $ctrl.AdapterRAM) { $ram = [int64]$ctrl.AdapterRAM }; if ($ram -lt 0) { $ram = $ram + 4294967296 }; $qword = 0L; $classRoot = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}'; if (Test-Path -LiteralPath $classRoot) { foreach ($key in (Get-ChildItem -LiteralPath $classRoot -ErrorAction SilentlyContinue)) { $props = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction SilentlyContinue; if (-not $props) { continue }; if ([string]$props.DriverDesc -ne [string]$ctrl.Name) { continue }; $value = $props.'HardwareInformation.qwMemorySize'; if ($null -eq $value) { continue }; $parsed = 0L; if ($value -is [byte[]] -and $value.Length -ge 8) { $parsed = [int64]([BitConverter]::ToUInt64([byte[]]$value, 0)) } else { $parsed = [int64]$value }; if ($parsed -gt $qword) { $qword = $parsed } } }; if ($qword -gt $ram) { $ram = $qword }; [PSCustomObject]@{ Name = $ctrl.Name; AdapterRAM = $ram; qwMemorySize = $qword } }; $results | ConvertTo-Json -Compress",
+          WINDOWS_WMI_VIDEO_CONTROLLER_SCRIPT,
         ]);
         gpus.push(...__parseWindowsWmiVideoControllers(psOutput));
       } catch {
@@ -188,23 +262,17 @@ async function collectHardwareInfo(): Promise<HardwareInfo> {
       }
     }
   } else if (process.platform === "darwin") {
-    // Mac Metal unified memory
     try {
       const output = await execPromise([commandPaths.systemProfiler, "SPDisplaysDataType"]);
-      const nameMatch = output.match(/Chipset Model:\s*(.+)/);
-      const name = nameMatch?.[1]?.trim() || "Apple Metal GPU";
-      // MacOS normally allocates ~75% of RAM for Metal unified memory
-      gpus.push({
-        name,
-        vramBytes: Math.floor(totalRamBytes * 0.75),
-        backend: "metal",
-      });
+      gpus.push(...__parseDarwinDisplaysOutput(output, process.arch, totalRamBytes));
     } catch {
-      gpus.push({
-        name: "Apple Metal GPU",
-        vramBytes: Math.floor(totalRamBytes * 0.75),
-        backend: "metal",
-      });
+      if (process.arch === "arm64") {
+        gpus.push({
+          name: "Apple Metal GPU",
+          vramBytes: Math.floor(totalRamBytes * 0.75),
+          backend: "metal",
+        });
+      }
     }
   }
 

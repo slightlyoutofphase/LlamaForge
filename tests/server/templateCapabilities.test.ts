@@ -207,6 +207,29 @@ describe("resolveChatTemplateForCapabilities", () => {
     });
     expect(resolved).toEqual({ template: loaded, provenance: "loaded" });
   });
+
+  it("short-circuits to ggufTemplate when the active loadedPresetId has an empty override", () => {
+    const resolved = resolveChatTemplateForCapabilities({
+      loadedTemplate: undefined,
+      ggufTemplate: "{{ bos_token }}",
+      modelPath: "/models/qwen.gguf",
+      loadedPresetId: "active-empty",
+      loadPresets: [
+        {
+          id: "active-empty",
+          modelPath: "/models/qwen.gguf",
+          chatTemplateOverride: "",
+        },
+        {
+          id: "other-with-override",
+          modelPath: "/models/qwen.gguf",
+          chatTemplateOverride:
+            "{%- set preserve_thinking = preserve_thinking | default(true) -%}{{ bos_token }}",
+        },
+      ],
+    });
+    expect(resolved).toEqual({ template: "{{ bos_token }}", provenance: "gguf" });
+  });
 });
 
 describe("analyzeLoadPresetChatTemplate", () => {

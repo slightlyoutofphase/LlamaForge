@@ -52,6 +52,11 @@ export function detectThinkingConfig(
   return {
     openTag: override.openTag || defaults.openTag,
     closeTag: override.closeTag || defaults.closeTag,
-    enableToken: override.enableToken || defaults.enableToken,
+    enableToken:
+      override.enableToken !== undefined
+        ? override.enableToken.length > 0
+          ? override.enableToken
+          : undefined
+        : defaults.enableToken,
   };
 }

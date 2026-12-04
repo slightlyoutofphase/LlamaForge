@@ -5,9 +5,10 @@
 
 import type { ModelLoadConfig } from "../../../shared/types";
 import { AlertCircle, Check, Cpu, Loader2, Zap } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { optimizeHardware } from "../../api";
 import { useAppStore } from "../../store";
+import { useFocusTrap } from "../../useFocusTrap";
 
 /**
  * Props for the HardwareOptimizationModal component.
@@ -38,6 +39,8 @@ export function HardwareOptimizationModal({
   const [optimizedConfig, setOptimizedConfig] = useState<Partial<ModelLoadConfig> | null>(null);
   const [isPending, setIsPending] = useState(Boolean(trimmedModelPath));
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(dialogRef, true);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -116,6 +119,8 @@ export function HardwareOptimizationModal({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-labelledby="hardware-optimization-title"

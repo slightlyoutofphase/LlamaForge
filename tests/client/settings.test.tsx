@@ -355,4 +355,73 @@ describe("SettingsPanel", () => {
     );
     expect(rescanModelsSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("flushes a NumberDraftInput edit immediately when unmounted right after blur (H10)", async () => {
+    let view: ReturnType<typeof render> | undefined;
+    await act(async () => {
+      view = render(<SettingsPanel />);
+    });
+
+    const portInput = await screen.findByLabelText("Bun Server Port");
+    await act(async () => {
+      fireEvent.focus(portInput);
+      fireEvent.change(portInput, { target: { value: "12345" } });
+      fireEvent.blur(portInput);
+      view?.unmount();
+    });
+
+    expect(updateSettingsMutate).toHaveBeenCalledWith(
+      expect.objectContaining({ serverPort: 12345 }),
+      expect.anything(),
+    );
+  });
+
+  it("serializes concurrent autosave PUTs and allows Retry recovery after failure (H10)", async () => {
+    const pendingCallbacks: Array<{ onSuccess?: () => void; onError?: (err: Error) => void }> = [];
+    updateSettingsMutate.mockImplementation((_data, options) => {
+      pendingCallbacks.push(options ?? {});
+    });
+
+    await act(async () => {
+      render(<SettingsPanel />);
+    });
+
+    const llamaInput = await screen.findByDisplayValue("/usr/bin/llama-server");
+    await act(async () => {
+      fireEvent.change(llamaInput, { target: { value: "/first/path" } });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    expect(updateSettingsMutate).toHaveBeenCalledTimes(1);
+
+    // Second edit triggers while the first PUT is still in flight — must wait for the first to finish.
+    await act(async () => {
+      fireEvent.change(llamaInput, { target: { value: "/second/path" } });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    expect(updateSettingsMutate).toHaveBeenCalledTimes(1);
+
+    // Completing the first PUT dispatches the queued second diff.
+    await act(async () => {
+      pendingCallbacks[0]?.onSuccess?.();
+    });
+    expect(updateSettingsMutate).toHaveBeenCalledTimes(2);
+    expect(updateSettingsMutate.mock.calls[1]?.[0]).toEqual(
+      expect.objectContaining({ llamaServerPath: "/second/path" }),
+    );
+
+    // Failing the second PUT displays the error and Retry button, which retries cleanly.
+    await act(async () => {
+      pendingCallbacks[1]?.onError?.(new Error("Disk full"));
+    });
+    expect(screen.getByText("Disk full")).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    });
+    expect(updateSettingsMutate).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      pendingCallbacks[2]?.onSuccess?.();
+    });
+    expect(screen.getByText("Changes save automatically.")).toBeTruthy();
+  });
 });

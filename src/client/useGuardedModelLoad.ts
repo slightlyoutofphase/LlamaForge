@@ -57,7 +57,8 @@ export function useGuardedModelLoad(options: UseGuardedModelLoadOptions = {}) {
    * @returns `true` if loading started and succeeded, `false` if blocked by guard or load failed.
    */
   const requestModelLoad = async (model: ModelEntry, preset: LoadPreset): Promise<boolean> => {
-    const plan = planModelLoad(model, preset, useAppStore.getState().messages);
+    const { messages, currentChatMediaSummary } = useAppStore.getState();
+    const plan = planModelLoad(model, preset, messages, currentChatMediaSummary);
     if (plan.kind === "guard") {
       setGuardModal({
         reason: plan.reason,

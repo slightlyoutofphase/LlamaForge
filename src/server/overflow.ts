@@ -297,21 +297,18 @@ function cloneMessage(message: ChatMessage): ChatMessage {
 /**
  * Computes the reserved completion-token budget that must remain free in the context window.
  *
- * When `maxTokens` meets or exceeds the context window (a common default where
- * `maxTokens` is an output ceiling rather than a literal full-window reservation),
- * the reservation is clamped so the prompt budget stays strictly positive and
- * overflow checks are never silently disabled.
+ * Clamps smoothly at 50% of `ctxSize` so increasing `maxTokens` is monotonic
+ * and never leaves an unusable single-token prompt budget or drops off a cliff
+ * when `maxTokens` reaches `ctxSize`.
  *
  * @param maxTokens - Requested generation token budget.
  * @param ctxSize - Normalized context window size.
- * @returns Reserved completion budget strictly less than `ctxSize` (when `ctxSize > 1`).
+ * @returns Monotonic reserved completion budget bounded by `floor(ctxSize * 0.5)`.
  */
 function getReservedTokens(maxTokens: number, ctxSize: number): number {
   const requested = Math.max(MIN_RESERVED_TOKENS, normalizeMaxTokens(maxTokens));
-  if (requested >= ctxSize) {
-    return Math.min(MIN_RESERVED_TOKENS, Math.floor(ctxSize / 2));
-  }
-  return Math.min(requested, Math.max(0, ctxSize - 1));
+  const cap = Math.max(0, Math.floor(ctxSize * 0.5));
+  return Math.min(requested, cap);
 }
 
 /**
@@ -334,11 +331,19 @@ function formatOverflowPolicyLabel(
 }
 
 /**
- * Groups chat messages so an assistant tool-call turn and its tool responses
- * are truncated as a single unit.
+ * Groups chat messages into atomic conversational turns so truncation always
+ * preserves `user`/`assistant` role alternation and keeps tool calls paired
+ * with their tool results and triggering user turn.
+ *
+ * - Each `system` message forms its own `[system]` group.
+ * - Each `user` message starts a turn group `[user, ...assistant/tool]` that
+ *   includes every following non-`user`, non-`system` reply in that turn.
+ * - Any orphaned leading `assistant` (with its following `tool` responses) or
+ *   stray `tool` message before the first `user` turn forms its own group so
+ *   truncation can drop it without breaking later turns.
  *
  * @param messages - Chat messages in prompt order.
- * @returns Atomic message groups.
+ * @returns Atomic turn groups.
  */
 function groupMessagesAtomically(messages: ChatMessage[]): ChatMessage[][] {
   const groups: ChatMessage[][] = [];
@@ -346,19 +351,34 @@ function groupMessagesAtomically(messages: ChatMessage[]): ChatMessage[][] {
   while (index < messages.length) {
     const message = messages[index];
     if (!message) break;
-    if (message.role === "assistant" && parseToolCallsJson(message.toolCallsJson)) {
-      const group: ChatMessage[] = [message];
+    if (message.role === "system") {
+      groups.push([message]);
       index += 1;
-      while (index < messages.length && messages[index]?.role === "tool") {
-        const toolMessage = messages[index];
-        if (toolMessage) group.push(toolMessage);
-        index += 1;
-      }
-      groups.push(group);
       continue;
     }
-    groups.push([message]);
+    if (message.role === "user") {
+      const turn: ChatMessage[] = [message];
+      index += 1;
+      while (index < messages.length) {
+        const next = messages[index];
+        if (!next || next.role === "user" || next.role === "system") break;
+        turn.push(next);
+        index += 1;
+      }
+      groups.push(turn);
+      continue;
+    }
+    // Orphaned leading assistant/tool message before any user turn.
+    const orphan: ChatMessage[] = [message];
     index += 1;
+    if (message.role === "assistant" && parseToolCallsJson(message.toolCallsJson)) {
+      while (index < messages.length && messages[index]?.role === "tool") {
+        const toolMessage = messages[index];
+        if (toolMessage) orphan.push(toolMessage);
+        index += 1;
+      }
+    }
+    groups.push(orphan);
   }
   return groups;
 }
@@ -511,22 +531,41 @@ export async function truncateMessages(
     currentTokens = tokensAtMaxK ?? (await countSubset(groups.flat()));
   };
 
+  const hardProtectedGroups = preservedGroupCount(groups, protectedPrefix);
   if (overflowPolicy === "TruncateMiddle") {
-    const firstUserIndex = messages.findIndex(
-      (m, idx) => idx >= protectedPrefix && m.role === "user",
+    // Drop orphaned leading non-user/non-system groups first so post-system
+    // history begins with a user turn as required by strict Jinja templates.
+    const firstUserGroupIdx = groups.findIndex(
+      (group, idx) => idx >= hardProtectedGroups && group[0]?.role === "user",
     );
-    const preserveUntil = firstUserIndex !== -1 ? firstUserIndex + 1 : protectedPrefix;
-    const preserveGroups = Math.max(
-      preservedGroupCount(groups, preserveUntil),
-      preservedGroupCount(groups, protectedPrefix),
-    );
-    await removeGroupsUntilFit(preserveGroups, preserveGroups + keepLastCount);
+    if (firstUserGroupIdx > hardProtectedGroups) {
+      const onlyNonSystemOrphans = groups
+        .slice(hardProtectedGroups, firstUserGroupIdx)
+        .every((group) => group[0]?.role !== "system");
+      if (onlyNonSystemOrphans) {
+        groups.splice(hardProtectedGroups, firstUserGroupIdx - hardProtectedGroups);
+        currentTokens = await countSubset(groups.flat());
+      }
+    }
+
+    if (currentTokens > maxPromptTokens) {
+      const activeFirstUserIdx = groups.findIndex(
+        (group, idx) => idx >= hardProtectedGroups && group[0]?.role === "user",
+      );
+      const firstUserGroup = activeFirstUserIdx !== -1 ? groups[activeFirstUserIdx] : undefined;
+      // Only protect the first user turn when it is closed (ends in assistant/tool)
+      // so splicing middle turns cannot join two consecutive user messages.
+      const firstTurnIsClosed =
+        firstUserGroup !== undefined && firstUserGroup[firstUserGroup.length - 1]?.role !== "user";
+      const preserveGroups = firstTurnIsClosed
+        ? Math.max(activeFirstUserIdx + 1, hardProtectedGroups)
+        : hardProtectedGroups;
+      await removeGroupsUntilFit(preserveGroups, preserveGroups + keepLastCount);
+    }
   } else {
-    const preserveGroups = preservedGroupCount(groups, protectedPrefix);
-    await removeGroupsUntilFit(preserveGroups, preserveGroups + keepLastCount);
+    await removeGroupsUntilFit(hardProtectedGroups, hardProtectedGroups + keepLastCount);
   }
 
-  const hardProtectedGroups = preservedGroupCount(groups, protectedPrefix);
   await removeGroupsUntilFit(hardProtectedGroups, hardProtectedGroups + keepLastCount);
 
   messages.length = 0;

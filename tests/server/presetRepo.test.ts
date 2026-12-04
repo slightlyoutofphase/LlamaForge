@@ -802,4 +802,28 @@ describe("presetRepo", () => {
     expect(updated?.config.modelPath).toBe("/models/a.gguf");
     expect(updated?.thinkingTagOverride).toBeUndefined();
   });
+
+  it("validates the merged load preset config so specDraftNMin > specDraftNMax cannot be introduced across two edits", async () => {
+    await createLoadPreset({
+      id: "merge-spec-bounds",
+      name: "Merge Spec Bounds",
+      modelPath: "/models/a.gguf",
+      isDefault: false,
+      isReadonly: false,
+      config: {
+        ...createDefaultLoadConfig("/models/a.gguf"),
+        specType: "draft-simple",
+        specDraftNMin: 4,
+        specDraftNMax: 8,
+      },
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    await expect(
+      updateLoadPreset("merge-spec-bounds", {
+        config: { specDraftNMax: 2 } as any,
+      }),
+    ).rejects.toThrow("specDraftNMin");
+  });
 });

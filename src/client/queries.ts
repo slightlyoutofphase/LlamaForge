@@ -11,19 +11,10 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import * as api from "./api";
+import { queryKeys } from "./queryKeys";
+import { useAppStore } from "./store";
 
-/**
- * Cache keys for TanStack Query.
- */
-export const queryKeys = {
-  presetsLoad: () => ["presets", "load"] as const,
-  presetsInference: () => ["presets", "inference"] as const,
-  presetsSystem: () => ["presets", "system"] as const,
-  tools: () => ["tools"] as const,
-  chats: (q?: string) => ["chats", { q }] as const,
-  chat: (id: string) => ["chat", id] as const,
-  settings: () => ["settings"] as const,
-};
+export { queryKeys };
 
 // --- Chats ---
 
@@ -72,8 +63,24 @@ export function useUpdateChat() {
   return useMutation({
     mutationFn: ({ id, updates }: { id: string; updates: Parameters<typeof api.updateChat>[1] }) =>
       api.updateChat(id, updates),
-    onSuccess: (_, { id }) => {
-      qc.invalidateQueries({ queryKey: queryKeys.chat(id) });
+    onSuccess: (_, { id, updates }) => {
+      const store = useAppStore.getState();
+      if (store.currentChatId === id) {
+        const metaUpdates: Partial<{
+          systemPresetId?: string | null;
+          inferencePresetId?: string | null;
+          name?: string | null;
+        }> = {};
+        if ("name" in updates) metaUpdates.name = updates.name ?? null;
+        if ("systemPresetId" in updates)
+          metaUpdates.systemPresetId = updates.systemPresetId ?? null;
+        if ("inferencePresetId" in updates) {
+          metaUpdates.inferencePresetId = updates.inferencePresetId ?? null;
+        }
+        if (Object.keys(metaUpdates).length > 0) {
+          store.patchCurrentChatMetadata(metaUpdates);
+        }
+      }
       qc.invalidateQueries({ queryKey: ["chats"] });
     },
   });
@@ -85,7 +92,6 @@ export function useUpdateChat() {
  * @returns A mutation object for updating a message.
  */
 export function useUpdateMessage() {
-  const qc = useQueryClient();
   return useMutation({
     mutationFn: ({
       chatId,
@@ -98,9 +104,6 @@ export function useUpdateMessage() {
       content: string;
       thinkingContent?: string;
     }) => api.updateMessage(chatId, messageId, content, thinkingContent),
-    onSuccess: (_, { chatId }) => {
-      qc.invalidateQueries({ queryKey: queryKeys.chat(chatId) });
-    },
   });
 }
 
@@ -110,13 +113,9 @@ export function useUpdateMessage() {
  * @returns A mutation object for deleting a message.
  */
 export function useDeleteMessage() {
-  const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ chatId, messageId }: { chatId: string; messageId: string }) =>
       api.deleteMessage(chatId, messageId),
-    onSuccess: (_, { chatId }) => {
-      qc.invalidateQueries({ queryKey: queryKeys.chat(chatId) });
-    },
   });
 }
 
@@ -153,10 +152,8 @@ export function useBranchChat() {
  * @returns A mutation object for regenerating.
  */
 export function useRegenerateChat() {
-  const qc = useQueryClient();
   return useMutation({
     mutationFn: api.regenerateChat,
-    onSuccess: (_, id) => qc.invalidateQueries({ queryKey: queryKeys.chat(id) }),
   });
 }
 
@@ -166,10 +163,8 @@ export function useRegenerateChat() {
  * @returns A mutation object for continuing a response.
  */
 export function useContinueChat() {
-  const qc = useQueryClient();
   return useMutation({
     mutationFn: api.continueChat,
-    onSuccess: (_, id) => qc.invalidateQueries({ queryKey: queryKeys.chat(id) }),
   });
 }
 
@@ -183,7 +178,7 @@ export function useContinueChat() {
 export function useInferencePresets() {
   return useQuery({
     queryKey: queryKeys.presetsInference(),
-    queryFn: api.fetchInferencePresets,
+    queryFn: ({ signal }) => api.fetchInferencePresets(signal),
   });
 }
 
@@ -195,7 +190,7 @@ export function useInferencePresets() {
 export function useAvailableTools() {
   return useQuery({
     queryKey: queryKeys.tools(),
-    queryFn: api.fetchAvailableTools,
+    queryFn: ({ signal }) => api.fetchAvailableTools(signal),
   });
 }
 
@@ -254,7 +249,7 @@ export function useDeleteInferencePreset() {
 export function useLoadPresets() {
   return useQuery({
     queryKey: queryKeys.presetsLoad(),
-    queryFn: api.fetchLoadPresets,
+    queryFn: ({ signal }) => api.fetchLoadPresets(signal),
   });
 }
 
@@ -313,7 +308,7 @@ export function useDeleteLoadPreset() {
 export function useSystemPresets() {
   return useQuery({
     queryKey: queryKeys.presetsSystem(),
-    queryFn: api.fetchSystemPresets,
+    queryFn: ({ signal }) => api.fetchSystemPresets(signal),
   });
 }
 
@@ -372,7 +367,7 @@ export function useDeleteSystemPreset() {
 export function useSettings() {
   return useQuery({
     queryKey: queryKeys.settings(),
-    queryFn: api.fetchSettings,
+    queryFn: ({ signal }) => api.fetchSettings(signal),
   });
 }
 

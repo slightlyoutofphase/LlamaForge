@@ -4,7 +4,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { startServer } from "../../src/server/index";
+import { detachServerLifecycleHandlers, startServer } from "../../src/server/index";
 import type { AppSettings } from "../../src/shared/types";
 import type { ModelEntry } from "../../src/shared/types";
 import * as cleanupModule from "../../src/server/persistence/cleanup";
@@ -42,6 +42,7 @@ describe("server index startup", () => {
   });
 
   afterEach(() => {
+    detachServerLifecycleHandlers();
     setBunEnv("NODE_ENV", originalNodeEnv);
     mock.restore();
   });
@@ -176,5 +177,53 @@ describe("server index startup", () => {
     expect(logErrorSpy).toHaveBeenCalled();
     expect(server.port).toBe(14001);
     server.stop();
+  });
+
+  it("coalesces early /api/models requests onto the in-flight startup scan without duplicating scanModels", async () => {
+    spyOn(dbModule, "initDb").mockResolvedValue();
+    spyOn(settingsRepoModule, "loadSettings").mockResolvedValue(productionSettings);
+    let releaseScan!: () => void;
+    const scanGate = new Promise<void>((resolve) => {
+      releaseScan = resolve;
+    });
+    let scanStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      scanStarted = resolve;
+    });
+    const scanSpy = spyOn(modelScannerModule, "scanModels").mockImplementation(async () => {
+      scanStarted();
+      await scanGate;
+      return [
+        {
+          publisher: "CoalescePub",
+          modelName: "CoalesceModel",
+          primaryPath: "/models/coalesce.gguf",
+        },
+      ];
+    });
+    spyOn(modelScannerModule, "populateMetadata").mockImplementation(
+      async (model: ModelEntry) => model,
+    );
+    spyOn(presetRepoModule, "ensureModelDefaultPresets").mockResolvedValue();
+    spyOn(cleanupModule, "cleanupOrphanedAttachments").mockResolvedValue();
+    spyOn(loggerModule, "logError").mockImplementation(() => {});
+    spyOn(loggerModule, "logInfo").mockImplementation(() => {});
+
+    const startupPromise = startServer({ scheduleRecurringCleanup: false });
+    await startedPromise;
+
+    const earlyModelsRes = fetch("http://127.0.0.1:14001/api/models");
+    await Bun.sleep(20);
+    releaseScan();
+
+    const [server, res] = await Promise.all([startupPromise, earlyModelsRes]);
+    try {
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as ModelEntry[];
+      expect(body[0]?.modelName).toBe("CoalesceModel");
+      expect(scanSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      server.stop();
+    }
   });
 });

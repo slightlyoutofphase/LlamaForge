@@ -447,6 +447,9 @@ interface GgufShardName {
   extension: string;
 }
 
+/** Upper bound on split GGUF shard count so pathological filenames cannot loop indefinitely. */
+const MAX_GGUF_SHARD_COUNT = 256;
+
 /**
  * Parses a split GGUF shard name.
  *
@@ -462,6 +465,7 @@ function parseGgufShardName(filePath: string): GgufShardName | null {
     !Number.isInteger(index) ||
     !Number.isInteger(count) ||
     count < 2 ||
+    count > MAX_GGUF_SHARD_COUNT ||
     index < 1 ||
     index > count
   ) {
@@ -732,7 +736,6 @@ export async function scanModels(
           metadata = await cachedGgufMetadata(primaryPath, stat.mtimeMs);
           if (!metadata) {
             metadata = await ggufReader.parseGgufMetadata(primaryPath);
-            metadata.fileSizeBytes = await summedGgufSize(primaryPath, stat.size);
           } else if (!mmProjPath) {
             metadata.hasVisionEncoder = false;
             metadata.hasAudioEncoder = false;
@@ -792,7 +795,6 @@ export async function populateMetadata(entry: ModelEntry): Promise<ModelEntry> {
         metadata = await cachedGgufMetadata(entry.primaryPath, mtime);
         if (!metadata) {
           metadata = await ggufReader.parseGgufMetadata(entry.primaryPath);
-          metadata.fileSizeBytes = await summedGgufSize(entry.primaryPath, stat.size);
         } else if (!entry.mmProjPath) {
           metadata.hasVisionEncoder = false;
           metadata.hasAudioEncoder = false;

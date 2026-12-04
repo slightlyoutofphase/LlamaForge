@@ -223,4 +223,57 @@ describe("App shell settings", () => {
     const banner = document.querySelector(".whitespace-pre-wrap");
     expect(banner?.textContent).toBe(lines.join("\n"));
   });
+
+  it("disables top-bar Unload Model during generation or tool approval and notifies on New Chat failure (M21, L10)", async () => {
+    const unloadSpy = mock();
+    global.fetch = asFetch(
+      mock((input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/api/settings")) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ ...appSettings, accentColor: "" }), {
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        if (url.includes("/api/chats") && init?.method === "POST") {
+          return Promise.resolve(new Response("Database locked", { status: 500 }));
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify([]), { headers: { "Content-Type": "application/json" } }),
+        );
+      }),
+    );
+
+    useAppStore.setState({
+      ...defaultAppState,
+      serverStatus: "running",
+      isGenerating: true,
+      notifications: [],
+      unloadModel: unloadSpy,
+    });
+    document.documentElement.style.setProperty("--color-accent", "#123456");
+
+    await renderApp();
+
+    const unloadBtn = screen.getByRole("button", { name: "Unload Model" }) as HTMLButtonElement;
+    expect(unloadBtn.disabled).toBe(true);
+    fireEvent.click(unloadBtn);
+    expect(unloadSpy).not.toHaveBeenCalled();
+
+    // Falsy accentColor must remove the --color-accent override.
+    expect(document.documentElement.style.getPropertyValue("--color-accent")).toBe("");
+
+    // Failed POST /api/chats must surface a notification instead of failing silently.
+    fireEvent.click(screen.getByTitle("Chat Workspace"));
+    await waitFor(() => {
+      expect(
+        useAppStore
+          .getState()
+          .notifications.some(
+            (note) => note.message === "Database locked" && note.type === "error",
+          ),
+      ).toBe(true);
+    });
+  });
 });

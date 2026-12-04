@@ -1,15 +1,19 @@
 /**
  * @packageDocumentation
  * Low-level fetch wrappers for the LlamaForge REST API.
- * All functions return promises and throw Errors on non-OK responses.
+ * All functions return promises, enforce timeouts via {@link request},
+ * encode path parameters, and preserve backend error messages on non-OK responses.
  */
 
 import type {
   AppSettings,
   AvailableTool,
+  ChatSession,
   InferencePreset,
   LoadPreset,
   LoadPresetUpdate,
+  ModelEntry,
+  ModelLoadConfig,
   SystemPromptPreset,
 } from "../shared/types";
 import { request, responseErrorMessage } from "./http";
@@ -17,12 +21,13 @@ import { request, responseErrorMessage } from "./http";
 /**
  * Fetches all available model load presets from the backend.
  *
+ * @param signal - Optional abort signal to cancel the request.
  * @returns A promise resolving to an array of {@link LoadPreset}.
  * @throws {Error} If the fetch fails.
  */
-export async function fetchLoadPresets(): Promise<LoadPreset[]> {
-  const res = await fetch("/api/presets/load");
-  if (!res.ok) throw new Error("Failed to fetch load presets");
+export async function fetchLoadPresets(signal?: AbortSignal): Promise<LoadPreset[]> {
+  const res = await request("/api/presets/load", signal ? { signal } : {});
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to fetch load presets"));
   return res.json();
 }
 
@@ -49,7 +54,7 @@ export async function createLoadPreset(preset: LoadPreset): Promise<void> {
  * @returns A promise that resolves when the update is complete.
  */
 export async function updateLoadPreset(id: string, updates: LoadPresetUpdate): Promise<void> {
-  const res = await request(`/api/presets/load/${id}`, {
+  const res = await request(`/api/presets/load/${encodeURIComponent(id)}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(updates),
@@ -64,19 +69,21 @@ export async function updateLoadPreset(id: string, updates: LoadPresetUpdate): P
  * @returns A promise that resolves when the deletion is complete.
  */
 export async function deleteLoadPreset(id: string): Promise<void> {
-  const res = await request(`/api/presets/load/${id}`, { method: "DELETE" });
+  const res = await request(`/api/presets/load/${encodeURIComponent(id)}`, { method: "DELETE" });
   if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to delete load preset"));
 }
 
 /**
  * Fetches all available inference presets from the backend.
  *
+ * @param signal - Optional abort signal to cancel the request.
  * @returns A promise resolving to an array of {@link InferencePreset}.
  * @throws {Error} If the fetch fails.
  */
-export async function fetchInferencePresets(): Promise<InferencePreset[]> {
-  const res = await fetch("/api/presets/inference");
-  if (!res.ok) throw new Error("Failed to fetch inference presets");
+export async function fetchInferencePresets(signal?: AbortSignal): Promise<InferencePreset[]> {
+  const res = await request("/api/presets/inference", signal ? { signal } : {});
+  if (!res.ok)
+    throw new Error(await responseErrorMessage(res, "Failed to fetch inference presets"));
   return res.json();
 }
 
@@ -93,12 +100,13 @@ export interface AvailableToolsResponse {
 /**
  * Fetches built-in and user TypeScript tools the server can execute.
  *
+ * @param signal - Optional abort signal to cancel the request.
  * @returns A promise resolving to the tool catalog and search directories.
  * @throws {Error} If the fetch fails.
  */
-export async function fetchAvailableTools(): Promise<AvailableToolsResponse> {
-  const res = await fetch("/api/tools");
-  if (!res.ok) throw new Error("Failed to fetch tools");
+export async function fetchAvailableTools(signal?: AbortSignal): Promise<AvailableToolsResponse> {
+  const res = await request("/api/tools", signal ? { signal } : {});
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to fetch tools"));
   return res.json();
 }
 
@@ -132,7 +140,7 @@ export async function updateInferencePreset(
   const writable: Record<string, unknown> = { ...updates };
   delete writable["isDefault"];
   delete writable["sourceModelPath"];
-  const res = await request(`/api/presets/inference/${id}`, {
+  const res = await request(`/api/presets/inference/${encodeURIComponent(id)}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(writable),
@@ -148,7 +156,9 @@ export async function updateInferencePreset(
  * @returns A promise that resolves when the deletion is complete.
  */
 export async function deleteInferencePreset(id: string): Promise<void> {
-  const res = await request(`/api/presets/inference/${id}`, { method: "DELETE" });
+  const res = await request(`/api/presets/inference/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
   if (!res.ok)
     throw new Error(await responseErrorMessage(res, "Failed to delete inference preset"));
 }
@@ -159,6 +169,7 @@ export async function deleteInferencePreset(id: string): Promise<void> {
  * @param q - Search query string.
  * @param limit - Maximum number of chats to return.
  * @param offset - Number of chats to skip before returning results.
+ * @param signal - Optional abort signal to cancel the request.
  * @returns A promise resolving to an array of {@link ChatSession}.
  * @throws {Error} If the fetch fails.
  */
@@ -166,15 +177,16 @@ export async function fetchChats(
   q?: string,
   limit?: number,
   offset?: number,
-): Promise<import("../shared/types").ChatSession[]> {
+  signal?: AbortSignal,
+): Promise<ChatSession[]> {
   const params = new URLSearchParams();
   if (q) params.set("q", q);
   if (limit !== undefined) params.set("limit", limit.toString());
   if (offset !== undefined) params.set("offset", offset.toString());
 
   const url = `/api/chats${params.toString() ? `?${params.toString()}` : ""}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error("Failed to fetch chats");
+  const res = await request(url, signal ? { signal } : {});
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to fetch chats"));
   return res.json();
 }
 
@@ -184,27 +196,13 @@ export async function fetchChats(
  * @param data - Initial metadata for the chat session.
  * @returns A promise resolving to the created {@link ChatSession}.
  */
-export async function createChat(
-  data: Partial<import("../shared/types").ChatSession> = {},
-): Promise<import("../shared/types").ChatSession> {
+export async function createChat(data: Partial<ChatSession> = {}): Promise<ChatSession> {
   const res = await request("/api/chats", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
-  if (!res.ok) throw new Error("Failed to create chat");
-  return res.json();
-}
-
-/**
- * Fetches a single chat session with full history.
- *
- * @param id - The unique UUID of the chat session.
- * @returns A promise resolving to the {@link ChatSession}.
- */
-export async function fetchChat(id: string): Promise<import("../shared/types").ChatSession> {
-  const res = await fetch(`/api/chats/${id}`);
-  if (!res.ok) throw new Error("Failed to fetch chat");
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to create chat"));
   return res.json();
 }
 
@@ -215,11 +213,8 @@ export async function fetchChat(id: string): Promise<import("../shared/types").C
  * @param updates - Partial object containing updates.
  * @returns A promise that resolves when complete.
  */
-export async function updateChat(
-  id: string,
-  updates: Partial<import("../shared/types").ChatSession>,
-): Promise<void> {
-  const res = await request(`/api/chats/${id}`, {
+export async function updateChat(id: string, updates: Partial<ChatSession>): Promise<void> {
+  const res = await request(`/api/chats/${encodeURIComponent(id)}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(updates),
@@ -242,12 +237,15 @@ export async function updateMessage(
   content: string,
   thinkingContent?: string,
 ): Promise<void> {
-  const res = await request(`/api/chats/${chatId}/messages/${messageId}`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ content, thinkingContent }),
-  });
-  if (!res.ok) throw new Error("Failed to update message");
+  const res = await request(
+    `/api/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content, thinkingContent }),
+    },
+  );
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to update message"));
 }
 
 /**
@@ -258,10 +256,13 @@ export async function updateMessage(
  * @returns A promise that resolves when complete.
  */
 export async function deleteMessage(chatId: string, messageId: string): Promise<void> {
-  const res = await request(`/api/chats/${chatId}/messages/${messageId}`, {
-    method: "DELETE",
-  });
-  if (!res.ok) throw new Error("Failed to delete message");
+  const res = await request(
+    `/api/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`,
+    {
+      method: "DELETE",
+    },
+  );
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to delete message"));
 }
 
 /**
@@ -271,8 +272,8 @@ export async function deleteMessage(chatId: string, messageId: string): Promise<
  * @returns A promise that resolves when complete.
  */
 export async function deleteChat(id: string): Promise<void> {
-  const res = await request(`/api/chats/${id}`, { method: "DELETE" });
-  if (!res.ok) throw new Error("Failed to delete chat");
+  const res = await request(`/api/chats/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to delete chat"));
 }
 
 /**
@@ -283,12 +284,12 @@ export async function deleteChat(id: string): Promise<void> {
  * @returns A promise resolving to the new chat identifier.
  */
 export async function branchChat(id: string, messageId: string): Promise<{ id: string }> {
-  const res = await request(`/api/chats/${id}/branch`, {
+  const res = await request(`/api/chats/${encodeURIComponent(id)}/branch`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ messageId }),
   });
-  if (!res.ok) throw new Error("Failed to branch chat");
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to branch chat"));
   return res.json();
 }
 
@@ -299,7 +300,7 @@ export async function branchChat(id: string, messageId: string): Promise<{ id: s
  * @returns A promise resolving to the new message metadata.
  */
 export async function regenerateChat(id: string): Promise<{ messageId: string }> {
-  const res = await request(`/api/chats/${id}/regenerate`, { method: "POST" });
+  const res = await request(`/api/chats/${encodeURIComponent(id)}/regenerate`, { method: "POST" });
   if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to regenerate chat"));
   return res.json();
 }
@@ -311,7 +312,7 @@ export async function regenerateChat(id: string): Promise<{ messageId: string }>
  * @returns A promise resolving to the updated message metadata.
  */
 export async function continueChat(id: string): Promise<{ messageId: string }> {
-  const res = await request(`/api/chats/${id}/continue`, { method: "POST" });
+  const res = await request(`/api/chats/${encodeURIComponent(id)}/continue`, { method: "POST" });
   if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to continue chat"));
   return res.json();
 }
@@ -327,12 +328,12 @@ export async function exportChat(
   id: string,
   format: "json" | "markdown" = "json",
 ): Promise<string> {
-  const res = await request(`/api/chats/${id}/export`, {
+  const res = await request(`/api/chats/${encodeURIComponent(id)}/export`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ format }),
   });
-  if (!res.ok) throw new Error("Failed to export chat");
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to export chat"));
   return res.text();
 }
 
@@ -348,18 +349,19 @@ export async function importChat(content: string): Promise<{ id: string }> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ content }),
   });
-  if (!res.ok) throw new Error("Failed to import chat");
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to import chat"));
   return res.json();
 }
 
 /**
  * Fetches all system prompt presets.
  *
+ * @param signal - Optional abort signal to cancel the request.
  * @returns A promise resolving to an array of {@link SystemPromptPreset}.
  */
-export async function fetchSystemPresets(): Promise<SystemPromptPreset[]> {
-  const res = await fetch("/api/presets/system");
-  if (!res.ok) throw new Error("Failed to fetch system presets");
+export async function fetchSystemPresets(signal?: AbortSignal): Promise<SystemPromptPreset[]> {
+  const res = await request("/api/presets/system", signal ? { signal } : {});
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to fetch system presets"));
   return res.json();
 }
 
@@ -389,7 +391,7 @@ export async function updateSystemPreset(
   id: string,
   updates: Partial<SystemPromptPreset>,
 ): Promise<void> {
-  const res = await request(`/api/presets/system/${id}`, {
+  const res = await request(`/api/presets/system/${encodeURIComponent(id)}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(updates),
@@ -404,7 +406,7 @@ export async function updateSystemPreset(
  * @returns A promise that resolves when complete.
  */
 export async function deleteSystemPreset(id: string): Promise<void> {
-  const res = await request(`/api/presets/system/${id}`, { method: "DELETE" });
+  const res = await request(`/api/presets/system/${encodeURIComponent(id)}`, { method: "DELETE" });
   if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to delete system preset"));
 }
 
@@ -413,11 +415,12 @@ export async function deleteSystemPreset(id: string): Promise<void> {
 /**
  * Fetches application settings.
  *
+ * @param signal - Optional abort signal to cancel the request.
  * @returns A promise resolving to the settings object.
  */
-export async function fetchSettings(): Promise<AppSettings> {
-  const res = await fetch("/api/settings");
-  if (!res.ok) throw new Error("Failed to fetch settings");
+export async function fetchSettings(signal?: AbortSignal): Promise<AppSettings> {
+  const res = await request("/api/settings", signal ? { signal } : {});
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to fetch settings"));
   return res.json();
 }
 
@@ -427,15 +430,13 @@ export async function fetchSettings(): Promise<AppSettings> {
  * @param updates - Partial settings object.
  * @returns A promise that resolves when complete.
  */
-export async function updateSettings(
-  updates: Partial<import("../shared/types").AppSettings>,
-): Promise<void> {
+export async function updateSettings(updates: Partial<AppSettings>): Promise<void> {
   const res = await request("/api/settings", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(updates),
   });
-  if (!res.ok) throw new Error("Failed to update settings");
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to update settings"));
 }
 
 /**
@@ -444,9 +445,9 @@ export async function updateSettings(
  * @returns A promise resolving to the updated model list.
  * @throws {Error} If the rescan request fails.
  */
-export async function rescanModels(): Promise<import("../shared/types").ModelEntry[]> {
+export async function rescanModels(): Promise<ModelEntry[]> {
   const res = await request("/api/models/rescan", { method: "POST" });
-  if (!res.ok) throw new Error("Failed to rescan models");
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to rescan models"));
   return res.json();
 }
 
@@ -461,13 +462,13 @@ export async function rescanModels(): Promise<import("../shared/types").ModelEnt
 export async function optimizeHardware(
   modelPath: string,
   signal?: AbortSignal,
-): Promise<Partial<import("../shared/types").ModelLoadConfig>> {
+): Promise<Partial<ModelLoadConfig>> {
   const res = await request("/api/hardware/optimize", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ modelPath }),
     ...(signal ? { signal } : {}),
   });
-  if (!res.ok) throw new Error("Hardware optimization failed");
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Hardware optimization failed"));
   return res.json();
 }

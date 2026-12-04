@@ -65,22 +65,92 @@ export function getNextPosition(chatId: string): number {
 }
 
 /**
- * Resolves a persisted attachment path back to an absolute path under the app data root.
+ * Resolves a persisted attachment path back to an absolute path strictly inside
+ * `{appDataDir}/attachments/`.
  *
- * @param relativePath - Attachment path stored in the database.
- * @returns Absolute attachment path, or `null` when the stored path is unsafe.
+ * Rejects absolute POSIX or Windows paths, drive-relative paths, parent
+ * traversal, the bare attachments root itself, and paths pointing to sibling
+ * files such as `llamaforge.db`.
+ *
+ * @param relativePath - Attachment path stored in the database (typically `attachments/<chatId>/<msgId>/<file>`).
+ * @returns Absolute attachment path inside `attachments/`, or `null` when unsafe.
  */
-function resolveAttachmentPath(relativePath: string): string | null {
+export function resolveAttachmentPath(relativePath: string): string | null {
   if (!relativePath || typeof relativePath !== "string") return null;
-  if (path.isAbsolute(relativePath)) return null;
-  const normalized = path.normalize(relativePath);
+  if (relativePath.includes("\0")) return null;
+  if (
+    path.isAbsolute(relativePath) ||
+    path.posix.isAbsolute(relativePath) ||
+    path.win32.isAbsolute(relativePath) ||
+    /^[a-zA-Z]:/.test(relativePath)
+  ) {
+    return null;
+  }
+
+  const appRoot = path.resolve(getAppDataDir());
+  const attachmentsRoot = path.resolve(appRoot, "attachments");
+  const normalized = path.normalize(relativePath.replaceAll("\\", "/"));
   if (normalized.startsWith(`..${path.sep}`) || normalized === "..") return null;
 
-  const appRoot = getAppDataDir();
-  const absPath = path.join(appRoot, normalized);
-  const relative = path.relative(appRoot, absPath);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) return null;
+  const absPath = path.resolve(appRoot, normalized);
+  const relFromAttachments = path.relative(attachmentsRoot, absPath);
+  if (
+    !relFromAttachments ||
+    relFromAttachments === "." ||
+    relFromAttachments.startsWith("..") ||
+    path.isAbsolute(relFromAttachments) ||
+    path.win32.isAbsolute(relFromAttachments)
+  ) {
+    return null;
+  }
   return absPath;
+}
+
+/**
+ * Deletes an attachment file and any unpersisted sibling sidecars derived from it
+ * (`.no-audio`, `.probe-failed`, `.extracted-audio.wav`, and `.frame-NNN.jpg`).
+ *
+ * @param filePath - Stored relative `attachments.file_path` value.
+ * @returns A promise that resolves once best-effort cleanup finishes.
+ */
+async function deleteAttachmentAndSidecars(filePath: string): Promise<void> {
+  const fullPath = resolveAttachmentPath(filePath);
+  if (!fullPath) return;
+
+  await Bun.file(fullPath)
+    .delete()
+    .catch(() => {});
+
+  const dir = path.dirname(fullPath);
+  const stem = path.parse(fullPath).name;
+  if (!stem) return;
+
+  const entries = await fs.readdir(dir).catch(() => null);
+  if (!entries) return;
+
+  const framePrefix = `${stem}.frame-`;
+  const sidecars = entries.filter((entry) => {
+    if (
+      entry === `${stem}${EXTRACTED_AUDIO_SUFFIX}` ||
+      entry === `${stem}.no-audio` ||
+      entry === `${stem}.probe-failed`
+    ) {
+      return true;
+    }
+    if (entry.startsWith(framePrefix) && entry.endsWith(".jpg")) {
+      const digits = entry.slice(framePrefix.length, -".jpg".length);
+      return /^\d+$/.test(digits);
+    }
+    return false;
+  });
+
+  await Promise.all(
+    sidecars.map((sidecar) =>
+      Bun.file(path.join(dir, sidecar))
+        .delete()
+        .catch(() => {}),
+    ),
+  );
 }
 
 /**
@@ -577,6 +647,26 @@ export async function getChat(
     }
   }
 
+  // Summarize multimodal attachments across the entire chat (including turns
+  // outside the loaded pagination window) so model-switch guards never miss
+  // older image, video, or audio history.
+  const mediaRows = db
+    .query<{ mimeType: string; filePath: string; fileName: string }, [string]>(
+      "SELECT a.mime_type as mimeType, a.file_path as filePath, a.file_name as fileName FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.chat_id = ?",
+    )
+    .all(id);
+  let hasVision = false;
+  let hasAudio = false;
+  for (const row of mediaRows) {
+    if (row.mimeType.startsWith("image/") || row.mimeType.startsWith("video/")) {
+      hasVision = true;
+    } else if (!isExtractedVideoAudioAttachment(row) && row.mimeType.startsWith("audio/")) {
+      hasAudio = true;
+    }
+    if (hasVision && hasAudio) break;
+  }
+  chat.mediaSummary = { hasVision, hasAudio };
+
   return chat;
 }
 
@@ -657,9 +747,9 @@ export async function getChatForPrompt(id: string): Promise<ChatSession | null> 
  *
  * @param id - The unique UUID of the chat session.
  * @param updates - Partial object containing fields to update.
- * @returns A promise that resolves when the update is complete.
+ * @returns `true` when the chat row existed and was updated, `false` when no matching row exists.
  */
-export async function updateChat(id: string, updates: Partial<ChatSession>): Promise<void> {
+export async function updateChat(id: string, updates: Partial<ChatSession>): Promise<boolean> {
   const db = getDb();
   const setStatements: string[] = [];
   const values: (string | number)[] = [];
@@ -687,7 +777,8 @@ export async function updateChat(id: string, updates: Partial<ChatSession>): Pro
   values.push(id);
 
   const query = `UPDATE chats SET ${setStatements.join(", ")} WHERE id = ?`;
-  db.prepare(query).run(...values);
+  const result = db.prepare(query).run(...values);
+  return result.changes > 0;
 }
 
 /**
@@ -699,19 +790,22 @@ export async function updateChat(id: string, updates: Partial<ChatSession>): Pro
 export async function deleteChat(id: string): Promise<void> {
   const db = getDb();
 
-  const attachRows = db
-    .query<{ file_path: string }, [string]>(
-      `
-    SELECT a.file_path 
-    FROM attachments a
-    JOIN messages m ON a.message_id = m.id
-    WHERE m.chat_id = ?
-  `,
-    )
-    .all(id);
+  const attachRows = db.transaction(() => {
+    const rows = db
+      .query<{ file_path: string }, [string]>(
+        `
+      SELECT a.file_path 
+      FROM attachments a
+      JOIN messages m ON a.message_id = m.id
+      WHERE m.chat_id = ?
+    `,
+      )
+      .all(id);
 
-  db.prepare("UPDATE chats SET parent_id = NULL WHERE parent_id = ?").run(id);
-  db.prepare("DELETE FROM chats WHERE id = ?").run(id);
+    db.prepare("UPDATE chats SET parent_id = NULL WHERE parent_id = ?").run(id);
+    db.prepare("DELETE FROM chats WHERE id = ?").run(id);
+    return rows;
+  })();
   invalidateChatContextUsage(id);
 
   // M11 fix: evict prompt cache stats for the deleted chat
@@ -850,26 +944,39 @@ export function getLastMessageId(chatId: string): string | null {
 export async function deleteMessagesAfter(chatId: string, position: number): Promise<void> {
   const db = getDb();
 
-  const attachRows = db
-    .query<{ file_path: string }, [string, number]>(
-      `
-    SELECT a.file_path 
-    FROM attachments a
-    JOIN messages m ON a.message_id = m.id
-    WHERE m.chat_id = ? AND m.position > ?
-  `,
-    )
-    .all(chatId, position);
+  const { deletedMessageIds, attachRows } = db.transaction(() => {
+    const messageRows = db
+      .query<{ id: string }, [string, number]>(
+        "SELECT id FROM messages WHERE chat_id = ? AND position > ?",
+      )
+      .all(chatId, position);
+    const attachments = db
+      .query<{ file_path: string }, [string, number]>(
+        `
+      SELECT a.file_path 
+      FROM attachments a
+      JOIN messages m ON a.message_id = m.id
+      WHERE m.chat_id = ? AND m.position > ?
+    `,
+      )
+      .all(chatId, position);
 
-  db.prepare("DELETE FROM messages WHERE chat_id = ? AND position > ?").run(chatId, position);
-  db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(Date.now(), chatId);
+    db.prepare("DELETE FROM messages WHERE chat_id = ? AND position > ?").run(chatId, position);
+    db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(Date.now(), chatId);
+    return {
+      deletedMessageIds: messageRows.map((m) => m.id),
+      attachRows: attachments,
+    };
+  })();
   invalidateChatContextUsage(chatId);
 
   for (const row of attachRows) {
-    try {
-      const fullPath = resolveAttachmentPath(row.file_path);
-      if (fullPath) await Bun.file(fullPath).delete();
-    } catch {}
+    await deleteAttachmentAndSidecars(row.file_path);
+  }
+  for (const msgId of deletedMessageIds) {
+    await fs
+      .rm(resolveAppDataPath("attachments", chatId, msgId), { recursive: true, force: true })
+      .catch(() => {});
   }
 }
 
@@ -885,32 +992,51 @@ export async function deleteMessageAndSubsequent(
   messageId: string,
 ): Promise<boolean> {
   const db = getDb();
-  const row = db
-    .query<{ position: number }, [string, string]>(
-      "SELECT position FROM messages WHERE id = ? AND chat_id = ?",
-    )
-    .get(messageId, chatId);
-  if (!row) return false;
-  const attachRows = db
-    .query<{ file_path: string }, [string, number]>(
-      `
-    SELECT a.file_path 
-    FROM attachments a
-    JOIN messages m ON a.message_id = m.id
-    WHERE m.chat_id = ? AND m.position >= ?
-  `,
-    )
-    .all(chatId, row.position);
+  const result = db.transaction(() => {
+    const row = db
+      .query<{ position: number }, [string, string]>(
+        "SELECT position FROM messages WHERE id = ? AND chat_id = ?",
+      )
+      .get(messageId, chatId);
+    if (!row) return null;
 
-  db.prepare("DELETE FROM messages WHERE chat_id = ? AND position >= ?").run(chatId, row.position);
-  db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(Date.now(), chatId);
+    const messageRows = db
+      .query<{ id: string }, [string, number]>(
+        "SELECT id FROM messages WHERE chat_id = ? AND position >= ?",
+      )
+      .all(chatId, row.position);
+    const attachRows = db
+      .query<{ file_path: string }, [string, number]>(
+        `
+      SELECT a.file_path 
+      FROM attachments a
+      JOIN messages m ON a.message_id = m.id
+      WHERE m.chat_id = ? AND m.position >= ?
+    `,
+      )
+      .all(chatId, row.position);
+
+    db.prepare("DELETE FROM messages WHERE chat_id = ? AND position >= ?").run(
+      chatId,
+      row.position,
+    );
+    db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(Date.now(), chatId);
+    return {
+      deletedMessageIds: messageRows.map((m) => m.id),
+      attachRows,
+    };
+  })();
+
+  if (!result) return false;
   invalidateChatContextUsage(chatId);
 
-  for (const attach of attachRows) {
-    try {
-      const fullPath = resolveAttachmentPath(attach.file_path);
-      if (fullPath) await Bun.file(fullPath).delete();
-    } catch {}
+  for (const attach of result.attachRows) {
+    await deleteAttachmentAndSidecars(attach.file_path);
+  }
+  for (const msgId of result.deletedMessageIds) {
+    await fs
+      .rm(resolveAppDataPath("attachments", chatId, msgId), { recursive: true, force: true })
+      .catch(() => {});
   }
   return true;
 }

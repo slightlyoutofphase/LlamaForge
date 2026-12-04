@@ -217,6 +217,39 @@ function cachedAssistantToolCalls(
 }
 
 /**
+ * Isolated leaf component rendering live or final generation statistics above the composer.
+ * Subscribing to `generationStats` here prevents the full {@link ChatView} tree from
+ * re-rendering on high-frequency stats updates.
+ *
+ * @returns The generation stats bar, or `null` when no stats are available.
+ */
+function GenerationStatsBar() {
+  const generationStats = useAppStore((s) => s.generationStats);
+  if (!generationStats) return null;
+
+  const hasContextError = generationStats.stopReason === "contextLengthReached";
+  const hasCached = generationStats.tokensCached > 0;
+  const hasPredicted = typeof generationStats.totalPredicted === "number";
+  if (!hasContextError && !hasCached && !hasPredicted) return null;
+
+  return (
+    <div className="w-full max-w-4xl flex justify-end mb-2 text-[10px] text-[var(--color-text-muted)] font-mono gap-4 animate-in fade-in slide-in-from-bottom-1 duration-300">
+      {hasContextError && (
+        <span className="text-red-400 font-bold flex items-center gap-1 uppercase tracking-widest">
+          Context Window Exceeded
+        </span>
+      )}
+      {hasCached && (
+        <span className="flex items-center gap-1 text-[var(--color-success)]">
+          <Check size={10} /> Tokens Cached: {generationStats.tokensCached}
+        </span>
+      )}
+      {hasPredicted && <span>Predicted: {generationStats.totalPredicted} tokens</span>}
+    </div>
+  );
+}
+
+/**
  * Main chat view container.
  * Handles scrolling, branching logic, regeneration, and preset switching chips.
  *
@@ -229,7 +262,7 @@ export function ChatView() {
   const isGenerating = useAppStore((s) => s.isGenerating);
   const isSending = useAppStore((s) => s.isSending);
   const isWaitingForToolApproval = useAppStore((s) => s.isWaitingForToolApproval);
-  const generationStats = useAppStore((s) => s.generationStats);
+  const pendingToolCallId = useAppStore((s) => s.pendingToolCallId);
   const serverStatus = useAppStore((s) => s.serverStatus);
   const currentChatId = useAppStore((s) => s.currentChatId);
   const currentChatMetadata = useAppStore((s) => s.currentChatMetadata);
@@ -258,18 +291,21 @@ export function ChatView() {
   const totalMessages = useAppStore((s) => s.totalMessages);
   const loadMoreMessages = useAppStore((s) => s.loadMoreMessages);
   const unloadChat = useAppStore((s) => s.unloadChat);
-  const { setRightPanelView } = useUiStore();
+  const setRightPanelView = useUiStore((s) => s.setRightPanelView);
   const bottomRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const pinnedScrollChatIdRef = useRef<string | null>(null);
+  const loadingOlderLockRef = useRef(false);
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
   const [isAutoScroll, setIsAutoScroll] = useState(true);
   const [showInfSwitch, setShowInfSwitch] = useState(false);
   const [showSysSwitch, setShowSysSwitch] = useState(false);
   const headerMenuRef = useRef<HTMLDivElement>(null);
   const pendingPrompt = useMemo(() => getPendingPromptMessage(messages), [messages]);
 
-  // S10 fix: close dropdowns when clicking outside
+  // Close preset dropdowns on outside click or Escape key.
   useEffect(() => {
+    if (!showInfSwitch && !showSysSwitch) return;
     /**
      * Closes preset menus when the user clicks outside the chat header.
      *
@@ -277,26 +313,40 @@ export function ChatView() {
      * @returns No return value.
      */
     const handleClickOutside = (e: MouseEvent) => {
-      if (!showInfSwitch && !showSysSwitch) return;
       if (headerMenuRef.current && !headerMenuRef.current.contains(e.target as Node)) {
         setShowInfSwitch(false);
         setShowSysSwitch(false);
       }
     };
+    /**
+     * Closes preset menus when the user presses Escape.
+     *
+     * @param e - Keyboard event raised on the document.
+     * @returns No return value.
+     */
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShowInfSwitch(false);
+        setShowSysSwitch(false);
+      }
+    };
     document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
   }, [showInfSwitch, showSysSwitch]);
 
   const { data: infPresets } = useInferencePresets();
   const { data: settings } = useSettings();
   const { data: sysPresets } = useSystemPresets();
 
-  const branchMutation = useBranchChat();
-  const updateMutation = useUpdateChat();
-  const persistChatUpdates = updateMutation.mutate;
-  const updateMessageMutation = useUpdateMessage();
-  const regenerateMutation = useRegenerateChat();
-  const continueMutation = useContinueChat();
+  const { mutateAsync: branchChatAsync } = useBranchChat();
+  const { mutate: persistChatUpdates } = useUpdateChat();
+  const { mutateAsync: updateMessageAsync } = useUpdateMessage();
+  const { mutateAsync: regenerateChatAsync } = useRegenerateChat();
+  const { mutateAsync: continueChatAsync } = useContinueChat();
   const navigate = useNavigate();
 
   const [selectedInfPresets, setSelectedInfPresets] = useState<Record<string, string>>(() => {
@@ -308,14 +358,22 @@ export function ChatView() {
   });
 
   useEffect(() => {
-    localStorage.setItem("lf_selectedInfPresets", JSON.stringify(selectedInfPresets));
+    try {
+      localStorage.setItem("lf_selectedInfPresets", JSON.stringify(selectedInfPresets));
+    } catch {
+      // Ignore storage quota / privacy-mode errors.
+    }
   }, [selectedInfPresets]);
 
-  const activeInfPreset = resolveInferencePreset(infPresets ?? [], {
-    chatPresetId: currentChatMetadata?.inferencePresetId,
-    preferredPresetId: loadedModel ? selectedInfPresets[loadedModel.primaryPath] : undefined,
-    modelPath: loadedModel?.primaryPath,
-  });
+  const activeInfPreset = useMemo(
+    () =>
+      resolveInferencePreset(infPresets ?? [], {
+        chatPresetId: currentChatMetadata?.inferencePresetId,
+        preferredPresetId: loadedModel ? selectedInfPresets[loadedModel.primaryPath] : undefined,
+        modelPath: loadedModel?.primaryPath,
+      }),
+    [currentChatMetadata?.inferencePresetId, infPresets, loadedModel, selectedInfPresets],
+  );
   const visibleInfPresets = useMemo(() => {
     const applicable = inferencePresetsForModel(infPresets ?? [], loadedModel?.primaryPath);
     if (!activeInfPreset || applicable.some((preset) => preset.id === activeInfPreset.id)) {
@@ -323,14 +381,42 @@ export function ChatView() {
     }
     return [activeInfPreset, ...applicable];
   }, [activeInfPreset, infPresets, loadedModel?.primaryPath]);
-  const modelCatalog = models.filter((model) => !model.metadata?.isDraftModel);
-  const modelLabel = loadedModel ? modelOptionLabel(loadedModel, modelCatalog) : "No Model Loaded";
-  const infLabels = presetMenuLabels(visibleInfPresets);
+  const modelCatalog = useMemo(
+    () => models.filter((model) => !model.metadata?.isDraftModel),
+    [models],
+  );
+  const modelLabel = useMemo(
+    () => (loadedModel ? modelOptionLabel(loadedModel, modelCatalog) : "No Model Loaded"),
+    [loadedModel, modelCatalog],
+  );
+  const infLabels = useMemo(() => presetMenuLabels(visibleInfPresets), [visibleInfPresets]);
   const activeInfLabel = activeInfPreset
     ? (infLabels.get(activeInfPreset.id) ?? activeInfPreset.name)
     : "Standard";
-  const activeSysPreset = sysPresets?.find((p) => p.id === currentChatMetadata?.systemPresetId);
+  const activeSysPreset = useMemo(
+    () => sysPresets?.find((p) => p.id === currentChatMetadata?.systemPresetId),
+    [currentChatMetadata?.systemPresetId, sysPresets],
+  );
   const bubbleStyle = settings?.chatBubbleStyle ?? "bubble";
+  const visibleMessages = useMemo(() => messages.filter((msg) => msg.role !== "tool"), [messages]);
+  const toolResultsByCallId = useMemo(() => {
+    const results = new Map<string, ChatMessage>();
+    for (const message of messages) {
+      if (message.role === "tool" && message.toolCallId) {
+        results.set(message.toolCallId, message);
+      }
+    }
+    return results;
+  }, [messages]);
+  const latestAssistantId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const candidate = messages[i];
+      if (candidate?.role === "assistant") {
+        return candidate.id;
+      }
+    }
+    return null;
+  }, [messages]);
   const parsedAssistantToolCalls = useMemo(() => {
     const parsed = new Map<string, ReturnType<typeof parseToolCallsJson>>();
     for (const message of messages) {
@@ -360,6 +446,11 @@ export function ChatView() {
   );
 
   useEffect(() => {
+    // Reset auto-scroll and older-page UI lock whenever switching conversations.
+    setIsAutoScroll(true);
+    setIsLoadingOlder(false);
+    loadingOlderLockRef.current = false;
+
     // S12 fix: only load if we have a real target chat ID from the route.
     // If we're on a virtual path or the home page, don't try to load anything from the server.
     // Depend on the route id only. loadChat clears currentChatId while the request is in
@@ -457,20 +548,28 @@ export function ChatView() {
    * @returns A promise that resolves after the scroll position has been restored.
    */
   const handleLoadOlder = async () => {
+    if (loadingOlderLockRef.current) return;
+    loadingOlderLockRef.current = true;
+    setIsLoadingOlder(true);
     const container = scrollContainerRef.current;
     const previousHeight = container?.scrollHeight ?? 0;
     const previousTop = container?.scrollTop ?? 0;
     const chatIdAtStart = currentChatId;
-    await loadMoreMessages();
-    if (useAppStore.getState().currentChatId !== chatIdAtStart) return;
-    requestAnimationFrame(() => {
+    try {
+      await loadMoreMessages();
       if (useAppStore.getState().currentChatId !== chatIdAtStart) return;
-      const node = scrollContainerRef.current;
-      if (!node) return;
-      node.style.scrollBehavior = "auto";
-      node.scrollTop = node.scrollHeight - previousHeight + previousTop;
-      node.style.scrollBehavior = "";
-    });
+      requestAnimationFrame(() => {
+        if (useAppStore.getState().currentChatId !== chatIdAtStart) return;
+        const node = scrollContainerRef.current;
+        if (!node) return;
+        node.style.scrollBehavior = "auto";
+        node.scrollTop = node.scrollHeight - previousHeight + previousTop;
+        node.style.scrollBehavior = "";
+      });
+    } finally {
+      loadingOlderLockRef.current = false;
+      setIsLoadingOlder(false);
+    }
   };
 
   useEffect(() => {
@@ -528,7 +627,7 @@ export function ChatView() {
       try {
         if (msg.role === "user") {
           if (!regenerationRequiresBranch(messages, messageId)) {
-            await updateMessageMutation.mutateAsync({
+            await updateMessageAsync({
               chatId: targetChatId,
               messageId,
               content: newContent,
@@ -579,7 +678,7 @@ export function ChatView() {
             }
           }
         } else {
-          await updateMessageMutation.mutateAsync({
+          await updateMessageAsync({
             chatId: targetChatId,
             messageId,
             content: newContent,
@@ -596,14 +695,14 @@ export function ChatView() {
         const { currentChatId: activeChatId, loadChat } = useAppStore.getState();
         if (activeChatId === targetChatId) {
           await loadChat(targetChatId);
-          setError(e instanceof Error ? e.message : "Failed to edit message.", "Retry", () =>
-            handleEdit(messageId, newContent),
-          );
+          setError(e instanceof Error ? e.message : "Failed to edit message.", "Retry", () => {
+            void handleEdit(messageId, newContent).catch(() => {});
+          });
         }
         throw e;
       }
     },
-    [navigate, queryClient, updateMessageMutation],
+    [navigate, queryClient, updateMessageAsync],
   );
 
   const handleBranch = useCallback(
@@ -618,7 +717,7 @@ export function ChatView() {
         return;
       }
       try {
-        const newChat = await branchMutation.mutateAsync({ id: targetChatId, messageId: id });
+        const newChat = await branchChatAsync({ id: targetChatId, messageId: id });
         if (!newChat?.id) throw new Error("Branch response missing new chat id.");
         if (useAppStore.getState().currentChatId === targetChatId) {
           navigate({ to: "/chat/$chatId", params: { chatId: newChat.id } });
@@ -626,13 +725,13 @@ export function ChatView() {
       } catch (e: unknown) {
         logError("Branch failed", e);
         if (useAppStore.getState().currentChatId === targetChatId) {
-          setError(e instanceof Error ? e.message : "Failed to create branch.", "Retry", () =>
-            handleBranch(id),
-          );
+          setError(e instanceof Error ? e.message : "Failed to create branch.", "Retry", () => {
+            void handleBranch(id).catch(() => {});
+          });
         }
       }
     },
-    [branchMutation, navigate],
+    [branchChatAsync, navigate],
   );
 
   const handleRegenerate = useCallback(
@@ -679,20 +778,20 @@ export function ChatView() {
             isGenerating: true,
             generationStats: null,
           });
-          await regenerateMutation.mutateAsync(targetChatId);
+          await regenerateChatAsync(targetChatId);
         }
       } catch (e: unknown) {
         logError("Regeneration failed", e);
         const { currentChatId: activeChatId, loadChat } = useAppStore.getState();
         if (activeChatId === targetChatId) {
           await loadChat(targetChatId);
-          setError(e instanceof Error ? e.message : "Failed to regenerate chat.", "Retry", () =>
-            handleRegenerate(id),
-          );
+          setError(e instanceof Error ? e.message : "Failed to regenerate chat.", "Retry", () => {
+            void handleRegenerate(id).catch(() => {});
+          });
         }
       }
     },
-    [navigate, queryClient, regenerateMutation],
+    [navigate, queryClient, regenerateChatAsync],
   );
 
   const handleContinue = useCallback(
@@ -729,20 +828,20 @@ export function ChatView() {
         } else {
           acceptInboundGeneration();
           useAppStore.setState({ isGenerating: true, generationStats: null });
-          await continueMutation.mutateAsync(targetChatId);
+          await continueChatAsync(targetChatId);
         }
       } catch (e: unknown) {
         logError("Continue failed", e);
         const { currentChatId: activeChatId, loadChat } = useAppStore.getState();
         if (activeChatId === targetChatId) {
           await loadChat(targetChatId);
-          setError(e instanceof Error ? e.message : "Failed to continue chat.", "Retry", () =>
-            handleContinue(id),
-          );
+          setError(e instanceof Error ? e.message : "Failed to continue chat.", "Retry", () => {
+            void handleContinue(id).catch(() => {});
+          });
         }
       }
     },
-    [continueMutation, navigate, queryClient],
+    [continueChatAsync, navigate, queryClient],
   );
 
   const handleDelete = useCallback(async (id: string) => {
@@ -823,7 +922,7 @@ export function ChatView() {
 
     const updates =
       type === "inference" ? { inferencePresetId: presetId } : { systemPresetId: presetId };
-    updateMutation.mutate(
+    persistChatUpdates(
       { id: targetChatId, updates },
       {
         onSuccess: () => {
@@ -978,12 +1077,13 @@ export function ChatView() {
                 </button>
                 <button
                   type="button"
+                  aria-label={`Edit inference preset ${infLabels.get(p.id) ?? p.name}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     setRightPanelView("inferencePreset", p.id);
                     setShowInfSwitch(false);
                   }}
-                  className="shrink-0 rounded p-0.5 opacity-0 hover:bg-white/20 group-hover:opacity-100">
+                  className="shrink-0 rounded p-0.5 opacity-0 hover:bg-white/20 group-hover:opacity-100 focus:opacity-100">
                   <Settings2 size={12} />
                 </button>
               </div>
@@ -1016,12 +1116,13 @@ export function ChatView() {
                 </button>
                 <button
                   type="button"
+                  aria-label={`Edit system preset ${p.name}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     setRightPanelView("systemPreset", p.id);
                     setShowSysSwitch(false);
                   }}
-                  className="shrink-0 rounded p-0.5 opacity-0 hover:bg-white/20 group-hover:opacity-100">
+                  className="shrink-0 rounded p-0.5 opacity-0 hover:bg-white/20 group-hover:opacity-100 focus:opacity-100">
                   <Settings2 size={12} />
                 </button>
               </div>
@@ -1078,9 +1179,12 @@ export function ChatView() {
               <div className="flex justify-center py-4">
                 <button
                   type="button"
+                  disabled={isLoadingOlder}
                   onClick={() => void handleLoadOlder()}
-                  className="px-4 py-2 text-xs font-semibold rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] text-[var(--color-text-secondary)] hover:bg-[var(--color-accent)] hover:text-white hover:border-[var(--color-accent)] transition-colors">
-                  Load {Math.min(500, totalMessages - messages.length)} older messages
+                  className="px-4 py-2 text-xs font-semibold rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] text-[var(--color-text-secondary)] hover:bg-[var(--color-accent)] hover:text-white hover:border-[var(--color-accent)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+                  {isLoadingOlder
+                    ? "Loading older messages…"
+                    : `Load ${Math.min(500, totalMessages - messages.length)} older messages`}
                   <span className="ml-2 text-[var(--color-text-muted)]">
                     ({messages.length} / {totalMessages})
                   </span>
@@ -1088,14 +1192,19 @@ export function ChatView() {
               </div>
             )}
             {/* Matched tool results are rendered inside their assistant ToolCard; only orphaned tool rows use ToolResultInline. */}
-            {messages
-              .filter((msg) => msg.role !== "tool")
-              .map((msg, i, arr) => (
+            {visibleMessages.map((msg, i, arr) => {
+              const isLatestAsst = msg.role === "assistant" && msg.id === latestAssistantId;
+              const activePending =
+                isLatestAsst && isWaitingForToolApproval ? (pendingToolCallId ?? "__any__") : null;
+              return (
                 <div key={msg.id || i}>
                   <MessageBubble
                     bubbleStyle={bubbleStyle}
                     message={msg}
                     isStreaming={isGenerating && i === arr.length - 1 && msg.role === "assistant"}
+                    toolResultsByCallId={toolResultsByCallId}
+                    isLatestAssistant={isLatestAsst}
+                    activePendingToolCallId={activePending}
                     onEdit={handleEdit}
                     onBranch={handleBranch}
                     onRegenerate={handleRegenerate}
@@ -1103,7 +1212,8 @@ export function ChatView() {
                     onDelete={handleDelete}
                   />
                 </div>
-              ))}
+              );
+            })}
             {orphanedToolMessages.map((toolMsg) => (
               <ToolResultInline key={toolMsg.id} message={toolMsg} />
             ))}
@@ -1143,21 +1253,7 @@ export function ChatView() {
 
       {/* Input Area */}
       <div className="shrink-0 p-4 bg-[var(--color-surface)] border-t border-[var(--color-border)] flex flex-col items-center relative z-20">
-        {generationStats && (
-          <div className="w-full max-w-4xl flex justify-end mb-2 text-[10px] text-[var(--color-text-muted)] font-mono gap-4 animate-in fade-in slide-in-from-bottom-1 duration-300">
-            {generationStats.stopReason === "contextLengthReached" && (
-              <span className="text-red-400 font-bold flex items-center gap-1 uppercase tracking-widest">
-                Context Window Exceeded
-              </span>
-            )}
-            {generationStats.tokensCached > 0 && (
-              <span className="flex items-center gap-1 text-[var(--color-success)]">
-                <Check size={10} /> Tokens Cached: {generationStats.tokensCached}
-              </span>
-            )}
-            <span>Predicted: {generationStats.totalPredicted} tokens</span>
-          </div>
-        )}
+        <GenerationStatsBar />
         <div className="w-full max-w-4xl relative">
           <InputBar
             key={chatId}

@@ -1121,4 +1121,148 @@ describe("MessageBubble Component", () => {
     expect(screen.getByTestId("streaming-cursor")).toBeTruthy();
     expect(view.container.querySelector("code")?.textContent).not.toContain("\u2588");
   });
+
+  it("percent-encodes attachment URL path segments and copies renderedContent fallback (M21, L9)", async () => {
+    const writeText = mock(async () => {});
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      const msg: ChatMessage = {
+        id: "a-encode-copy",
+        chatId: "c1",
+        role: "assistant",
+        content: "",
+        rawContent: "Visible raw fallback text",
+        position: 23,
+        createdAt: 23,
+        attachments: [
+          {
+            id: "att-enc",
+            messageId: "a-encode-copy",
+            mimeType: "image/png",
+            fileName: "photo #1?.png",
+            filePath: "c1/m1/photo #1?.png",
+            createdAt: 23,
+          },
+        ],
+      };
+
+      const view = render(
+        <MessageBubble
+          message={msg}
+          onEdit={() => {}}
+          onBranch={() => {}}
+          onRegenerate={() => {}}
+          onContinue={() => {}}
+          onDelete={() => {}}
+        />,
+      );
+
+      const img = view.container.querySelector("img");
+      expect(img?.getAttribute("src")).toBe("/api/attachments/c1/m1/photo%20%231%3F.png");
+
+      await act(async () => {
+        fireEvent.click(screen.getByTitle("Copy Content"));
+        await Promise.resolve();
+      });
+      expect(writeText).toHaveBeenCalledWith("Visible raw fallback text");
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+  });
+
+  it("re-renders when message.role or attachment.textTruncated changes and stops live thinking once tool calls arrive (H10, M20)", () => {
+    const baseMsg: ChatMessage = {
+      id: "m-memo-check",
+      chatId: "c1",
+      role: "user",
+      content: "body",
+      rawContent: "body",
+      position: 24,
+      createdAt: 24,
+      attachments: [
+        {
+          id: "doc-1",
+          messageId: "m-memo-check",
+          mimeType: "text/plain",
+          fileName: "notes.txt",
+          filePath: "c1/m/notes.txt",
+          createdAt: 24,
+          textTruncated: false,
+        },
+      ],
+    };
+
+    const view = render(
+      <MessageBubble
+        message={baseMsg}
+        onEdit={() => {}}
+        onBranch={() => {}}
+        onRegenerate={() => {}}
+        onContinue={() => {}}
+        onDelete={() => {}}
+      />,
+    );
+    expect(screen.queryByTestId("attachment-truncated")).toBeNull();
+    expect(view.container.textContent).toContain("user");
+
+    view.rerender(
+      <MessageBubble
+        message={{
+          ...baseMsg,
+          role: "assistant",
+          attachments: [
+            {
+              ...(baseMsg.attachments?.[0] as NonNullable<ChatMessage["attachments"]>[number]),
+              textTruncated: true,
+            },
+          ],
+        }}
+        onEdit={() => {}}
+        onBranch={() => {}}
+        onRegenerate={() => {}}
+        onContinue={() => {}}
+        onDelete={() => {}}
+      />,
+    );
+    expect(screen.getByTestId("attachment-truncated")).toBeTruthy();
+    expect(view.container.textContent).toContain("assistant");
+
+    // Thinking trace must not stay live during streaming once toolCalls exist.
+    view.rerender(
+      <MessageBubble
+        message={{
+          id: "a-tool-think",
+          chatId: "c1",
+          role: "assistant",
+          content: "",
+          rawContent: "",
+          thinkingContent: "Plan to call calculate",
+          toolCallsJson: JSON.stringify([
+            {
+              id: "tc-think",
+              type: "function",
+              function: { name: "calculate", arguments: '{"expression":"1+1"}' },
+            },
+          ]),
+          position: 25,
+          createdAt: 25,
+        }}
+        isStreaming={true}
+        onEdit={() => {}}
+        onBranch={() => {}}
+        onRegenerate={() => {}}
+        onContinue={() => {}}
+        onDelete={() => {}}
+      />,
+    );
+    expect(screen.queryByText(/Thinking\.\.\./i)).toBeNull();
+  });
 });

@@ -51,7 +51,7 @@ function bindAbortSignal(
   controller: AbortController,
   signal: AbortSignal | null | undefined,
 ): () => void {
-  if (!signal) return () => {};
+  if (!signal || typeof signal.addEventListener !== "function") return () => {};
 
   const abortRequest = () => {
     if (!controller.signal.aborted) {

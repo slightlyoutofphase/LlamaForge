@@ -35,5 +35,7 @@ describe("thinking display helpers", () => {
     expect(isThinkingTraceLive(true, "plan", "answer")).toBe(false);
     expect(isThinkingTraceLive(true, undefined, "")).toBe(false);
     expect(isThinkingTraceLive(false, "plan", "")).toBe(false);
+    expect(isThinkingTraceLive(true, "plan", "", true)).toBe(false);
+    expect(isThinkingTraceLive(true, "plan", "", false, 1200)).toBe(false);
   });
 });

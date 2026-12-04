@@ -3,6 +3,7 @@
  * Llama server lifecycle management — spawn, unload, and switch model processes.
  */
 
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -222,12 +223,22 @@ function killProcessTree(pid: number | null, force: boolean): void {
 }
 
 /**
- * Synchronously kills any still-tracked llama-server process tree.
+ * Synchronously kills any still-tracked llama-server process tree and unlinks
+ * any temporary chat-template file written for that process.
  * Used from process-exit hooks where async unload cannot run.
  *
  * @returns No return value.
  */
 function killSpawnedServerSync(): void {
+  const tempPath = activeTempJinjaPath;
+  activeTempJinjaPath = undefined;
+  if (tempPath) {
+    try {
+      fsSync.unlinkSync(tempPath);
+    } catch {
+      // Temp file may already be gone.
+    }
+  }
   if (activeServerPid === null) {
     return;
   }
@@ -491,8 +502,9 @@ export function buildArgs(
     }
   }
 
-  // Pass --media-path to allow local file URLs for multimodal requests
-  args.push("--media-path", appRoot);
+  // Pass --media-path anchored strictly to .llamaforge/attachments so llama-server
+  // cannot read sibling files such as llamaforge.db via file:// URLs.
+  args.push("--media-path", path.join(appRoot, "attachments"));
 
   return args;
 }
@@ -658,11 +670,6 @@ export function loadModel(
         model: config.modelPath,
         contextSize: config.contextSize,
       });
-      const port = await findFreePort(minPort, maxPort);
-      logDebug("Selected free port", port);
-      if (loadCancelRequested) {
-        throw new LoadCancelledError();
-      }
 
       const persistedConfig: ModelLoadConfig = { ...config };
 
@@ -677,7 +684,6 @@ export function loadModel(
         throw new LoadCancelledError();
       }
       const architecture = header?.architecture;
-      const args = [...buildArgs(persistedConfig, port, architecture)];
       const templateToLoad = await resolveChatTemplateForSpawn(
         persistedConfig,
         architecture,
@@ -689,53 +695,112 @@ export function loadModel(
       if (templateToLoad !== undefined) {
         tempJinjaPath = path.join(os.tmpdir(), `llamaforge-chat-template-${Date.now()}.jinja`);
         await Bun.write(tempJinjaPath, templateToLoad);
-        args.push("--chat-template-file", tempJinjaPath);
       }
       if (loadCancelRequested) {
         throw new LoadCancelledError();
       }
-      activeTempJinjaPath = tempJinjaPath;
-      logInfo("Spawning llama-server", { command: llamaServerBin });
 
-      const fullCmd = [llamaServerBin, ...args];
-      logInfo("Executing llama-server", { command: fullCmd.join(" ") });
-
-      proc = spawn({
-        cmd: fullCmd,
-        stdout: "pipe",
-        stderr: "pipe",
-        stdin: "ignore",
-      });
-      const targetProc = proc;
-      void targetProc.exited.then((exitCode) => {
-        void handleUnexpectedServerExit(targetProc, exitCode);
-      });
-      activeServerPid = targetProc.pid ?? null;
-      if (activeServerPid !== null) {
-        attachChildProcessToParentLifetime(activeServerPid);
+      // llama-server validates that --media-path exists as a directory at startup.
+      await fs.mkdir(path.join(getAppDataDir(), "attachments"), { recursive: true });
+      if (loadCancelRequested) {
+        throw new LoadCancelledError();
       }
 
-      activePort = port;
+      const MAX_PORT_BIND_ATTEMPTS = 3;
+      let searchMinPort = minPort;
+      let boundPort = 0;
+      let targetProc: Subprocess<"ignore", "pipe", "pipe"> | null = null;
 
-      consumeLogs(targetProc.stderr, "server");
-      consumeLogs(targetProc.stdout, "server");
-
-      const isReady = await waitForHealthCheck(targetProc, port);
-      if (!isReady || loadCancelRequested) {
-        const lastError = getBootLogs().slice(-10).join("\n");
-        const cancelled = loadCancelRequested;
-        loadCancelRequested = false;
-        await stopCurrentServerProcess();
-        if (cancelled) {
+      for (let attempt = 0; attempt < MAX_PORT_BIND_ATTEMPTS; attempt++) {
+        const port = await findFreePort(searchMinPort, maxPort);
+        logDebug("Selected free port", port);
+        if (loadCancelRequested) {
           throw new LoadCancelledError();
         }
+
+        const args = [...buildArgs(persistedConfig, port, architecture)];
+        if (tempJinjaPath) {
+          args.push("--chat-template-file", tempJinjaPath);
+        }
+        activeTempJinjaPath = tempJinjaPath;
+        currentConfig = persistedConfig;
+        currentThinkingTagOverride = thinkingTagOverride;
+        logInfo("Spawning llama-server", { command: llamaServerBin });
+
+        const fullCmd = [llamaServerBin, ...args];
+        logInfo("Executing llama-server", { command: fullCmd.join(" ") });
+
+        proc = spawn({
+          cmd: fullCmd,
+          stdout: "pipe",
+          stderr: "pipe",
+          stdin: "ignore",
+          // On POSIX, spawn in its own process group so kill(-pid) also terminates
+          // child processes (e.g. mtmd/ffmpeg helpers).
+          ...(process.platform !== "win32" ? { detached: true } : {}),
+        });
+        targetProc = proc;
+        const spawnedProc = targetProc;
+        void spawnedProc.exited.then((exitCode) => {
+          void handleUnexpectedServerExit(spawnedProc, exitCode);
+        });
+        activeServerPid = spawnedProc.pid ?? null;
+        if (activeServerPid !== null) {
+          attachChildProcessToParentLifetime(activeServerPid);
+        }
+
+        activePort = port;
+
+        consumeLogs(spawnedProc.stderr, "server");
+        consumeLogs(spawnedProc.stdout, "server");
+
+        const isReady = await waitForHealthCheck(spawnedProc, port);
+        if (
+          isReady &&
+          !loadCancelRequested &&
+          proc === spawnedProc &&
+          spawnedProc.exitCode === null
+        ) {
+          boundPort = port;
+          break;
+        }
+
+        const lastError = getBootLogs().slice(-10).join("\n");
+        const cancelled = loadCancelRequested;
+        if (cancelled) {
+          loadCancelRequested = false;
+          await stopCurrentServerProcess();
+          throw new LoadCancelledError();
+        }
+
+        const isPortConflict =
+          spawnedProc.exitCode !== null &&
+          /eaddrinuse|address already in use|could not bind|failed to bind|only one usage of each socket address/i.test(
+            lastError,
+          );
+        if (isPortConflict && attempt + 1 < MAX_PORT_BIND_ATTEMPTS && port < maxPort) {
+          logWarn(`llama-server failed to bind port ${port} (EADDRINUSE); retrying next free port`);
+          // Preserve tempJinjaPath across retry by clearing activeTempJinjaPath temporarily.
+          activeTempJinjaPath = undefined;
+          await stopCurrentServerProcess();
+          clearBootLogs();
+          setStatus("loading");
+          searchMinPort = port + 1;
+          continue;
+        }
+
+        await stopCurrentServerProcess();
         logError("Server failed to reach ready state");
         throw new Error(`llama-server failed to become ready. Last logs:\n${lastError}`);
       }
 
+      if (boundPort <= 0 || !targetProc) {
+        throw new Error("llama-server failed to bind a free port.");
+      }
+
       resetTokenCountCache();
       setStatus("running");
-      logInfo("Model server running", { port, model: config.modelPath });
+      logInfo("Model server running", { port: boundPort, model: config.modelPath });
 
       try {
         const { saveSettings } = await import("./persistence/settingsRepo");
@@ -750,7 +815,15 @@ export function loadModel(
         );
       }
 
-      return port;
+      if (loadCancelRequested || proc !== targetProc || targetProc.exitCode !== null) {
+        loadCancelRequested = false;
+        if (proc === targetProc) {
+          await stopCurrentServerProcess();
+        }
+        throw new LoadCancelledError();
+      }
+
+      return boundPort;
     } catch (err) {
       if (tempJinjaPath) {
         activeTempJinjaPath = undefined;
@@ -810,7 +883,7 @@ async function waitForHealthCheck(
     }
     try {
       if (await probeHealthEndpoint(port)) {
-        return !loadCancelRequested;
+        return !loadCancelRequested && proc === target && target.exitCode === null;
       }
     } catch {
       // Ignore network errors while booting
@@ -845,7 +918,8 @@ async function waitForHealthCheck(
  * @returns `true` when this exit still belongs to the loaded server.
  */
 function unexpectedExitStillApplies(target: Subprocess<"ignore", "pipe", "pipe">): boolean {
-  return proc === target && currentStatus !== "idle";
+  // While loadingLock is true, loadModel owns log readers, failure reporting, and retry/cleanup.
+  return !loadingLock && proc === target && currentStatus !== "idle";
 }
 
 /**
@@ -957,17 +1031,18 @@ export function probeHealthEndpoint(port: number): Promise<boolean> {
             return;
           }
           received += decoder.decode(data, { stream: true });
-          if (received.includes("\r\n") || received.length >= MAX_HEALTH_PROBE_BYTES) {
-            finish(httpStatusIsSuccess(received), socket);
+          const state = evaluateHealthResponse(received, received.length >= MAX_HEALTH_PROBE_BYTES);
+          if (state !== "incomplete") {
+            finish(state === "ok", socket);
           }
         },
         end(socket) {
           received += decoder.decode();
-          finish(httpStatusIsSuccess(received), socket);
+          finish(evaluateHealthResponse(received, true) === "ok", socket);
         },
         close() {
           received += decoder.decode();
-          finish(httpStatusIsSuccess(received), null);
+          finish(evaluateHealthResponse(received, true) === "ok", null);
         },
         error(socket) {
           finish(false, socket);
@@ -999,6 +1074,93 @@ function httpStatusIsSuccess(raw: string): boolean {
   }
   const code = Number(match[1]);
   return code >= 200 && code < 300;
+}
+
+/**
+ * Decodes an HTTP/1.1 chunked transfer body when complete.
+ *
+ * @param rawBody - Raw chunked payload after `\r\n\r\n`.
+ * @returns Decoded payload when the terminating `0\r\n` chunk has arrived, or `null` if incomplete.
+ */
+function decodeChunkedBody(rawBody: string): string | null {
+  let cursor = 0;
+  let decoded = "";
+  while (cursor < rawBody.length) {
+    const lineEnd = rawBody.indexOf("\r\n", cursor);
+    if (lineEnd === -1) return null;
+    const sizeHex = rawBody.slice(cursor, lineEnd).split(";")[0]?.trim() ?? "";
+    const chunkSize = Number.parseInt(sizeHex, 16);
+    if (!Number.isInteger(chunkSize) || chunkSize < 0) return null;
+    cursor = lineEnd + 2;
+    if (chunkSize === 0) {
+      return decoded;
+    }
+    if (cursor + chunkSize + 2 > rawBody.length) return null;
+    decoded += rawBody.slice(cursor, cursor + chunkSize);
+    cursor += chunkSize + 2;
+  }
+  return null;
+}
+
+/**
+ * Evaluates a raw `/health` HTTP response buffer against llama-server's contract:
+ * HTTP 2xx with a JSON body containing `{"status":"ok"}`.
+ *
+ * @param raw - Accumulated response text from the health socket.
+ * @param streamEnded - Whether the socket has closed or hit the byte cap.
+ * @returns `"ok"` when verified healthy, `"fail"` when definitively unhealthy, or `"incomplete"` when more bytes are needed.
+ */
+function evaluateHealthResponse(raw: string, streamEnded: boolean): "ok" | "fail" | "incomplete" {
+  const headerEnd = raw.indexOf("\r\n\r\n");
+  if (headerEnd === -1) {
+    if (raw.includes("\r\n") && !httpStatusIsSuccess(raw)) {
+      return "fail";
+    }
+    return streamEnded ? "fail" : "incomplete";
+  }
+
+  const headerBlock = raw.slice(0, headerEnd);
+  if (!httpStatusIsSuccess(headerBlock)) {
+    return "fail";
+  }
+
+  const rawBody = raw.slice(headerEnd + 4);
+  const isChunked = /^transfer-encoding:\s*.*chunked/im.test(headerBlock);
+  let bodyText: string;
+
+  if (isChunked) {
+    const decoded = decodeChunkedBody(rawBody);
+    if (decoded === null) {
+      return streamEnded ? "fail" : "incomplete";
+    }
+    bodyText = decoded;
+  } else {
+    const contentLengthMatch = /^content-length:\s*(\d+)/im.exec(headerBlock);
+    if (contentLengthMatch?.[1]) {
+      const expectedBytes = Number.parseInt(contentLengthMatch[1], 10);
+      const actualBytes = new TextEncoder().encode(rawBody).byteLength;
+      if (actualBytes < expectedBytes) {
+        return streamEnded ? "fail" : "incomplete";
+      }
+      bodyText = rawBody;
+    } else if (!streamEnded) {
+      try {
+        const parsed = JSON.parse(rawBody.trim()) as { status?: unknown };
+        return parsed && typeof parsed === "object" && parsed.status === "ok" ? "ok" : "fail";
+      } catch {
+        return "incomplete";
+      }
+    } else {
+      bodyText = rawBody;
+    }
+  }
+
+  try {
+    const parsed = JSON.parse(bodyText.trim()) as { status?: unknown };
+    return parsed && typeof parsed === "object" && parsed.status === "ok" ? "ok" : "fail";
+  } catch {
+    return "fail";
+  }
 }
 
 /** Log level used when a llama-server line has no structured level of its own. */
@@ -1163,6 +1325,10 @@ async function stopCurrentServerProcess(): Promise<void> {
       if (target.exitCode === null) {
         logWarn("Forcing server termination");
         killProcessTree(pid, true);
+        await Promise.race([
+          target.exited.catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, 2000)),
+        ]);
       }
     }
   } finally {

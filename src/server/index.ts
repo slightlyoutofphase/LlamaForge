@@ -2,19 +2,43 @@
  * @packageDocumentation
  * Entry point for the LlamaForge Bun backend server.
  *
- * Initialises the SQLite database, scans the model directory,
- * and starts the HTTP + WebSocket server.
+ * Initialises the SQLite database, binds the HTTP + WebSocket server with a
+ * shared model refresh coordinator, populates model metadata/default presets,
+ * and registers ordered graceful/forced shutdown handlers.
  */
 import { serve } from "bun";
+import { resolveSpecDraftModelPath } from "../shared/defaults";
+import type { ModelEntry } from "../shared/types";
 import { shutdownCalculateWorker } from "./builtinTools/calculate";
 import { killActiveModelProcessSync, loadModel, unloadModel } from "./llamaServer";
-import { logError, logInfo, logStatus } from "./logger";
-import { scanModels } from "./modelScanner";
+import { logError, logInfo, logStatus, logWarn } from "./logger";
+import { createModelRefreshCoordinator } from "./modelRefreshCoordinator";
+import { isProductionMode } from "./origin";
+import { cleanupOrphanedAttachments } from "./persistence/cleanup";
 import { initDb, resetDb } from "./persistence/db";
 import { loadSettings } from "./persistence/settingsRepo";
 import { createRouter } from "./router";
-import { closeAllConnections } from "./wsHub";
 import { installWindowsConsoleCloseHandler } from "./windowsLifetime";
+import { closeAllConnections } from "./wsHub";
+
+/** Maximum time graceful shutdown waits for `unloadModel()` before force-killing. */
+const SHUTDOWN_UNLOAD_TIMEOUT_MS = 10_000;
+
+/** Detaches signal listeners and timers registered by the most recent `startServer()` call. */
+let activeLifecycleTeardown: (() => void) | null = null;
+
+/**
+ * Detaches any signal listeners and recurring cleanup timers registered by
+ * {@link startServer}. Primarily useful for tests that invoke `startServer()`
+ * without sending OS termination signals.
+ *
+ * @returns No return value.
+ * @internal
+ */
+export function detachServerLifecycleHandlers(): void {
+  activeLifecycleTeardown?.();
+  activeLifecycleTeardown = null;
+}
 
 /**
  * Resolves the Bun server listen port from persisted settings.
@@ -46,7 +70,7 @@ function describeBindFailure(port: number, err: unknown): Error {
 /**
  * Starts the Bun HTTP and WebSocket server for the LlamaForge backend.
  *
- * @param options - Startup options controlling optional recurring maintenance tasks.
+ * @param options - Startup options controlling optional recurring maintenance tasks and shutdown timeout.
  * @returns The active Bun server instance.
  * @throws {Error} If the database initialization, router setup, or server bind fails.
  * @example
@@ -55,20 +79,20 @@ function describeBindFailure(port: number, err: unknown): Error {
  * console.log(server.port);
  * ```
  */
-export async function startServer(options: { scheduleRecurringCleanup?: boolean } = {}) {
+export async function startServer(
+  options: {
+    /** Whether to schedule the 24-hour recurring attachment cleanup timer. Defaults to `true`. */
+    scheduleRecurringCleanup?: boolean;
+    /** Override for the graceful shutdown `unloadModel()` timeout in ms (for tests). */
+    shutdownUnloadTimeoutMs?: number;
+  } = {},
+) {
+  // Release any signal listeners or cleanup timers left over from an earlier startServer call.
+  detachServerLifecycleHandlers();
+
   await initDb();
   const settings = await loadSettings();
 
-  // Scans locally at startup and returns raw model entries quickly.
-  let rawModels: Awaited<ReturnType<typeof scanModels>> = [];
-  try {
-    rawModels = await scanModels(settings.modelsPath);
-  } catch (e) {
-    logError("Model directory scan failed:", e);
-  }
-
-  // Cleanup orphaned files once at startup and periodically thereafter.
-  const { cleanupOrphanedAttachments } = await import("./persistence/cleanup");
   /**
    * Runs attachment cleanup once and logs any non-fatal cleanup failure.
    *
@@ -82,18 +106,21 @@ export async function startServer(options: { scheduleRecurringCleanup?: boolean 
     }
   };
   void scheduleCleanup();
+
+  let cleanupInterval: ReturnType<typeof setInterval> | null = null;
   if (options.scheduleRecurringCleanup ?? true) {
-    const cleanupInterval = setInterval(scheduleCleanup, 24 * 60 * 60 * 1000);
+    cleanupInterval = setInterval(scheduleCleanup, 24 * 60 * 60 * 1000);
     cleanupInterval.unref?.();
   }
 
-  const isProd = process.env.NODE_ENV === "production" || Bun.argv[1]?.includes("dist");
+  const isProd = isProductionMode();
   const port = resolveServerPort(settings);
   const hostname = "127.0.0.1";
 
   logStatus(`Starting LlamaForge Server on http://${hostname}:${port} (Prod: ${isProd})`);
 
-  const router = createRouter();
+  const modelCoordinator = createModelRefreshCoordinator();
+  const router = createRouter({ modelCoordinator });
 
   let server: ReturnType<typeof serve>;
   try {
@@ -107,26 +134,48 @@ export async function startServer(options: { scheduleRecurringCleanup?: boolean 
       websocket: router.websocket,
     });
   } catch (err) {
+    if (cleanupInterval) {
+      clearInterval(cleanupInterval);
+      cleanupInterval = null;
+    }
     throw describeBindFailure(port, err);
   }
 
+  const unloadTimeoutMs = options.shutdownUnloadTimeoutMs ?? SHUTDOWN_UNLOAD_TIMEOUT_MS;
   let shutdownInProgress = false;
+  let forceExitInProgress = false;
+
   /**
-   * Kills llama-server, closes browser sockets, and exits without waiting.
+   * Clears the recurring maintenance timer if still active.
    *
-   * Closing the terminal on Windows does not raise SIGINT. This path runs from
-   * that console notification and from stdin closing with the window, so a
-   * generation cannot keep streaming into a page whose server "already exited".
+   * @returns No return value.
+   */
+  const clearCleanupTimer = () => {
+    if (cleanupInterval) {
+      clearInterval(cleanupInterval);
+      cleanupInterval = null;
+    }
+  };
+
+  /**
+   * Kills llama-server, closes browser sockets, stops HTTP, closes SQLite, and
+   * exits immediately without waiting for graceful unload.
+   *
+   * Invoked on a second SIGINT/SIGTERM during graceful shutdown, or when the
+   * Windows console window closes.
    *
    * @returns No return value.
    */
   const forceExit = () => {
-    if (shutdownInProgress) return;
+    if (forceExitInProgress) return;
+    forceExitInProgress = true;
     shutdownInProgress = true;
+    detachListeners();
+    clearCleanupTimer();
     try {
-      killActiveModelProcessSync();
+      server.stop(true);
     } catch (e) {
-      logError("Failed to kill llama-server during forced shutdown:", e);
+      logError("Failed to stop the HTTP server during forced shutdown:", e);
     }
     try {
       closeAllConnections(1001, "Server shutting down");
@@ -134,49 +183,113 @@ export async function startServer(options: { scheduleRecurringCleanup?: boolean 
       logError("Failed to close WebSocket clients during forced shutdown:", e);
     }
     try {
-      server.stop(true);
+      killActiveModelProcessSync();
     } catch (e) {
-      logError("Failed to stop the HTTP server during forced shutdown:", e);
+      logError("Failed to kill llama-server during forced shutdown:", e);
+    }
+    try {
+      resetDb();
+    } catch (e) {
+      logError("Failed to close database during forced shutdown:", e);
     }
     process.exit(0);
   };
+
   /**
-   * Shuts down the Bun server, active llama-server process, and database cleanly.
-   *
-   * Registered before autoload so Ctrl+C during a long model load still reaches
-   * {@link unloadModel}, which interrupts a readiness wait when the process changes.
+   * Stops HTTP first so no incoming requests can reopen SQLite, closes sockets,
+   * races `unloadModel()` against a bounded timeout (falling back to a sync
+   * kill), and closes SQLite last before exiting.
    *
    * @returns No return value.
    */
   const cleanup = () => {
-    if (shutdownInProgress) return;
+    if (shutdownInProgress) {
+      // A second termination signal during graceful shutdown forces immediate exit.
+      forceExit();
+      return;
+    }
     shutdownInProgress = true;
+    clearCleanupTimer();
     shutdownCalculateWorker();
     logInfo("Shutting down LlamaForge Server...");
+
     void (async () => {
-      try {
-        await unloadModel();
-      } catch (e) {
-        logError("Failed to unload model during shutdown:", e);
-      }
-      try {
-        closeAllConnections(1001, "Server shutting down");
-      } catch (e) {
-        logError("Failed to close WebSocket clients during shutdown:", e);
-      }
-      try {
-        resetDb();
-      } catch (e) {
-        logError("Failed to close database during shutdown:", e);
-      }
+      // 1. Stop accepting new HTTP requests first so nothing can reopen SQLite.
       try {
         server.stop(true);
       } catch (e) {
         logError("Failed to stop the HTTP server during shutdown:", e);
       }
+
+      // 2. Close active WebSocket clients cleanly.
+      try {
+        closeAllConnections(1001, "Server shutting down");
+      } catch (e) {
+        logError("Failed to close WebSocket clients during shutdown:", e);
+      }
+
+      // 3. Unload llama-server with a bounded timeout, falling back to sync kill.
+      let unloadTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const outcome = await Promise.race([
+          unloadModel().then(() => "unloaded" as const),
+          new Promise<"timeout">((resolve) => {
+            unloadTimer = setTimeout(() => resolve("timeout"), unloadTimeoutMs);
+          }),
+        ]);
+        if (outcome === "timeout") {
+          logWarn(
+            `unloadModel timed out after ${unloadTimeoutMs}ms during shutdown; force-killing active llama-server.`,
+          );
+          killActiveModelProcessSync();
+        }
+      } catch (e) {
+        logError("Failed to unload model during shutdown:", e);
+        try {
+          killActiveModelProcessSync();
+        } catch (killErr) {
+          logError("Failed to force-kill llama-server after unload error:", killErr);
+        }
+      } finally {
+        if (unloadTimer !== undefined) clearTimeout(unloadTimer);
+      }
+
+      // 4. Close SQLite last, after HTTP and llama-server are both stopped.
+      try {
+        resetDb();
+      } catch (e) {
+        logError("Failed to close database during shutdown:", e);
+      }
+
+      detachListeners();
       process.exit(0);
     })();
   };
+
+  /**
+   * Removes OS signal and stdin listeners registered for this server instance.
+   *
+   * @returns No return value.
+   */
+  const detachListeners = () => {
+    process.off("SIGINT", cleanup);
+    process.off("SIGTERM", cleanup);
+    process.off("SIGHUP", cleanup);
+    if (process.platform === "win32") {
+      process.off("SIGBREAK", cleanup);
+    }
+    process.stdin.off("end", forceExit);
+    process.stdin.off("close", forceExit);
+    if (activeLifecycleTeardown === teardownAll) {
+      activeLifecycleTeardown = null;
+    }
+  };
+
+  const teardownAll = () => {
+    clearCleanupTimer();
+    detachListeners();
+  };
+  activeLifecycleTeardown = teardownAll;
 
   process.on("SIGINT", cleanup);
   process.on("SIGTERM", cleanup);
@@ -194,26 +307,38 @@ export async function startServer(options: { scheduleRecurringCleanup?: boolean 
     }
   }
 
-  // Populate metadata after the HTTP port is bound so the UI can connect immediately.
+  // Run one coordinated scan + metadata population + transactional preset seeding
+  // after binding the HTTP port so early `/api/models` requests coalesce onto it.
+  let scannedModels: ModelEntry[] = [];
   try {
-    const { populateMetadata } = await import("./modelScanner");
-    const metadataModels = await Promise.all(rawModels.map((m) => populateMetadata(m)));
-    const { ensureModelDefaultPresets } = await import("./persistence/presetRepo");
-    await ensureModelDefaultPresets(metadataModels);
-    logInfo("Synchronous model metadata population complete.");
+    scannedModels = await modelCoordinator.refreshModels(settings.modelsPath, {
+      withSideEffects: true,
+      emitBroadcast: false,
+    });
   } catch (e) {
-    logError("Synchronous model metadata population failed:", e);
+    logError("Model directory scan failed:", e);
   }
 
   // Autoload last model if enabled
   if (settings.autoloadLastModel && settings.lastLoadConfig && settings.llamaServerPath) {
     try {
       const autoloadConfig = { ...settings.lastLoadConfig };
-      const selectedModel = rawModels.find(
+      const selectedModel = scannedModels.find(
         (model) => model.primaryPath === settings.lastLoadConfig?.modelPath,
       );
       if (selectedModel?.mmProjPath) {
         autoloadConfig.mmProjPath = selectedModel.mmProjPath;
+      }
+      const resolvedDraftPath = resolveSpecDraftModelPath(
+        autoloadConfig.specType,
+        autoloadConfig.specDraftModelPath,
+        selectedModel?.draftModelPath,
+        selectedModel?.draftSpecType,
+      );
+      if (resolvedDraftPath) {
+        autoloadConfig.specDraftModelPath = resolvedDraftPath;
+      } else if (autoloadConfig.specType === "off") {
+        delete autoloadConfig.specDraftModelPath;
       }
 
       logInfo(`Autoloading last model: ${autoloadConfig.modelPath}`);

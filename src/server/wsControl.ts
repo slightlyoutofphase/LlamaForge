@@ -12,7 +12,12 @@ import type { GenerationAbortReason } from "./generationRegistry";
 import { logError } from "./logger";
 import { abortAllGenerations, abortGeneration } from "./streamProxy";
 import { cancelPendingApprovals } from "./tools";
-import { getConnectionCount, hasConnection, recordActivity } from "./wsHub";
+import {
+  getConnectionCount,
+  hasConnection,
+  recordActivity,
+  setDeadSocketDropHandler,
+} from "./wsHub";
 
 /**
  * Reads a JSON object field as a string.
@@ -107,3 +112,7 @@ export async function dispatchClientFrame(
 export async function handleClientSocketClosed(): Promise<void> {
   abortIfNoClients("disconnected");
 }
+
+setDeadSocketDropHandler(() => {
+  observeWebSocketTask(handleClientSocketClosed());
+});

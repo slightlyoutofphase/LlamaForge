@@ -417,4 +417,53 @@ describe("wsHub", () => {
     broadcast({ type: "token", delta: "y" } as never);
     expect(closeWedged).toHaveBeenCalledWith(1001, "Backpressure limit exceeded");
   });
+
+  it("drops a backpressured socket before logging warning so broadcastLog cannot recurse infinitely", () => {
+    setSilent(false);
+    setConfiguredLogLevel("warn");
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    const send = mock(() => -1);
+    const close = mock(() => {});
+    const wedgedWs = {
+      send,
+      getBufferedAmount: mock(() => 8 * 1024 * 1024),
+      close,
+      ping: mock(() => {}),
+    } as unknown as ServerWebSocket<unknown>;
+
+    try {
+      addConnection(wedgedWs);
+      expect(() => broadcast({ type: "token", delta: "overflow" } as never)).not.toThrow();
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      warnSpy.mockRestore();
+      removeConnection(wedgedWs);
+    }
+  });
+
+  it("invokes the dead-socket cleanup handler even when ws.close throws", async () => {
+    const { setDeadSocketDropHandler } = await import("../../src/server/wsHub");
+    let dropCleanupCount = 0;
+    setDeadSocketDropHandler(() => {
+      dropCleanupCount += 1;
+    });
+    const throwingWs = {
+      send: mock(() => 0),
+      close: mock(() => {
+        throw new Error("socket already closed");
+      }),
+      ping: mock(() => {}),
+    } as unknown as ServerWebSocket<unknown>;
+
+    try {
+      addConnection(throwingWs);
+      broadcast({ type: "token", delta: "z" } as never);
+      expect(dropCleanupCount).toBe(1);
+    } finally {
+      setDeadSocketDropHandler(null);
+      removeConnection(throwingWs);
+    }
+  });
 });

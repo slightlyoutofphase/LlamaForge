@@ -153,11 +153,18 @@ export function buildFfprobeHasAudioArgs(inputPath: string): string[] {
   ];
 }
 
+/** Maximum soundtrack duration extracted from a video attachment (1 hour). */
+export const MAX_EXTRACTED_AUDIO_SECONDS = 3600;
+
+/** Maximum extracted WAV size in bytes (~120 MB, matching 1h of 16 kHz mono PCM). */
+export const MAX_EXTRACTED_AUDIO_BYTES = 120_000_000;
+
 /**
- * Builds ffmpeg arguments that extract the first audio stream to PCM WAV.
+ * Builds ffmpeg arguments that extract the first audio stream to bounded 16 kHz mono PCM WAV.
  *
  * Output is WAV because llama-server `input_audio` is decoded by miniaudio,
- * which accepts mp3, wav, and flac. Stream-copying AAC/Opus is not usable.
+ * which accepts mp3, wav, and flac. Downmixing to 16 kHz mono matches audio
+ * encoders and prevents multi-channel movies from writing gigabytes to disk.
  *
  * @param inputPath - Absolute path of the source video.
  * @param outputPath - Absolute path of the WAV sidecar to write.
@@ -175,6 +182,14 @@ export function buildFfmpegExtractAudioArgs(inputPath: string, outputPath: strin
     "-vn",
     "-map",
     "0:a:0",
+    "-ac",
+    "1",
+    "-ar",
+    "16000",
+    "-t",
+    String(MAX_EXTRACTED_AUDIO_SECONDS),
+    "-fs",
+    String(MAX_EXTRACTED_AUDIO_BYTES),
     "-c:a",
     "pcm_s16le",
     outputPath,
@@ -517,11 +532,11 @@ async function commandSupportsVersion(command: string): Promise<boolean> {
 }
 
 /**
- * Spawns a process, captures stdio, and kills it if it exceeds `timeoutMs`.
+ * Spawns a process, captures stdio, and kills it (with SIGKILL escalation) if it exceeds `timeoutMs`.
  *
  * @param cmd - Executable and arguments.
  * @param timeoutMs - Kill timeout in milliseconds.
- * @returns Captured exit code and stdio, with `exitCode` null when spawn fails.
+ * @returns Captured exit code and stdio, with `exitCode` null when spawn fails or times out.
  */
 async function runTimedCommand(cmd: string[], timeoutMs: number): Promise<TimedCommandResult> {
   try {
@@ -531,12 +546,22 @@ async function runTimedCommand(cmd: string[], timeoutMs: number): Promise<TimedC
       stderr: "pipe",
       windowsHide: true,
     });
+    let timedOut = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
     const timeout = setTimeout(() => {
+      timedOut = true;
       try {
         proc.kill();
       } catch {
         // Already exited.
       }
+      killTimer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }, 1000);
     }, timeoutMs);
     try {
       const [stdout, stderr, exitCode] = await Promise.all([
@@ -544,13 +569,29 @@ async function runTimedCommand(cmd: string[], timeoutMs: number): Promise<TimedC
         new Response(proc.stderr).text(),
         proc.exited,
       ]);
-      return { exitCode, stdout, stderr };
+      return { exitCode: timedOut ? null : exitCode, stdout, stderr };
     } finally {
       clearTimeout(timeout);
+      if (killTimer) clearTimeout(killTimer);
     }
   } catch {
     return { exitCode: null, stdout: "", stderr: "" };
   }
+}
+
+/**
+ * Exposes {@link runTimedCommand} for deterministic timeout and SIGKILL-escalation tests.
+ *
+ * @param cmd - Executable and arguments.
+ * @param timeoutMs - Timeout in milliseconds.
+ * @returns Captured command result.
+ * @internal
+ */
+export function __runTimedVideoAudioCommandForTests(
+  cmd: string[],
+  timeoutMs: number,
+): Promise<TimedCommandResult> {
+  return runTimedCommand(cmd, timeoutMs);
 }
 
 /**

@@ -1626,7 +1626,7 @@ describe("streamProxy", () => {
     // With image attachments, content should be multimodal parts array
     expect(Array.isArray(userMsg.content)).toBe(true);
     expect(userMsg.content[0].type).toBe("image_url");
-    expect(userMsg.content[0].image_url.url).toMatch(/^file:\/\/attachments\/.+\.png$/);
+    expect(userMsg.content[0].image_url.url).toMatch(/^file:\/\/[^/]+\/.+\.png$/);
     expect(userMsg.content[1].type).toBe("text");
     expect(userMsg.content[1].text).toContain("Look at this");
   });
@@ -2220,8 +2220,8 @@ describe("streamProxy", () => {
       id: Bun.randomUUIDv7(),
       chatId: chat.id,
       role: "assistant",
-      content: "OLD ".repeat(300),
-      rawContent: "OLD ".repeat(300),
+      content: "OLD ".repeat(2000),
+      rawContent: "OLD ".repeat(2000),
       position: 0,
       createdAt: Date.now(),
     });
@@ -2744,5 +2744,333 @@ describe("streamProxy", () => {
     const reloaded = await getChat(chat.id);
     const assistant = reloaded?.messages?.find((m) => m.id === msgId);
     expect(assistant?.content).toBe("Hello world");
+  });
+
+  it("blocks tool calls disabled in the active inference preset before prompting for approval", async () => {
+    const wsHubModule = await import("../../src/server/wsHub");
+    const broadcastSpy = spyOn(wsHubModule, "broadcast").mockImplementation(() => {});
+    let completionCalls = 0;
+    const fetchMock = llamaFetch(async () => {
+      completionCalls += 1;
+      if (completionCalls === 1) {
+        return sseResponse(
+          buildSSEStream([
+            {
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "tc_blocked",
+                        function: { name: "calculate", arguments: '{"expression":"2+2"}' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+            chatStop("tool_calls"),
+          ]),
+        );
+      }
+      return sseResponse(buildSSEStream([chatDelta("I cannot use calculate."), chatStop()]));
+    });
+    globalThis.fetch = asFetch(fetchMock);
+
+    try {
+      const chat = await createChat("Allowlist Test");
+      await createInferencePreset({
+        ...createDefaultInferenceSampling(),
+        id: "allowlist-only-datetime",
+        name: "Datetime Only",
+        isDefault: false,
+        toolCallsEnabled: true,
+        tools: [
+          {
+            name: "get_datetime",
+            description: "Current datetime.",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+      await updateChat(chat.id, { inferencePresetId: "allowlist-only-datetime" });
+
+      await proxyCompletion({ chatId: chat.id, content: "run calculate", attachments: [] });
+      await waitForGenerationIdle();
+
+      const approvalPrompts = broadcastSpy.mock.calls
+        .map((call) => call[0])
+        .filter((frame) => frame.type === "tool_approval_state");
+      expect(approvalPrompts).toHaveLength(0);
+
+      const reloaded = await getChat(chat.id);
+      const toolRow = reloaded?.messages?.find((m) => m.role === "tool");
+      expect(toolRow?.content).toContain("not enabled in the active inference preset");
+      expect(completionCalls).toBe(2);
+    } finally {
+      broadcastSpy.mockRestore();
+    }
+  });
+
+  it("handles multi-tool approval sequencing, editedArguments DB persistence, missing tc.id, and tool-turn metrics", async () => {
+    const wsHubModule = await import("../../src/server/wsHub");
+    const broadcastSpy = spyOn(wsHubModule, "broadcast").mockImplementation(() => {});
+    let completionCalls = 0;
+    const fetchMock = llamaFetch(async () => {
+      completionCalls += 1;
+      if (completionCalls === 1) {
+        return sseResponse(
+          buildSSEStream([
+            chatDelta("<think>need two tools</think>"),
+            {
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      // Deliberately omit id on tool #0 to verify UUID fallback
+                      {
+                        index: 0,
+                        function: { name: "calculate", arguments: '{"expression":"1+1"}' },
+                      },
+                      {
+                        index: 1,
+                        id: "tc_second",
+                        function: { name: "calculate", arguments: '{"expression":"3+3"}' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+            chatStop("tool_calls"),
+          ]),
+        );
+      }
+      return sseResponse(buildSSEStream([chatDelta("Final answer"), chatStop()]));
+    });
+    globalThis.fetch = asFetch(fetchMock);
+
+    try {
+      const chat = await createChat("Multi Tool Test");
+      await createInferencePreset({
+        ...createDefaultInferenceSampling(),
+        id: "multi-tool-preset",
+        name: "Multi Tool",
+        isDefault: false,
+        toolCallsEnabled: true,
+        tools: [
+          {
+            name: "calculate",
+            description: "Math",
+            parameters: { type: "object", properties: { expression: { type: "string" } } },
+          },
+        ],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+      await updateChat(chat.id, { inferencePresetId: "multi-tool-preset" });
+
+      const firstAssistantId = await proxyCompletion({
+        chatId: chat.id,
+        content: "compute two things",
+        attachments: [],
+      });
+
+      // Wait for first tool approval prompt (UUID fallback generated).
+      let firstToolId = "";
+      await waitUntil(() => {
+        const frame = broadcastSpy.mock.calls
+          .map((call) => call[0])
+          .find((f) => f.type === "tool_approval_state" && f.pending === true);
+        if (frame && frame.type === "tool_approval_state" && frame.toolCallId) {
+          firstToolId = frame.toolCallId;
+          return true;
+        }
+        return false;
+      });
+      expect(firstToolId.length).toBeGreaterThan(0);
+
+      // Edit arguments on tool #0 before approving.
+      expect(resolveToolApproval(firstToolId, true, '{"expression":"10+5"}', chat.id)).toBe(
+        "resolved",
+      );
+
+      // Wait for second tool approval prompt specifically targeting tc_second.
+      await waitUntil(() =>
+        broadcastSpy.mock.calls
+          .map((call) => call[0])
+          .some(
+            (f) =>
+              f.type === "tool_approval_state" &&
+              f.pending === true &&
+              f.toolCallId === "tc_second",
+          ),
+      );
+      expect(resolveToolApproval("tc_second", true, undefined, chat.id)).toBe("resolved");
+      await waitForGenerationIdle();
+
+      const reloaded = await getChat(chat.id);
+      const firstAssistant = reloaded?.messages?.find((m) => m.id === firstAssistantId);
+      expect(firstAssistant?.toolCallsJson).toContain('{\\"expression\\":\\"10+5\\"}');
+      expect(firstAssistant?.metrics?.thinkingSource).toBe("tags");
+      expect(firstAssistant?.metrics?.predictedTokens).toBe(5);
+      const toolResults = reloaded?.messages?.filter((m) => m.role === "tool") ?? [];
+      expect(toolResults).toHaveLength(2);
+      expect(toolResults[0]?.content).toContain("15");
+      expect(toolResults[1]?.content).toContain("6");
+    } finally {
+      broadcastSpy.mockRestore();
+    }
+  });
+
+  it("does not flicker approval state or recurse when finish_reason is tool_calls with zero accumulated calls", async () => {
+    const wsHubModule = await import("../../src/server/wsHub");
+    const broadcastSpy = spyOn(wsHubModule, "broadcast").mockImplementation(() => {});
+    let completionCalls = 0;
+    const fetchMock = llamaFetch(async () => {
+      completionCalls += 1;
+      return sseResponse(buildSSEStream([chatDelta("no tools actually"), chatStop("tool_calls")]));
+    });
+    globalThis.fetch = asFetch(fetchMock);
+
+    try {
+      const chat = await createChat("Empty Tool Calls Finish");
+      await createInferencePreset({
+        ...createDefaultInferenceSampling(),
+        id: "empty-tc-preset",
+        name: "Empty TC",
+        isDefault: false,
+        toolCallsEnabled: true,
+        tools: [
+          {
+            name: "calculate",
+            description: "Math",
+            parameters: { type: "object", properties: { expression: { type: "string" } } },
+          },
+        ],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+      await updateChat(chat.id, { inferencePresetId: "empty-tc-preset" });
+
+      await proxyCompletion({ chatId: chat.id, content: "hi", attachments: [] });
+      await waitForGenerationIdle();
+
+      expect(completionCalls).toBe(1);
+      expect(broadcastSpy.mock.calls.some((call) => call[0]?.type === "tool_approval_state")).toBe(
+        false,
+      );
+    } finally {
+      broadcastSpy.mockRestore();
+    }
+  });
+
+  it("buffers multi-line SSE data fields until the blank-line boundary", async () => {
+    const multiLineEvent =
+      `data: {"choices":[\n` +
+      `data: {"delta":{"content":"MultiLineOK"}}\n` +
+      `data: ]}\n\n` +
+      `data: ${JSON.stringify(chatStop("stop"))}\n\n`;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(multiLineEvent));
+        controller.close();
+      },
+    });
+    globalThis.fetch = asFetch(llamaFetch(() => sseResponse(stream)));
+
+    const chat = await createChat("Multi-line SSE");
+    const msgId = await proxyCompletion({ chatId: chat.id, content: "hi", attachments: [] });
+    await waitForGenerationIdle();
+
+    const reloaded = await getChat(chat.id);
+    const assistant = reloaded?.messages?.find((m) => m.id === msgId);
+    expect(assistant?.content).toBe("MultiLineOK");
+  });
+
+  it("preserves native thinkingSource when historical prose mentions <think> tags", async () => {
+    await seedLoadedLoadPreset("lp-native-think-prose", true);
+    const stream = buildSSEStream([chatDelta("follow up"), chatStop()]);
+    const fetchMock = llamaFetch(async (_input: RequestInfo, init?: RequestInit) => {
+      capturedBody = init?.body ? JSON.parse(init.body as string) : null;
+      return sseResponse(stream);
+    });
+    globalThis.fetch = asFetch(fetchMock);
+
+    const chat = await createChat("Native Prose Replay");
+    await addMessage({
+      id: "asst-native-prose",
+      chatId: chat.id,
+      role: "assistant",
+      content: "Use <think>tags</think> carefully.",
+      rawContent: "Use <think>tags</think> carefully.",
+      thinkingContent: "real native reasoning",
+      position: 0,
+      createdAt: Date.now(),
+      metrics: {
+        predictedTokens: 10,
+        tokensPerSecond: 20,
+        promptTokens: 5,
+        promptTokensPerSecond: 100,
+        cachedPromptTokens: 0,
+        evaluatedPromptTokens: 5,
+        thinkingSource: "native",
+      },
+    });
+
+    await proxyCompletion({ chatId: chat.id, content: "next", attachments: [] });
+    await waitForGenerationIdle();
+
+    const assistantMsg = capturedBody.messages.find(
+      (m: { role: string }) => m.role === "assistant",
+    );
+    expect(assistantMsg?.content).toBe(
+      "<think>\nreal native reasoning\n</think>\nUse <think>tags</think> carefully.",
+    );
+  });
+
+  it("waits for early setup cancellation via deferred session.done before settling", async () => {
+    const { waitForChatGenerationsToSettle } = await import("../../src/server/generationRegistry");
+    const chat = await createChat("Deferred Done Setup");
+    let releaseUpload!: () => void;
+    const uploadGate = new Promise<void>((resolve) => {
+      releaseUpload = resolve;
+    });
+    const fakeFile = {
+      name: "slow.txt",
+      type: "text/plain",
+      size: 4,
+      arrayBuffer: async () => {
+        await uploadGate;
+        return new TextEncoder().encode("test").buffer;
+      },
+    } as unknown as File;
+
+    const pendingProxy = proxyCompletion({
+      chatId: chat.id,
+      content: "upload",
+      attachments: [fakeFile],
+    });
+
+    // Wait until session is registered during setup.
+    await waitUntil(() => getActiveGenerations().size === 1);
+    let settled = false;
+    const settlePromise = waitForChatGenerationsToSettle(chat.id, 5_000).then(() => {
+      settled = true;
+    });
+
+    await Bun.sleep(25);
+    expect(settled).toBe(false);
+
+    abortGeneration(chat.id, "cancelled");
+    releaseUpload();
+
+    await expect(pendingProxy).rejects.toThrow("Generation cancelled.");
+    await settlePromise;
+    expect(settled).toBe(true);
+    expect(getActiveGenerations().size).toBe(0);
   });
 });

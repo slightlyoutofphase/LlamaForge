@@ -19,11 +19,12 @@ import {
   resolveImageMinTokens,
 } from "../shared/imageTokens";
 import type { Attachment, ChatMessage, ModelLoadConfig } from "../shared/types";
+import { assertLocalGgufPath } from "./ggufReader";
 import { logDebug, logWarn } from "./logger";
 import { getDb } from "./persistence/db";
-import { resolveStoredAttachmentPath } from "./multimodal";
+import { prefersNativeInputVideo, resolveStoredAttachmentPath } from "./multimodal";
 import { ffprobeCommandFromFfmpeg } from "./videoAudio";
-import { resolveFfmpegPath } from "./videoFrames";
+import { MAX_VIDEO_FRAMES, resolveFfmpegPath } from "./videoFrames";
 import { loadSettings } from "./persistence/settingsRepo";
 
 /**
@@ -92,9 +93,10 @@ const DEFAULT_AUDIO_HOP = 320;
 /** Whisper-style sample rate when the projector omits one. */
 const DEFAULT_AUDIO_SAMPLE_RATE = 16_000;
 
-/** Last successful projector read, reused if a later read fails while the file is mapped. */
+/** Cached projector rates keyed by `(path, mtime)` to avoid re-parsing GGUF every turn. */
 let cachedProjectorRates: {
   path: string;
+  mtime: number;
   rates: {
     patchSize: number;
     mergeSize: number;
@@ -105,6 +107,16 @@ let cachedProjectorRates: {
     imageMaxTokens?: number | undefined;
   };
 } | null = null;
+
+/**
+ * Clears the in-memory projector budget-rate cache. Intended for tests.
+ *
+ * @returns No return value.
+ * @internal
+ */
+export function __resetProjectorRatesCache(): void {
+  cachedProjectorRates = null;
+}
 
 /**
  * Thrown when a media budget cannot be measured for a file that will be sent.
@@ -248,7 +260,7 @@ export function videoEncoderTokens(
     temporalMerge <= 1 ? frames : Math.floor((frames + temporalMerge - 1) / temporalMerge);
   const perFrame = dynamicResolutionImageTokens(width, height, factors);
   let tokens = groups * perFrame;
-  if ((factors.architecture ?? "").toLowerCase() === "lfm3") {
+  if ((factors.architecture ?? "").toLowerCase() === "lfm3" && factors.hasAudioEncoder) {
     tokens += audioEncoderTokens(soundtrackSeconds, factors);
   }
   return Math.max(0, tokens);
@@ -275,6 +287,7 @@ export function virBudgetCacheKey(factors: MediaBudgetFactors): string {
     String(factors.mergeSize),
     String(factors.audioSampleRate),
     String(factors.audioHopLength),
+    prefersNativeInputVideo() ? "native-video" : "stills-video",
   ].join("\0");
 }
 
@@ -305,7 +318,10 @@ function readMetaNumber(
  * @param mmprojPath - Absolute projector path, or empty when none is loaded.
  * @returns Patch, merge, temporal merge, sample rate, and hop length.
  */
-export async function readMmprojBudgetRates(mmprojPath: string): Promise<{
+export async function readMmprojBudgetRates(
+  mmprojPath: string,
+  knownMtime?: number,
+): Promise<{
   patchSize: number;
   mergeSize: number;
   temporalMerge: number;
@@ -322,6 +338,26 @@ export async function readMmprojBudgetRates(mmprojPath: string): Promise<{
     audioHopLength: DEFAULT_AUDIO_HOP,
   };
   if (!mmprojPath) return defaults;
+  assertLocalGgufPath(mmprojPath);
+
+  let mtime = knownMtime ?? 0;
+  if (knownMtime === undefined) {
+    try {
+      const stat = await fs.stat(mmprojPath);
+      mtime = Math.trunc(stat.mtimeMs);
+    } catch {
+      mtime = 0;
+    }
+  }
+  if (
+    cachedProjectorRates &&
+    cachedProjectorRates.path === mmprojPath &&
+    mtime > 0 &&
+    cachedProjectorRates.mtime === mtime
+  ) {
+    return cachedProjectorRates.rates;
+  }
+
   try {
     const parsed = (await gguf(mmprojPath, { allowLocalFile: true })) as {
       metadata?: Record<string, unknown>;
@@ -365,7 +401,7 @@ export async function readMmprojBudgetRates(mmprojPath: string): Promise<{
       ...(imageMinTokens !== undefined ? { imageMinTokens } : {}),
       ...(imageMaxTokens !== undefined ? { imageMaxTokens } : {}),
     };
-    cachedProjectorRates = { path: mmprojPath, rates };
+    cachedProjectorRates = { path: mmprojPath, mtime, rates };
     return rates;
   } catch (err: unknown) {
     logWarn("Could not read projector budget metadata", {
@@ -404,7 +440,7 @@ export async function budgetFactorsForLoadedModel(
       mmprojMtime = 0;
     }
   }
-  const rates = await readMmprojBudgetRates(mmprojPath);
+  const rates = await readMmprojBudgetRates(mmprojPath, mmprojMtime);
   const imageMaxTokens =
     config?.imageMaxTokens !== undefined
       ? config.imageMaxTokens
@@ -525,12 +561,78 @@ export function readRasterSize(bytes: Uint8Array): { width: number; height: numb
 }
 
 /**
+ * Walks JPEG marker segments directly in a file when large EXIF/ICC profiles push
+ * the Start-of-Frame marker past the initial 64 KB header slice.
+ *
+ * @param absolutePath - Local JPEG path.
+ * @returns Pixel dimensions when an SOF marker is found, or `null`.
+ */
+async function readJpegSizeStreaming(
+  absolutePath: string,
+): Promise<{ width: number; height: number } | null> {
+  const file = Bun.file(absolutePath);
+  const totalSize = file.size;
+  if (totalSize < 4) return null;
+  let offset = 2;
+  const maxSegments = 512;
+  for (let seg = 0; seg < maxSegments && offset + 2 <= totalSize; seg++) {
+    const chunk = new Uint8Array(
+      await file.slice(offset, Math.min(totalSize, offset + 16)).arrayBuffer(),
+    );
+    if (chunk.length < 2 || chunk[0] !== 0xff) break;
+    let cursor = 0;
+    while (cursor < chunk.length && chunk[cursor] === 0xff) cursor += 1;
+    if (cursor >= chunk.length) {
+      offset += cursor;
+      continue;
+    }
+    const marker = chunk[cursor] ?? 0;
+    cursor += 1;
+    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
+      if (marker === 0xd9) break;
+      offset += cursor;
+      continue;
+    }
+    if (marker === 0xda) break;
+    if (cursor + 2 > chunk.length) {
+      offset += cursor;
+      continue;
+    }
+    const view = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    const length = view.getUint16(cursor);
+    if (length < 2) break;
+    const isStartOfFrame =
+      marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+    if (isStartOfFrame) {
+      if (cursor + 7 <= chunk.length) {
+        return { height: view.getUint16(cursor + 3), width: view.getUint16(cursor + 5) };
+      }
+      const sofStart = offset + cursor;
+      const sofBytes = new Uint8Array(
+        await file.slice(sofStart, Math.min(totalSize, sofStart + 9)).arrayBuffer(),
+      );
+      if (sofBytes.length >= 7) {
+        const sofView = new DataView(sofBytes.buffer, sofBytes.byteOffset, sofBytes.byteLength);
+        return { height: sofView.getUint16(3), width: sofView.getUint16(5) };
+      }
+      break;
+    }
+    offset += cursor + length;
+  }
+  return null;
+}
+
+/**
  * Reads a PCM WAV duration from its `fmt` and `data` chunks.
  *
+ * Rejects streamed WAV sentinel sizes (`0xFFFFFFFF`) and chunk lengths exceeding
+ * `totalFileSize` so callers fall back to ffprobe instead of misreporting ~37 hours.
+ *
  * @param bytes - File bytes. The data chunk size is enough; samples are not decoded.
- * @returns Duration in seconds, or `null` when the file is not a PCM WAV.
+ * @param totalFileSize - Optional full file size on disk used to reject bogus chunk sizes.
+ * @returns Duration in seconds, or `null` when the file is not a valid bounded PCM WAV.
  */
-export function readWavDurationSeconds(bytes: Uint8Array): number | null {
+export function readWavDurationSeconds(bytes: Uint8Array, totalFileSize?: number): number | null {
   if (bytes.length < 44) return null;
   if (String.fromCharCode(...bytes.subarray(0, 4)) !== "RIFF") return null;
   if (String.fromCharCode(...bytes.subarray(8, 12)) !== "WAVE") return null;
@@ -545,6 +647,7 @@ export function readWavDurationSeconds(bytes: Uint8Array): number | null {
   while (offset + 8 <= bytes.length) {
     const id = String.fromCharCode(...bytes.subarray(offset, offset + 4));
     const size = view.getUint32(offset + 4, true);
+    if (size === 0xffffffff) return null;
     if (id === "fmt ") {
       if (size < 16 || offset + 24 > bytes.length) return null;
       const audioFormat = view.getUint16(offset + 8, true);
@@ -554,11 +657,16 @@ export function readWavDurationSeconds(bytes: Uint8Array): number | null {
       bitsPerSample = view.getUint16(offset + 22, true);
       hasFmt = true;
     } else if (id === "data") {
+      if (totalFileSize !== undefined && totalFileSize > 0 && size > totalFileSize) {
+        return null;
+      }
       dataBytes = size;
       hasData = true;
     }
     if (hasFmt && hasData) break;
-    offset += 8 + size + (size % 2);
+    const nextOffset = offset + 8 + size + (size % 2);
+    if (nextOffset <= offset) break;
+    offset = nextOffset;
   }
   if (
     !hasFmt ||
@@ -704,8 +812,18 @@ async function measureAttachmentBudget(
     throw new MediaBudgetError(`Attachment path is not stored locally: ${attachment.filePath}`);
   }
   if (attachment.mimeType.startsWith("image/")) {
-    const header = new Uint8Array(await Bun.file(absolutePath).slice(0, 65_536).arrayBuffer());
-    const raster = readRasterSize(header);
+    const file = Bun.file(absolutePath);
+    const header = new Uint8Array(await file.slice(0, 65_536).arrayBuffer());
+    let raster = readRasterSize(header);
+    if (
+      !raster &&
+      header.length >= 2 &&
+      header[0] === 0xff &&
+      header[1] === 0xd8 &&
+      file.size > 65_536
+    ) {
+      raster = await readJpegSizeStreaming(absolutePath);
+    }
     const size = raster ?? (await probeMedia(absolutePath));
     if (size.width <= 0 || size.height <= 0) {
       throw new MediaBudgetError(`Could not read pixel size for ${attachment.fileName}.`);
@@ -713,14 +831,29 @@ async function measureAttachmentBudget(
     return dynamicResolutionImageTokens(size.width, size.height, factors);
   }
   if (attachment.mimeType.startsWith("audio/")) {
-    const header = new Uint8Array(await Bun.file(absolutePath).slice(0, 65_536).arrayBuffer());
+    const file = Bun.file(absolutePath);
+    const header = new Uint8Array(await file.slice(0, 65_536).arrayBuffer());
     const duration =
-      readWavDurationSeconds(header) ?? (await probeMedia(absolutePath)).durationSeconds;
+      readWavDurationSeconds(header, file.size) ?? (await probeMedia(absolutePath)).durationSeconds;
     return audioEncoderTokens(duration, factors);
   }
   const probed = await probeMedia(absolutePath);
   if (probed.width <= 0 || probed.height <= 0) {
     throw new MediaBudgetError(`Could not read video frame size for ${attachment.fileName}.`);
+  }
+  if (!prefersNativeInputVideo()) {
+    const scaledWidth = Math.min(1280, probed.width);
+    const scaledHeight =
+      probed.width > 1280
+        ? Math.max(2, Math.round((probed.height * 1280) / probed.width / 2) * 2)
+        : probed.height;
+    const safeDuration =
+      Number.isFinite(probed.durationSeconds) && probed.durationSeconds > 0
+        ? probed.durationSeconds
+        : 0;
+    const sampledFrames =
+      safeDuration > 0 ? Math.min(MAX_VIDEO_FRAMES, Math.max(1, Math.round(safeDuration))) : 0;
+    return sampledFrames * dynamicResolutionImageTokens(scaledWidth, scaledHeight, factors);
   }
   return videoEncoderTokens(
     probed.durationSeconds,

@@ -5,8 +5,9 @@
 
 import { Check, ChevronDown, ChevronUp, Edit, Play, Terminal, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { parseToolArguments } from "../DraftInputs";
+import type { ChatMessage } from "../../../shared/types";
 import { useAppStore } from "../../store";
+import { parseToolArguments } from "../DraftInputs";
 
 /**
  * Properties for the ToolCard component.
@@ -20,24 +21,56 @@ interface ToolCardProps {
     type: "function";
     function: { name: string; arguments: string };
   };
-  /** Callback to approve the execution of the tool call. */
-  onApprove: (id: string, args?: string) => void | Promise<void>;
+  /** Precomputed tool result message from the parent view (`null` when none exists yet). */
+  resultMsg?: ChatMessage | null | undefined;
+  /** Precomputed flag indicating whether `messageId` is the latest assistant message. */
+  isLatestAssistant?: boolean | undefined;
+  /** Precomputed flag indicating whether this specific tool call is currently awaiting approval. */
+  isPendingApproval?: boolean | undefined;
+  /** Callback to approve the execution of the tool call. Returns `false` or rejects on failure. */
+  onApprove: (
+    id: string,
+    args?: string,
+  ) => boolean | void | Promise<boolean | undefined> | Promise<void>;
   /** Callback to reject the execution of the tool call. */
-  onReject: (id: string) => void | Promise<void>;
+  onReject: (id: string) => boolean | void | Promise<boolean | undefined> | Promise<void>;
 }
 
 /**
  * Renders a tool call card, allowing users to modify parameters and approve or cancel execution.
  *
+ * When rendered inside {@link import("./ChatView").ChatView}, `resultMsg`, `isLatestAssistant`,
+ * and `isPendingApproval` are passed as precomputed props so historical cards never scan
+ * `state.messages` on streamed token batches.
+ *
  * @param props - The component properties: {@link ToolCardProps}.
  * @returns The rendered React element.
  */
-export function ToolCard({ messageId, toolCall, onApprove, onReject }: ToolCardProps) {
-  const resultMsg = useAppStore((state) =>
-    state.messages.find((m) => m.role === "tool" && m.toolCallId === toolCall.id),
+export function ToolCard({
+  messageId,
+  toolCall,
+  resultMsg: resultMsgProp,
+  isLatestAssistant: isLatestAssistantProp,
+  isPendingApproval: isPendingApprovalProp,
+  onApprove,
+  onReject,
+}: ToolCardProps) {
+  const hasResultProp = resultMsgProp !== undefined;
+  const hasLatestProp = isLatestAssistantProp !== undefined;
+  const hasPendingProp = isPendingApprovalProp !== undefined;
+
+  const storeResultMsg = useAppStore((state) =>
+    hasResultProp
+      ? undefined
+      : state.messages.find((m) => m.role === "tool" && m.toolCallId === toolCall.id),
   );
-  const isWaitingForToolApproval = useAppStore((state) => state.isWaitingForToolApproval);
-  const isLatestAssistant = useAppStore((state) => {
+  const storeIsPendingApproval = useAppStore((state) => {
+    if (hasPendingProp) return false;
+    if (!state.isWaitingForToolApproval) return false;
+    return state.pendingToolCallId === null || state.pendingToolCallId === toolCall.id;
+  });
+  const storeIsLatestAssistant = useAppStore((state) => {
+    if (hasLatestProp) return false;
     for (let i = state.messages.length - 1; i >= 0; i--) {
       const candidate = state.messages[i];
       if (candidate?.role === "assistant") {
@@ -47,8 +80,12 @@ export function ToolCard({ messageId, toolCall, onApprove, onReject }: ToolCardP
     return false;
   });
 
+  const resultMsg = hasResultProp ? resultMsgProp : storeResultMsg;
+  const isLatestAssistant = hasLatestProp ? isLatestAssistantProp : storeIsLatestAssistant;
+  const isPendingApproval = hasPendingProp ? isPendingApprovalProp : storeIsPendingApproval;
+
   const isExecuted = !!resultMsg;
-  const canAct = !isExecuted && isWaitingForToolApproval && isLatestAssistant;
+  const canAct = !isExecuted && isPendingApproval && isLatestAssistant;
   const toolResult = resultMsg?.content;
 
   const [isEditing, setIsEditing] = useState(false);
@@ -81,6 +118,7 @@ export function ToolCard({ messageId, toolCall, onApprove, onReject }: ToolCardP
    */
   const cancelEditing = () => {
     setArgs(sourceArgs);
+    setArgsError(null);
     setIsEditing(false);
   };
 
@@ -168,9 +206,11 @@ export function ToolCard({ messageId, toolCall, onApprove, onReject }: ToolCardP
                   onClick={() => {
                     if (isSubmitting) return;
                     setIsSubmitting(true);
-                    void Promise.resolve(onReject(toolCall.id)).finally(() => {
-                      setIsSubmitting(false);
-                    });
+                    void Promise.resolve(onReject(toolCall.id))
+                      .catch(() => {})
+                      .finally(() => {
+                        setIsSubmitting(false);
+                      });
                   }}
                   className="flex-1 py-2 text-xs font-bold border border-red-500/30 text-red-500 rounded-xl hover:bg-red-500/5 transition-colors flex items-center justify-center gap-2 disabled:opacity-50">
                   <X size={14} /> REJECT
@@ -191,11 +231,19 @@ export function ToolCard({ messageId, toolCall, onApprove, onReject }: ToolCardP
                     }
                   }
                   setArgsError(null);
-                  setIsEditing(false);
                   setIsSubmitting(true);
-                  void Promise.resolve(onApprove(toolCall.id, editedOverride)).finally(() => {
-                    setIsSubmitting(false);
-                  });
+                  void Promise.resolve(onApprove(toolCall.id, editedOverride))
+                    .then((outcome) => {
+                      if (outcome !== false) {
+                        setIsEditing(false);
+                      }
+                    })
+                    .catch(() => {
+                      // Stay in edit mode so the user's edited JSON arguments are preserved.
+                    })
+                    .finally(() => {
+                      setIsSubmitting(false);
+                    });
                 }}
                 className="flex-1 py-2 bg-[var(--color-accent)] text-white rounded-xl shadow-lg shadow-[var(--color-accent)]/20 hover:shadow-[var(--color-accent)]/30 transition-all font-bold text-xs flex items-center justify-center gap-2 disabled:opacity-50">
                 <Play size={14} /> {isEditing ? "SAVE & EXECUTE" : "APPROVE"}

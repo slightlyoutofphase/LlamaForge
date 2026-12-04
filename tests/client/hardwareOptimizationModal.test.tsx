@@ -127,7 +127,7 @@ describe("HardwareOptimizationModal", () => {
       );
     });
 
-    expect(await screen.findByText("Hardware optimization failed")).toBeTruthy();
+    expect(await screen.findByText("nope")).toBeTruthy();
     expect(
       (screen.getByRole("button", { name: /apply settings/i }) as HTMLButtonElement).disabled,
     ).toBe(true);

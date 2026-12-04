@@ -5,16 +5,15 @@
  */
 
 import { markdown } from "@codemirror/lang-markdown";
-import type { SystemPromptPreset } from "../../../shared/types";
 import CodeMirror from "@uiw/react-codemirror";
-import { Copy, Plus, Save, Trash2, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Save } from "lucide-react";
+import { useMemo } from "react";
 import {
   allocateUniqueName,
-  validatePresetName,
   duplicatePresetName,
   presetMenuLabels,
 } from "../../../shared/presetNames";
+import type { SystemPromptPreset } from "../../../shared/types";
 import {
   useCreateSystemPreset,
   useDeleteSystemPreset,
@@ -22,15 +21,12 @@ import {
   useUpdateChat,
   useUpdateSystemPreset,
 } from "../../queries";
-import {
-  confirmDiscardUnsaved,
-  PresetSaveStatus,
-  presetDraftIsDirty,
-  resolvePresetEditorState,
-} from "../DraftInputs";
 import { useAppStore } from "../../store";
 import { useUiStore } from "../../uiStore";
 import { useResolvedTheme } from "../../useResolvedTheme";
+import { confirmDiscardUnsaved, PresetSaveStatus } from "../DraftInputs";
+import { PresetEditorHeader } from "./PresetEditorHeader";
+import { usePresetEditorState } from "./usePresetEditorState";
 
 /** Stable CodeMirror extension list for the system prompt Markdown editor. */
 const MARKDOWN_EXTENSIONS = [markdown()];
@@ -43,7 +39,8 @@ const MARKDOWN_EXTENSIONS = [markdown()];
  */
 export function SystemPresetEditor() {
   const codeMirrorTheme = useResolvedTheme();
-  const { setRightPanelView, activePresetId } = useUiStore();
+  const setRightPanelView = useUiStore((s) => s.setRightPanelView);
+  const activePresetId = useUiStore((s) => s.activePresetId);
   const currentChatId = useAppStore((state) => state.currentChatId);
   const { data: presets } = useSystemPresets();
   const createMut = useCreateSystemPreset();
@@ -58,21 +55,23 @@ export function SystemPresetEditor() {
       ? presets?.find((p) => p.id === activePresetId)
       : presets?.[0];
 
-  const [localState, setLocalState] = useState<Partial<SystemPromptPreset> | null>(null);
-  const [saveMessage, setSaveMessage] = useState<string | null>(null);
-  const [saveError, setSaveError] = useState(false);
-  const pendingSavedJson = useRef<string | null>(null);
+  const {
+    localState,
+    setLocalState,
+    saveMessage,
+    saveError,
+    isDirty,
+    requestPresetChange,
+    validateAndAllocateName,
+    recordPendingSave,
+    reportSaveSuccess,
+    reportSaveError,
+  } = usePresetEditorState<SystemPromptPreset>({
+    activePreset,
+    presets,
+    panelView: "systemPreset",
+  });
 
-  useEffect(() => {
-    if (!activePreset) {
-      pendingSavedJson.current = null;
-      setLocalState(null);
-      return;
-    }
-    setLocalState((prev) => resolvePresetEditorState(prev, activePreset, pendingSavedJson));
-  }, [activePreset]);
-
-  const isDirty = presetDraftIsDirty(localState, activePreset);
   const isMutating =
     createMut.isPending || updateMut.isPending || deleteMut.isPending || updateChatMut.isPending;
 
@@ -93,32 +92,25 @@ export function SystemPresetEditor() {
    * @returns A promise that resolves once the chat has been updated and reloaded.
    */
   const handleApplyToChat = async () => {
-    if (!currentChatId || !localState?.id) return;
-    const nameError = validatePresetName(localState.name ?? "");
-    if (nameError) {
-      setSaveError(true);
-      setSaveMessage(nameError);
+    if (isMutating || !currentChatId || !localState?.id) return;
+    const validated = validateAndAllocateName(localState.name, localState.id);
+    if (!validated.ok) {
+      reportSaveError(new Error(validated.error), validated.error);
       return;
     }
-    const name = allocateUniqueName(
-      localState.name ?? "",
-      (presets ?? []).filter((preset) => preset.id !== localState.id).map((preset) => preset.name),
-    );
-    const next = { ...localState, name };
+    const next = { ...localState, name: validated.name };
     try {
       await updateMut.mutateAsync({ id: localState.id, updates: next });
-      setLocalState(next);
+      recordPendingSave(next);
       await updateChatMut.mutateAsync({
         id: currentChatId,
         updates: { systemPresetId: localState.id },
       });
       useAppStore.getState().patchCurrentChatMetadata({ systemPresetId: localState.id });
-      setSaveError(false);
-      setSaveMessage("Saved and applied.");
+      reportSaveSuccess("Saved and applied.");
       setRightPanelView(null);
     } catch (error: unknown) {
-      setSaveError(true);
-      setSaveMessage(error instanceof Error ? error.message : "Could not apply this preset.");
+      reportSaveError(error, "Could not apply this preset.");
     }
   };
 
@@ -129,49 +121,20 @@ export function SystemPresetEditor() {
    */
   const handleSave = () => {
     if (!localState?.id || isMutating) return;
-    const nameError = validatePresetName(localState.name ?? "");
-    if (nameError) {
-      setSaveError(true);
-      setSaveMessage(nameError);
+    const validated = validateAndAllocateName(localState.name, localState.id);
+    if (!validated.ok) {
+      reportSaveError(new Error(validated.error), validated.error);
       return;
     }
-    const name = allocateUniqueName(
-      localState.name?.trim() ?? "",
-      (presets ?? []).filter((preset) => preset.id !== localState.id).map((preset) => preset.name),
-    );
-    const next = { ...localState, name };
-    setLocalState(next);
-    pendingSavedJson.current = JSON.stringify(next);
+    const next = { ...localState, name: validated.name };
+    recordPendingSave(next);
     updateMut.mutate(
       { id: localState.id, updates: next },
       {
-        onSuccess: () => {
-          setSaveError(false);
-          setSaveMessage("Saved.");
-        },
-        onError: (error: unknown) => {
-          setSaveError(true);
-          setSaveMessage(error instanceof Error ? error.message : "Save failed.");
-        },
+        onSuccess: () => reportSaveSuccess("Saved."),
+        onError: (error: unknown) => reportSaveError(error, "Save failed."),
       },
     );
-  };
-
-  /**
-   * Leaves the current system preset after confirming when the draft is dirty.
-   *
-   * @param nextId - Preset id to open. An empty string selects none.
-   * @param close - Close the editor instead of switching presets.
-   * @returns No return value.
-   */
-  const requestPresetChange = (nextId: string, close = false) => {
-    if (!confirmDiscardUnsaved(isDirty)) return;
-    setSaveMessage(null);
-    if (close) {
-      setRightPanelView("settings");
-      return;
-    }
-    setRightPanelView("systemPreset", nextId);
   };
 
   /**
@@ -193,14 +156,10 @@ export function SystemPresetEditor() {
     };
     createMut.mutate(newPreset, {
       onSuccess: () => {
-        setSaveError(false);
-        setSaveMessage(null);
+        reportSaveSuccess(null);
         setRightPanelView("systemPreset", newPreset.id);
       },
-      onError: (error: unknown) => {
-        setSaveError(true);
-        setSaveMessage(error instanceof Error ? error.message : "Duplicate failed.");
-      },
+      onError: (error: unknown) => reportSaveError(error, "Duplicate failed."),
     });
   };
 
@@ -223,23 +182,23 @@ export function SystemPresetEditor() {
     };
     createMut.mutate(newPreset, {
       onSuccess: () => {
-        setSaveError(false);
-        setSaveMessage(null);
+        reportSaveSuccess(null);
         setRightPanelView("systemPreset", newPreset.id);
       },
-      onError: (error: unknown) => {
-        setSaveError(true);
-        setSaveMessage(error instanceof Error ? error.message : "Create failed.");
-      },
+      onError: (error: unknown) => reportSaveError(error, "Create failed."),
     });
   };
 
-  const systemLabels = presetMenuLabels(
-    (presets ?? []).map((preset) => ({
-      id: preset.id,
-      name: preset.name,
-      isDefault: false,
-    })),
+  const systemLabels = useMemo(
+    () =>
+      presetMenuLabels(
+        (presets ?? []).map((preset) => ({
+          id: preset.id,
+          name: preset.name,
+          isDefault: false,
+        })),
+      ),
+    [presets],
   );
 
   /**
@@ -253,70 +212,32 @@ export function SystemPresetEditor() {
     const nextId = presets?.find((p) => p.id !== localState.id)?.id ?? "";
     deleteMut.mutate(localState.id, {
       onSuccess: () => {
-        setSaveError(false);
-        setSaveMessage("Deleted.");
+        reportSaveSuccess("Deleted.");
         setRightPanelView("systemPreset", nextId);
       },
-      onError: (error: unknown) => {
-        setSaveError(true);
-        setSaveMessage(error instanceof Error ? error.message : "Delete failed.");
-      },
+      onError: (error: unknown) => reportSaveError(error, "Delete failed."),
     });
   };
 
   return (
     <div className="flex flex-col h-full bg-[var(--color-surface)] border-l border-[var(--color-border)] w-96 shadow-xl overflow-hidden shrink-0">
-      <div className="flex items-center justify-between p-4 border-b border-[var(--color-border)] bg-[var(--color-surface-elevated)] gap-2">
-        <div className="flex flex-col flex-1 min-w-0">
-          <h2 className="font-semibold text-lg flex items-center gap-2 truncate">System Preset</h2>
-          <select
-            value={explicitNone ? "" : activePreset?.id || ""}
-            onChange={(e) => requestPresetChange(e.target.value)}
-            className="text-xs bg-transparent border-none text-[var(--color-text-muted)] outline-none focus:text-[var(--color-text-primary)] w-full truncate">
-            <option value="" className="bg-[var(--color-surface)]">
-              None
-            </option>
-            {presets?.map((p) => (
-              <option key={p.id} value={p.id} className="bg-[var(--color-surface)]">
-                {systemLabels.get(p.id) ?? p.name}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="flex gap-1">
-          <button
-            type="button"
-            onClick={handleNew}
-            disabled={isMutating}
-            className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors disabled:opacity-50"
-            title="Create New">
-            <Plus size={16} />
-          </button>
-          <button
-            type="button"
-            onClick={handleDuplicate}
-            disabled={!localState || isMutating}
-            className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors disabled:opacity-50"
-            title="Duplicate">
-            <Copy size={16} />
-          </button>
-          <button
-            type="button"
-            onClick={handleDelete}
-            disabled={!localState || isMutating}
-            className="p-1 hover:bg-red-900/30 text-red-400 rounded-md transition-colors disabled:opacity-50"
-            title="Delete">
-            <Trash2 size={16} />
-          </button>
-          <button
-            type="button"
-            aria-label="Close system preset editor"
-            onClick={() => requestPresetChange("", true)}
-            className="p-1 hover:bg-[var(--color-surface-elevated)] rounded-md transition-colors">
-            <X size={18} />
-          </button>
-        </div>
-      </div>
+      <PresetEditorHeader
+        title="System Preset"
+        selectAriaLabel="System preset"
+        closeAriaLabel="Close system preset editor"
+        options={presets ?? []}
+        labels={systemLabels}
+        selectedId={explicitNone ? "" : activePreset?.id || ""}
+        includeNoneOption
+        hasSelection={Boolean(localState)}
+        isMutating={isMutating}
+        elevated
+        onSelectPreset={(nextId) => requestPresetChange(nextId)}
+        onNew={handleNew}
+        onDuplicate={handleDuplicate}
+        onDelete={handleDelete}
+        onClose={() => requestPresetChange("", true)}
+      />
 
       {!localState ? (
         <div className="flex-1 p-4 flex flex-col items-center justify-center gap-3 text-center text-sm text-[var(--color-text-muted)]">

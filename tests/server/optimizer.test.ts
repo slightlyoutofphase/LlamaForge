@@ -31,10 +31,11 @@ describe("optimizer", () => {
     attentionHeadCount: 32,
   });
 
-  it("suggests full offload for 8B model on 4090", () => {
+  it("suggests full offload (-1) with flashAttn on for 8B model on 4090", () => {
     const config = optimizeLoadConfig(mockHardware, mockMeta);
-    expect(config.gpuLayers).toBe(32);
-    expect(config.flashAttn).toBe("auto");
+    expect(config.gpuLayers).toBe(-1);
+    expect(config.kvCacheTypeV).toBe("q8_0");
+    expect(config.flashAttn).toBe("on");
     expect(config.contextSize).toBe(8192);
   });
 
@@ -115,11 +116,11 @@ describe("optimizer", () => {
     const gqaConfig = optimizeLoadConfig(mockHardware, gqaMeta);
     const regularConfig = optimizeLoadConfig(mockHardware, mockMeta);
 
-    // On a 4090 both configs saturate the model's native 8192 context window.
+    // On a 4090 both configs saturate the model's native 8192 context window and offload all layers.
     expect(gqaConfig.contextSize).toBe(8192);
-    expect(gqaConfig.gpuLayers).toBe(32);
+    expect(gqaConfig.gpuLayers).toBe(-1);
     expect(regularConfig.contextSize).toBe(8192);
-    expect(regularConfig.gpuLayers).toBe(32);
+    expect(regularConfig.gpuLayers).toBe(-1);
 
     // Leave enough KV-cache headroom that GQA and MHA land in different context brackets.
     // Full GPU offload selects q8_0 KV (~1.0625 bytes/elem): MHA ~272KB/token → 16384; GQA ~68KB/token → 32768.
@@ -183,14 +184,13 @@ describe("optimizer", () => {
     expect(wideConfig.contextSize ?? 0).toBeLessThan(standardConfig.contextSize ?? 0);
   });
 
-  it("correctly enables mlock when file size is strictly less than half of total RAM", () => {
+  it("keeps mlock disabled even when RAM exceeds model size to avoid Linux ulimit failures", () => {
     const cpuOnlyLowRam: HardwareInfo = {
       ...mockHardware,
       gpus: [],
       totalRamBytes: 8 * 1024 * 1024 * 1024,
     };
     const config = optimizeLoadConfig(cpuOnlyLowRam, mockMeta);
-    // 5GB file > 4GB half-ram -> mlock false
     expect(config.mlock).toBe(false);
 
     const cpuOnlyHighRam: HardwareInfo = {
@@ -199,7 +199,6 @@ describe("optimizer", () => {
       totalRamBytes: 32 * 1024 * 1024 * 1024,
     };
     const config2 = optimizeLoadConfig(cpuOnlyHighRam, mockMeta);
-    // 5GB file < 16GB half-ram -> mlock true
-    expect(config2.mlock).toBe(true);
+    expect(config2.mlock).toBe(false);
   });
 });

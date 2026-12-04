@@ -573,6 +573,150 @@ function disabledMathFunction(name: string): () => never {
   };
 }
 
+/**
+ * Returns the tensor shape of an operand, treating non-array/non-matrix values
+ * (numbers, BigNumbers, Complex, Units, Fractions) as 0-D scalars (`[]`).
+ *
+ * @param value - Operand passed to an arithmetic function.
+ * @returns Dimensions of the collection, or `[]` for scalar values.
+ */
+function operandShape(value: unknown): number[] {
+  if (math.isMatrix(value)) {
+    return value.size();
+  }
+  if (Array.isArray(value)) {
+    return nestedArrayShape(value);
+  }
+  return [];
+}
+
+/**
+ * Computes an upper-bound broadcasted shape for two elementwise operands.
+ *
+ * @param left - Shape of the first operand.
+ * @param right - Shape of the second operand.
+ * @returns Resulting broadcasted dimensions.
+ */
+function broadcastShape(left: readonly number[], right: readonly number[]): number[] {
+  const ndim = Math.max(left.length, right.length);
+  const out: number[] = [];
+  for (let i = 0; i < ndim; i++) {
+    const lDim = left[left.length - ndim + i] ?? 1;
+    const rDim = right[right.length - ndim + i] ?? 1;
+    out.push(Math.max(lDim, rDim));
+  }
+  return out;
+}
+
+/**
+ * Rejects elementwise broadcasting operations (`add`, `subtract`, `dotMultiply`,
+ * `dotDivide`, `dotPow`) whose broadcasted result would exceed the element cap.
+ *
+ * @param args - Operands passed to the elementwise mathjs function.
+ * @throws When the broadcasted output exceeds {@link MAX_RESULT_ELEMENTS}.
+ */
+function assertBroadcastAllowed(args: readonly unknown[]): void {
+  let shape: number[] = [];
+  for (const arg of args) {
+    shape = broadcastShape(shape, operandShape(arg));
+    if (shape.length > 0) {
+      assertElementCount(productOfDimensions(shape));
+    }
+  }
+}
+
+/**
+ * Computes the output shape of multiplying two tensors (`left * right`) in mathjs.
+ *
+ * @param left - Dimensions of the left operand.
+ * @param right - Dimensions of the right operand.
+ * @returns Output dimensions (or an upper-bound shape when ranks are unusual).
+ */
+function multiplyPairShape(left: readonly number[], right: readonly number[]): number[] {
+  if (left.length === 0) return [...right];
+  if (right.length === 0) return [...left];
+  if (left.length === 1 && right.length === 1) {
+    return [];
+  }
+  if (left.length === 2 && right.length === 2) {
+    return [left[0] ?? 0, right[1] ?? 0];
+  }
+  if (left.length === 2 && right.length === 1) {
+    return [left[0] ?? 0];
+  }
+  if (left.length === 1 && right.length === 2) {
+    return [right[1] ?? 0];
+  }
+  return broadcastShape(left, right);
+}
+
+/**
+ * Rejects `multiply` calls whose matrix product (such as outer product
+ * `ones(10000, 1) * ones(1, 10000)`) would exceed the element cap.
+ *
+ * @param args - Operands forwarded to mathjs `multiply`.
+ * @throws When any intermediate or final product exceeds {@link MAX_RESULT_ELEMENTS}.
+ */
+function assertMultiplyAllowed(args: readonly unknown[]): void {
+  if (args.length === 0) return;
+  let currentShape = operandShape(args[0]);
+  if (currentShape.length > 0) {
+    assertElementCount(productOfDimensions(currentShape));
+  }
+  for (let i = 1; i < args.length; i++) {
+    const nextShape = operandShape(args[i]);
+    if (nextShape.length > 0) {
+      assertElementCount(productOfDimensions(nextShape));
+    }
+    currentShape = multiplyPairShape(currentShape, nextShape);
+    if (currentShape.length > 0) {
+      assertElementCount(productOfDimensions(currentShape));
+    }
+  }
+}
+
+/**
+ * Rejects `divide` calls whose matrix division (`A * pinv(B)`) could produce
+ * a matrix larger than the element cap.
+ *
+ * @param args - Two operands forwarded to mathjs `divide`.
+ * @throws When the matrix division result would exceed {@link MAX_RESULT_ELEMENTS}.
+ */
+function assertDivideAllowed(args: readonly unknown[]): void {
+  const left = operandShape(args[0]);
+  const right = operandShape(args[1]);
+  if (left.length > 0) {
+    assertElementCount(productOfDimensions(left));
+  }
+  if (right.length > 0) {
+    assertElementCount(productOfDimensions(right));
+  }
+  if (left.length === 2 && right.length === 2) {
+    // A (m x k) / B (n x k) = A * pinv(B) (m x n)
+    assertElementCount(productOfDimensions([left[0] ?? 0, right[0] ?? 0]));
+  } else if (left.length > 0 && right.length > 0) {
+    assertElementCount(productOfDimensions(broadcastShape(left, right)));
+  }
+}
+
+/**
+ * Rejects `pow` calls that would allocate an oversized matrix or enormous bigint.
+ *
+ * @param args - Base and exponent forwarded to mathjs `pow`.
+ * @throws When the output shape or bigint size would exceed limits.
+ */
+function assertPowAllowed(args: readonly unknown[]): void {
+  assertBroadcastAllowed(args);
+  const base = args[0];
+  const exp = args[1];
+  if (typeof base === "bigint" && base !== 0n && base !== 1n && base !== -1n) {
+    const expNum = typeof exp === "bigint" ? Number(exp) : toFiniteNumber(exp);
+    if (expNum === null || !Number.isFinite(expNum) || expNum > MAX_FORMATTED_LENGTH) {
+      throw new Error(TEXT_LIMIT_MESSAGE);
+    }
+  }
+}
+
 const originalEvaluate = bindOriginal(math.evaluate);
 const originalRange = bindOriginal(math.range);
 const originalZeros = bindOriginal(math.zeros);
@@ -588,6 +732,14 @@ const originalSetCartesian = bindOriginal(math.setCartesian);
 const originalConcat = bindOriginal(math.concat);
 const originalSubset = bindOriginal(math.subset);
 const originalFlatten = bindOriginal(math.flatten);
+const originalMultiply = bindOriginal(math.multiply);
+const originalDivide = bindOriginal(math.divide);
+const originalAdd = bindOriginal(math.add);
+const originalSubtract = bindOriginal(math.subtract);
+const originalPow = bindOriginal(math.pow);
+const originalDotMultiply = bindOriginal(math.dotMultiply);
+const originalDotDivide = bindOriginal(math.dotDivide);
+const originalDotPow = bindOriginal(math.dotPow);
 
 math.import(
   {
@@ -659,6 +811,38 @@ math.import(
     flatten: (...args: unknown[]) => {
       assertFlattenAllowed(args);
       return applyOriginal(originalFlatten, args);
+    },
+    multiply: (...args: unknown[]) => {
+      assertMultiplyAllowed(args);
+      return applyOriginal(originalMultiply, args);
+    },
+    divide: (...args: unknown[]) => {
+      assertDivideAllowed(args);
+      return applyOriginal(originalDivide, args);
+    },
+    add: (...args: unknown[]) => {
+      assertBroadcastAllowed(args);
+      return applyOriginal(originalAdd, args);
+    },
+    subtract: (...args: unknown[]) => {
+      assertBroadcastAllowed(args);
+      return applyOriginal(originalSubtract, args);
+    },
+    pow: (...args: unknown[]) => {
+      assertPowAllowed(args);
+      return applyOriginal(originalPow, args);
+    },
+    dotMultiply: (...args: unknown[]) => {
+      assertBroadcastAllowed(args);
+      return applyOriginal(originalDotMultiply, args);
+    },
+    dotDivide: (...args: unknown[]) => {
+      assertBroadcastAllowed(args);
+      return applyOriginal(originalDotDivide, args);
+    },
+    dotPow: (...args: unknown[]) => {
+      assertBroadcastAllowed(args);
+      return applyOriginal(originalDotPow, args);
     },
   },
   { override: true },

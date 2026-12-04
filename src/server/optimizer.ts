@@ -93,7 +93,9 @@ export function optimizeLoadConfig(
 
   const gpuLayers = selected.gpuLayers;
   const bytesPerCtxToken = selected.bytesPerCtxToken;
-  suggested.gpuLayers = gpuLayers;
+  // When every transformer block fits in VRAM, use -1 ("all") so output.weight
+  // is also offloaded to GPU instead of remaining on CPU.
+  suggested.gpuLayers = blockCount > 0 && gpuLayers >= blockCount ? -1 : gpuLayers;
 
   const threadCount = Math.max(1, Math.min(Math.max(1, hardware.cpuThreads - 1), 8));
   suggested.threads = threadCount;
@@ -136,12 +138,15 @@ export function optimizeLoadConfig(
   suggested.batchSize = floored.batchSize;
   suggested.microBatchSize = floored.microBatchSize;
 
-  suggested.mlock =
-    metadata.fileSizeBytes > 0 && metadata.fileSizeBytes < hardware.totalRamBytes * 0.5;
+  // Never auto-enable mlock: Linux defaults to a 64 KB RLIMIT_MEMLOCK which
+  // causes llama-server startup to fail, and locking multi-GB weights risks desktop stalls.
+  suggested.mlock = false;
 
   if (useQuantizedKv) {
     suggested.kvCacheTypeK = "q8_0";
     suggested.kvCacheTypeV = "q8_0";
+    // Quantized V cache requires Flash Attention explicitly enabled in llama-server.
+    suggested.flashAttn = "on";
   } else {
     suggested.kvCacheTypeK = "f16";
     suggested.kvCacheTypeV = "f16";

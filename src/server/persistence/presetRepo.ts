@@ -690,19 +690,27 @@ export function getLoadPresetPreserveThinking(id: string): boolean {
  * Lists stored preset names without parsing their configuration payloads.
  *
  * @param table - Preset table whose names are required for uniqueness.
+ * @param excludeId - Optional row identifier to omit from the result.
  * @returns Names currently stored in that table.
  */
-function listPresetNames(table: "load_presets" | "inference_presets"): string[] {
-  const rows = getDb().query<{ name: string }, []>(`SELECT name FROM ${table}`).all();
+function listPresetNames(
+  table: "load_presets" | "inference_presets" | "system_presets",
+  excludeId?: string,
+): string[] {
+  const rows = excludeId
+    ? getDb()
+        .query<{ name: string }, [string]>(`SELECT name FROM ${table} WHERE id != ?`)
+        .all(excludeId)
+    : getDb().query<{ name: string }, []>(`SELECT name FROM ${table}`).all();
   return rows.map((row) => row.name);
 }
 
 /**
- * Retrieves all saved model load presets from the database.
+ * Synchronously loads all saved model load presets from SQLite.
  *
- * @returns A promise resolving to an array of {@link LoadPreset}.
+ * @returns Array of hydrated {@link LoadPreset} objects.
  */
-export async function getLoadPresets(): Promise<LoadPreset[]> {
+function getLoadPresetsSync(): LoadPreset[] {
   const rows = getDb()
     .query<
       {
@@ -746,11 +754,20 @@ export async function getLoadPresets(): Promise<LoadPreset[]> {
 }
 
 /**
- * Retrieves all saved inference presets from the database.
+ * Retrieves all saved model load presets from the database.
  *
- * @returns A promise resolving to an array of {@link InferencePreset}.
+ * @returns A promise resolving to an array of {@link LoadPreset}.
  */
-export async function getInferencePresets(): Promise<InferencePreset[]> {
+export async function getLoadPresets(): Promise<LoadPreset[]> {
+  return getLoadPresetsSync();
+}
+
+/**
+ * Synchronously loads all saved inference presets from SQLite.
+ *
+ * @returns Array of hydrated {@link InferencePreset} objects.
+ */
+function getInferencePresetsSync(): InferencePreset[] {
   const rows = getDb()
     .query<
       {
@@ -782,11 +799,20 @@ export async function getInferencePresets(): Promise<InferencePreset[]> {
 }
 
 /**
- * Retrieves all saved system prompt presets from the database.
+ * Retrieves all saved inference presets from the database.
  *
- * @returns A promise resolving to an array of {@link SystemPromptPreset}.
+ * @returns A promise resolving to an array of {@link InferencePreset}.
  */
-export async function getSystemPresets(): Promise<SystemPromptPreset[]> {
+export async function getInferencePresets(): Promise<InferencePreset[]> {
+  return getInferencePresetsSync();
+}
+
+/**
+ * Synchronously loads all saved system prompt presets from SQLite.
+ *
+ * @returns Array of {@link SystemPromptPreset} objects.
+ */
+function getSystemPresetsSync(): SystemPromptPreset[] {
   const rows = getDb()
     .query<
       { id: string; name: string; content: string; created_at: number; updated_at: number },
@@ -803,12 +829,21 @@ export async function getSystemPresets(): Promise<SystemPromptPreset[]> {
 }
 
 /**
- * Persists a new load preset to the database.
+ * Retrieves all saved system prompt presets from the database.
  *
- * @param preset - Load preset to persist.
- * @returns A promise that resolves once the preset row has been inserted.
+ * @returns A promise resolving to an array of {@link SystemPromptPreset}.
  */
-export async function createLoadPreset(preset: LoadPreset): Promise<void> {
+export async function getSystemPresets(): Promise<SystemPromptPreset[]> {
+  return getSystemPresetsSync();
+}
+
+/**
+ * Inserts a load preset within the caller's active transaction.
+ *
+ * @param preset - Load preset to insert.
+ * @returns No return value.
+ */
+function insertLoadPresetInTransaction(preset: LoadPreset): void {
   const db = getDb();
   let {
     id,
@@ -835,32 +870,45 @@ export async function createLoadPreset(preset: LoadPreset): Promise<void> {
     ...(preserveThinking !== undefined ? { preserveThinking } : {}),
     ...(thinkingTagOverride !== undefined ? { thinkingTagOverride } : {}),
   });
-  const insertLoad = db.transaction(() => {
-    if (isDefault) {
-      db.prepare("UPDATE load_presets SET is_default = 0, updated_at = ? WHERE is_default = 1").run(
-        updatedAt,
-      );
-    }
-    db.prepare(
-      `INSERT INTO load_presets (id, name, model_path, is_default, is_readonly, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      id,
-      name,
-      storedModelPath,
-      isDefault ? 1 : 0,
-      isReadonly ? 1 : 0,
-      configJson,
-      createdAt,
+  if (isDefault) {
+    db.prepare("UPDATE load_presets SET is_default = 0, updated_at = ? WHERE is_default = 1").run(
       updatedAt,
     );
-  });
-  insertLoad();
+  }
+  db.prepare(
+    `INSERT INTO load_presets (id, name, model_path, is_default, is_readonly, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    name,
+    storedModelPath,
+    isDefault ? 1 : 0,
+    isReadonly ? 1 : 0,
+    configJson,
+    createdAt,
+    updatedAt,
+  );
+}
+
+/**
+ * Persists a new load preset to the database.
+ *
+ * @param preset - Load preset to persist.
+ * @returns A promise that resolves once the preset row has been inserted.
+ */
+export async function createLoadPreset(preset: LoadPreset): Promise<void> {
+  const db = getDb();
+  db.transaction(() => {
+    insertLoadPresetInTransaction(preset);
+  })();
 }
 
 export type PresetMutationResult = "updated" | "deleted" | "not_found" | "protected";
 
 /**
  * Updates an existing load preset in the database.
+ *
+ * Validates the merged configuration whenever `updates.config` is supplied so
+ * cross-field invariants such as `specDraftNMin <= specDraftNMax` hold across edits.
  *
  * @param id - Identifier of the preset to update.
  * @param updates - Partial load preset fields to merge into the existing row. `chatTemplateOverride: null` clears the saved Jinja override.
@@ -871,74 +919,79 @@ export async function updateLoadPreset(
   updates: LoadPresetUpdate,
 ): Promise<Exclude<PresetMutationResult, "deleted">> {
   const db = getDb();
-  const existing = db
-    .query<
-      { config_json: string; name: string; model_path: string | null; is_readonly: number },
-      [string]
-    >("SELECT config_json, name, model_path, is_readonly FROM load_presets WHERE id = ?")
-    .get(id);
-  if (!existing) return "not_found";
-  if (existing.is_readonly) return "protected";
-  const currentConfig = parseLoadPresetPayload(existing.config_json);
-  const overrideProvided = Object.hasOwn(updates, "chatTemplateOverride");
-  const nextOverride =
-    !overrideProvided || updates.chatTemplateOverride === undefined
-      ? currentConfig.chatTemplateOverride
-      : updates.chatTemplateOverride === null
-        ? undefined
-        : updates.chatTemplateOverride;
+  return db.transaction((): Exclude<PresetMutationResult, "deleted"> => {
+    const existing = db
+      .query<
+        { config_json: string; name: string; model_path: string | null; is_readonly: number },
+        [string]
+      >("SELECT config_json, name, model_path, is_readonly FROM load_presets WHERE id = ?")
+      .get(id);
+    if (!existing) return "not_found";
+    if (existing.is_readonly) return "protected";
+    const currentConfig = parseLoadPresetPayload(existing.config_json);
+    const overrideProvided = Object.hasOwn(updates, "chatTemplateOverride");
+    const nextOverride =
+      !overrideProvided || updates.chatTemplateOverride === undefined
+        ? currentConfig.chatTemplateOverride
+        : updates.chatTemplateOverride === null
+          ? undefined
+          : updates.chatTemplateOverride;
 
-  const thinkingOverrideProvided = Object.hasOwn(updates, "thinkingTagOverride");
-  let nextThinkingTagOverride = currentConfig.thinkingTagOverride;
-  if (thinkingOverrideProvided && updates.thinkingTagOverride !== undefined) {
-    if (updates.thinkingTagOverride === null) {
-      nextThinkingTagOverride = undefined;
-    } else if (isThinkingTagOverride(updates.thinkingTagOverride)) {
-      nextThinkingTagOverride = updates.thinkingTagOverride;
-    } else {
-      throw new PresetValidationError(
-        'Load preset field "thinkingTagOverride" must be a valid { openTag, closeTag } object or null.',
-      );
+    const thinkingOverrideProvided = Object.hasOwn(updates, "thinkingTagOverride");
+    let nextThinkingTagOverride = currentConfig.thinkingTagOverride;
+    if (thinkingOverrideProvided && updates.thinkingTagOverride !== undefined) {
+      if (updates.thinkingTagOverride === null) {
+        nextThinkingTagOverride = undefined;
+      } else if (isThinkingTagOverride(updates.thinkingTagOverride)) {
+        nextThinkingTagOverride = updates.thinkingTagOverride;
+      } else {
+        throw new PresetValidationError(
+          'Load preset field "thinkingTagOverride" must be a valid { openTag, closeTag } object or null.',
+        );
+      }
     }
-  }
 
-  const newModelPath = updates.modelPath ?? updates.config?.modelPath ?? existing.model_path ?? "";
-  const mergedConfig: ModelLoadConfig = {
-    ...currentConfig.config,
-    ...(updates.config ?? {}),
-    modelPath: newModelPath,
-  };
+    const newModelPath =
+      updates.modelPath ?? updates.config?.modelPath ?? existing.model_path ?? "";
+    const mergedConfig: ModelLoadConfig = {
+      ...currentConfig.config,
+      ...(updates.config ?? {}),
+      modelPath: newModelPath,
+    };
 
-  const newConfigJson = serializeLoadPresetPayload({
-    config: mergedConfig,
-    ...(nextOverride !== undefined ? { chatTemplateOverride: nextOverride } : {}),
-    ...((updates.preserveThinking !== undefined
-      ? updates.preserveThinking
-      : currentConfig.preserveThinking) !== undefined
-      ? {
-          preserveThinking:
-            updates.preserveThinking !== undefined
-              ? updates.preserveThinking
-              : currentConfig.preserveThinking,
-        }
-      : {}),
-    ...(nextThinkingTagOverride !== undefined
-      ? { thinkingTagOverride: nextThinkingTagOverride }
-      : {}),
-  });
+    if (updates.config !== undefined) {
+      assertWritableLoadPresetConfig(mergedConfig);
+    }
 
-  const takenLoadNames = (await getLoadPresets())
-    .filter((preset) => preset.id !== id)
-    .map((preset) => preset.name);
-  const newName = resolveStoredPresetName(
-    updates.name ?? existing.name,
-    existing.name,
-    takenLoadNames,
-  );
-  db.prepare(
-    "UPDATE load_presets SET name = ?, model_path = ?, config_json = ?, updated_at = ? WHERE id = ?",
-  ).run(newName, newModelPath, newConfigJson, Date.now(), id);
-  return "updated";
+    const newConfigJson = serializeLoadPresetPayload({
+      config: mergedConfig,
+      ...(nextOverride !== undefined ? { chatTemplateOverride: nextOverride } : {}),
+      ...((updates.preserveThinking !== undefined
+        ? updates.preserveThinking
+        : currentConfig.preserveThinking) !== undefined
+        ? {
+            preserveThinking:
+              updates.preserveThinking !== undefined
+                ? updates.preserveThinking
+                : currentConfig.preserveThinking,
+          }
+        : {}),
+      ...(nextThinkingTagOverride !== undefined
+        ? { thinkingTagOverride: nextThinkingTagOverride }
+        : {}),
+    });
+
+    const takenLoadNames = listPresetNames("load_presets", id);
+    const newName = resolveStoredPresetName(
+      updates.name ?? existing.name,
+      existing.name,
+      takenLoadNames,
+    );
+    db.prepare(
+      "UPDATE load_presets SET name = ?, model_path = ?, config_json = ?, updated_at = ? WHERE id = ?",
+    ).run(newName, newModelPath, newConfigJson, Date.now(), id);
+    return "updated";
+  })();
 }
 
 /**
@@ -949,22 +1002,24 @@ export async function updateLoadPreset(
  */
 export async function deleteLoadPreset(id: string): Promise<PresetMutationResult> {
   const db = getDb();
-  const existing = db
-    .query<{ is_readonly: number }, [string]>("SELECT is_readonly FROM load_presets WHERE id = ?")
-    .get(id);
-  if (!existing) return "not_found";
-  if (existing.is_readonly) return "protected";
-  db.prepare("DELETE FROM load_presets WHERE id = ?").run(id);
-  return "deleted";
+  return db.transaction((): PresetMutationResult => {
+    const existing = db
+      .query<{ is_readonly: number }, [string]>("SELECT is_readonly FROM load_presets WHERE id = ?")
+      .get(id);
+    if (!existing) return "not_found";
+    if (existing.is_readonly) return "protected";
+    db.prepare("DELETE FROM load_presets WHERE id = ?").run(id);
+    return "deleted";
+  })();
 }
 
 /**
- * Persists a new inference preset to the database.
+ * Inserts an inference preset within the caller's active transaction.
  *
- * @param preset - Inference preset to persist.
- * @returns A promise that resolves once the preset row has been inserted.
+ * @param preset - Inference preset to insert.
+ * @returns No return value.
  */
-export async function createInferencePreset(preset: InferencePreset): Promise<void> {
+function insertInferencePresetInTransaction(preset: InferencePreset): void {
   const db = getDb();
   let { id, name, sourceModelPath, isDefault, createdAt, updatedAt, ...config } = preset;
 
@@ -978,17 +1033,27 @@ export async function createInferencePreset(preset: InferencePreset): Promise<vo
   }
 
   const configJson = JSON.stringify(config);
-  const insertInference = db.transaction(() => {
-    if (isDefault) {
-      db.prepare(
-        "UPDATE inference_presets SET is_default = 0, updated_at = ? WHERE is_default = 1",
-      ).run(updatedAt);
-    }
+  if (isDefault) {
     db.prepare(
-      `INSERT INTO inference_presets (id, name, source_model_path, is_default, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(id, name, sourceModelPath || null, isDefault ? 1 : 0, configJson, createdAt, updatedAt);
-  });
-  insertInference();
+      "UPDATE inference_presets SET is_default = 0, updated_at = ? WHERE is_default = 1",
+    ).run(updatedAt);
+  }
+  db.prepare(
+    `INSERT INTO inference_presets (id, name, source_model_path, is_default, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(id, name, sourceModelPath || null, isDefault ? 1 : 0, configJson, createdAt, updatedAt);
+}
+
+/**
+ * Persists a new inference preset to the database.
+ *
+ * @param preset - Inference preset to persist.
+ * @returns A promise that resolves once the preset row has been inserted.
+ */
+export async function createInferencePreset(preset: InferencePreset): Promise<void> {
+  const db = getDb();
+  db.transaction(() => {
+    insertInferencePresetInTransaction(preset);
+  })();
 }
 
 /**
@@ -1003,47 +1068,47 @@ export async function updateInferencePreset(
   updates: Partial<InferencePreset>,
 ): Promise<Exclude<PresetMutationResult, "deleted" | "protected">> {
   const db = getDb();
-  const existingRow = db
-    .query<{ config_json: string; name: string }, [string]>(
-      "SELECT config_json, name FROM inference_presets WHERE id = ?",
-    )
-    .get(id);
-  if (!existingRow) return "not_found";
+  return db.transaction((): Exclude<PresetMutationResult, "deleted" | "protected"> => {
+    const existingRow = db
+      .query<{ config_json: string; name: string }, [string]>(
+        "SELECT config_json, name FROM inference_presets WHERE id = ?",
+      )
+      .get(id);
+    if (!existingRow) return "not_found";
 
-  const currentConfig = safeParse<Record<string, unknown>>(existingRow.config_json, {});
-  const {
-    name,
-    sourceModelPath,
-    isDefault,
-    createdAt,
-    updatedAt,
-    id: _id,
-    ...configUpdates
-  } = updates;
+    const currentConfig = safeParse<Record<string, unknown>>(existingRow.config_json, {});
+    const {
+      name,
+      sourceModelPath,
+      isDefault,
+      createdAt,
+      updatedAt,
+      id: _id,
+      ...configUpdates
+    } = updates;
 
-  const newConfig = { ...currentConfig, ...configUpdates };
+    const newConfig = { ...currentConfig, ...configUpdates };
 
-  if (
-    newConfig.structuredOutput &&
-    typeof newConfig.structuredOutput === "object" &&
-    newConfig.structuredOutput !== null
-  ) {
-    newConfig.structuredOutput = { ...newConfig.structuredOutput, grammar: undefined };
-  }
+    if (
+      newConfig.structuredOutput &&
+      typeof newConfig.structuredOutput === "object" &&
+      newConfig.structuredOutput !== null
+    ) {
+      newConfig.structuredOutput = { ...newConfig.structuredOutput, grammar: undefined };
+    }
 
-  const takenInferenceNames = (await getInferencePresets())
-    .filter((preset) => preset.id !== id)
-    .map((preset) => preset.name);
-  const newName = resolveStoredPresetName(
-    name ?? existingRow.name,
-    existingRow.name,
-    takenInferenceNames,
-  );
+    const takenInferenceNames = listPresetNames("inference_presets", id);
+    const newName = resolveStoredPresetName(
+      name ?? existingRow.name,
+      existingRow.name,
+      takenInferenceNames,
+    );
 
-  db.prepare(
-    "UPDATE inference_presets SET name = ?, config_json = ?, updated_at = ? WHERE id = ?",
-  ).run(newName, JSON.stringify(newConfig), Date.now(), id);
-  return "updated";
+    db.prepare(
+      "UPDATE inference_presets SET name = ?, config_json = ?, updated_at = ? WHERE id = ?",
+    ).run(newName, JSON.stringify(newConfig), Date.now(), id);
+    return "updated";
+  })();
 }
 
 /**
@@ -1054,15 +1119,17 @@ export async function updateInferencePreset(
  */
 export async function deleteInferencePreset(id: string): Promise<PresetMutationResult> {
   const db = getDb();
-  const existing = db
-    .query<{ is_default: number }, [string]>(
-      "SELECT is_default FROM inference_presets WHERE id = ?",
-    )
-    .get(id);
-  if (!existing) return "not_found";
-  if (existing.is_default) return "protected";
-  db.prepare("DELETE FROM inference_presets WHERE id = ?").run(id);
-  return "deleted";
+  return db.transaction((): PresetMutationResult => {
+    const existing = db
+      .query<{ is_default: number }, [string]>(
+        "SELECT is_default FROM inference_presets WHERE id = ?",
+      )
+      .get(id);
+    if (!existing) return "not_found";
+    if (existing.is_default) return "protected";
+    db.prepare("DELETE FROM inference_presets WHERE id = ?").run(id);
+    return "deleted";
+  })();
 }
 
 /**
@@ -1073,18 +1140,17 @@ export async function deleteInferencePreset(id: string): Promise<PresetMutationR
  */
 export async function createSystemPreset(preset: SystemPromptPreset): Promise<void> {
   const db = getDb();
-  let { id, name, content, createdAt, updatedAt } = preset;
-  if (!id) id = Bun.randomUUIDv7();
-  if (!createdAt) createdAt = Date.now();
-  if (!updatedAt) updatedAt = createdAt;
-  name = allocateUniqueName(
-    name,
-    (await getSystemPresets()).map((preset) => preset.name),
-  );
+  db.transaction(() => {
+    let { id, name, content, createdAt, updatedAt } = preset;
+    if (!id) id = Bun.randomUUIDv7();
+    if (!createdAt) createdAt = Date.now();
+    if (!updatedAt) updatedAt = createdAt;
+    name = allocateUniqueName(name, listPresetNames("system_presets"));
 
-  db.prepare(
-    `INSERT INTO system_presets (id, name, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
-  ).run(id, name, content, createdAt, updatedAt);
+    db.prepare(
+      `INSERT INTO system_presets (id, name, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+    ).run(id, name, content, createdAt, updatedAt);
+  })();
 }
 
 /**
@@ -1099,31 +1165,33 @@ export async function updateSystemPreset(
   updates: Partial<SystemPromptPreset>,
 ): Promise<Exclude<PresetMutationResult, "deleted" | "protected">> {
   const db = getDb();
-  const existing = db
-    .query<{ id: string }, [string]>("SELECT id FROM system_presets WHERE id = ?")
-    .get(id);
-  if (!existing) return "not_found";
-  const setStmts: string[] = [];
-  const args: (string | number)[] = [];
-  if (updates.name !== undefined) {
-    const all = await getSystemPresets();
-    const stored = all.find((preset) => preset.id === id)?.name ?? updates.name;
-    const taken = all.filter((preset) => preset.id !== id).map((preset) => preset.name);
-    setStmts.push("name = ?");
-    args.push(resolveStoredPresetName(updates.name, stored, taken));
-  }
-  if (updates.content !== undefined) {
-    setStmts.push("content = ?");
-    args.push(updates.content);
-  }
-  if (setStmts.length === 0) return "updated";
+  return db.transaction((): Exclude<PresetMutationResult, "deleted" | "protected"> => {
+    const existing = db
+      .query<{ id: string; name: string }, [string]>(
+        "SELECT id, name FROM system_presets WHERE id = ?",
+      )
+      .get(id);
+    if (!existing) return "not_found";
+    const setStmts: string[] = [];
+    const args: (string | number)[] = [];
+    if (updates.name !== undefined) {
+      const taken = listPresetNames("system_presets", id);
+      setStmts.push("name = ?");
+      args.push(resolveStoredPresetName(updates.name, existing.name, taken));
+    }
+    if (updates.content !== undefined) {
+      setStmts.push("content = ?");
+      args.push(updates.content);
+    }
+    if (setStmts.length === 0) return "updated";
 
-  setStmts.push("updated_at = ?");
-  args.push(Date.now());
-  args.push(id);
+    setStmts.push("updated_at = ?");
+    args.push(Date.now());
+    args.push(id);
 
-  db.prepare(`UPDATE system_presets SET ${setStmts.join(", ")} WHERE id = ?`).run(...args);
-  return "updated";
+    db.prepare(`UPDATE system_presets SET ${setStmts.join(", ")} WHERE id = ?`).run(...args);
+    return "updated";
+  })();
 }
 
 /**
@@ -1134,12 +1202,14 @@ export async function updateSystemPreset(
  */
 export async function deleteSystemPreset(id: string): Promise<PresetMutationResult> {
   const db = getDb();
-  const existing = db
-    .query<{ id: string }, [string]>("SELECT id FROM system_presets WHERE id = ?")
-    .get(id);
-  if (!existing) return "not_found";
-  db.prepare("DELETE FROM system_presets WHERE id = ?").run(id);
-  return "deleted";
+  return db.transaction((): PresetMutationResult => {
+    const existing = db
+      .query<{ id: string }, [string]>("SELECT id FROM system_presets WHERE id = ?")
+      .get(id);
+    if (!existing) return "not_found";
+    db.prepare("DELETE FROM system_presets WHERE id = ?").run(id);
+    return "deleted";
+  })();
 }
 
 /**
@@ -1212,13 +1282,13 @@ function persistPresetRenames(
  * Leaves a single marked default in one preset list.
  *
  * @param kind - Which preset table to repair.
- * @returns A promise that resolves once extra default flags are cleared.
+ * @returns No return value.
  */
-async function collapseDuplicateDefaults(kind: "load" | "inference"): Promise<void> {
+function collapseDuplicateDefaultsSync(kind: "load" | "inference"): void {
   const db = getDb();
   const now = Date.now();
   if (kind === "load") {
-    const presets = await getLoadPresets();
+    const presets = getLoadPresetsSync();
     const keeper = preferredDefaultId(
       presets.map((preset) => ({
         id: preset.id,
@@ -1240,7 +1310,7 @@ async function collapseDuplicateDefaults(kind: "load" | "inference"): Promise<vo
     return;
   }
 
-  const presets = await getInferencePresets();
+  const presets = getInferencePresetsSync();
   const keeper = preferredDefaultId(
     presets.map((preset) => ({
       id: preset.id,
@@ -1278,10 +1348,10 @@ function presetBoundToPath(
  * Rewrites preset names so each list is unique and old generated titles are gone.
  *
  * @param models - Models from the current scan. Draft companions do not affect titles.
- * @returns A promise that resolves once stored names have been repaired.
+ * @returns No return value.
  */
-async function repairPresetNames(models: import("../../shared/types").ModelEntry[]): Promise<void> {
-  const loadPresets = await getLoadPresets();
+function repairPresetNamesSync(models: import("../../shared/types").ModelEntry[]): void {
+  const loadPresets = getLoadPresetsSync();
   persistPresetRenames(
     "load_presets",
     loadPresets,
@@ -1297,7 +1367,7 @@ async function repairPresetNames(models: import("../../shared/types").ModelEntry
     ),
   );
 
-  const inferencePresets = await getInferencePresets();
+  const inferencePresets = getInferencePresetsSync();
   persistPresetRenames(
     "inference_presets",
     inferencePresets,
@@ -1313,7 +1383,7 @@ async function repairPresetNames(models: import("../../shared/types").ModelEntry
     ),
   );
 
-  const systemPresets = await getSystemPresets();
+  const systemPresets = getSystemPresetsSync();
   persistPresetRenames(
     "system_presets",
     systemPresets,
@@ -1333,11 +1403,8 @@ async function repairPresetNames(models: import("../../shared/types").ModelEntry
  * Ensures each discovered model has a load preset and an inference preset,
  * and that every name in each preset list is unique.
  *
- * A folder with one GGUF keeps that folder title. Each extra quant in the
- * same folder is named with its own file name, so both show up as different
- * load choices. Hand-written names are kept. Old
- * `Default (from GGUF) for ...` titles are rewritten. Only one preset in each
- * list stays marked as the default.
+ * Runs atomically in a single SQLite transaction so concurrent scans or early UI
+ * requests cannot observe partially seeded or duplicated presets.
  *
  * @param models - Models discovered during the current model scan.
  * @returns A promise that resolves once missing presets exist and names are unique.
@@ -1345,90 +1412,93 @@ async function repairPresetNames(models: import("../../shared/types").ModelEntry
 export async function ensureModelDefaultPresets(
   models: import("../../shared/types").ModelEntry[],
 ): Promise<void> {
-  await repairPresetNames(models);
-  await collapseDuplicateDefaults("load");
-  await collapseDuplicateDefaults("inference");
+  const db = getDb();
+  db.transaction(() => {
+    repairPresetNamesSync(models);
+    collapseDuplicateDefaultsSync("load");
+    collapseDuplicateDefaultsSync("inference");
 
-  const catalog = models.filter((model) => !model.metadata?.isDraftModel);
-  const loadPresets = await getLoadPresets();
-  const infPresets = await getInferencePresets();
-  let hasDefaultLoad = loadPresets.some((preset) => preset.isDefault);
-  let hasDefaultInf = infPresets.some((preset) => preset.isDefault);
+    const catalog = models.filter((model) => !model.metadata?.isDraftModel);
+    const loadPresets = getLoadPresetsSync();
+    const infPresets = getInferencePresetsSync();
+    let hasDefaultLoad = loadPresets.some((preset) => preset.isDefault);
+    let hasDefaultInf = infPresets.some((preset) => preset.isDefault);
 
-  for (const m of models) {
-    if (!m.metadata || m.metadata.isDraftModel) continue;
+    for (const m of models) {
+      if (!m.metadata || m.metadata.isDraftModel) continue;
 
-    if (
-      !presetBoundToPath(
-        loadPresets.map((preset) => preset.modelPath),
-        m.primaryPath,
-      )
-    ) {
-      const baseConfig = createDefaultLoadConfig(m.primaryPath);
-      const newLoadPreset: LoadPreset = {
-        id: Bun.randomUUIDv7(),
-        name: allocateUniqueName(
-          autoPresetName(m, catalog),
-          loadPresets.map((preset) => preset.name),
-        ),
-        modelPath: m.primaryPath,
-        isDefault: !hasDefaultLoad,
-        isReadonly: false,
-        chatTemplateOverride: m.metadata.chatTemplate ?? undefined,
-        preserveThinking:
-          analyzeTemplateCapabilities(m.metadata.chatTemplate ?? "")?.preserveThinkingDefault ??
-          false,
-        thinkingTagOverride: detectThinkingConfig(m.metadata.architecture),
-        config: {
-          ...baseConfig,
-          mmProjPath: m.mmProjPath,
-          contextSize: seededLoadContextSize(m.metadata.contextLength),
-          ...applyImageTokenBatchFloor(
-            baseConfig.batchSize,
-            baseConfig.microBatchSize,
-            baseConfig.imageMaxTokens,
-            m.metadata.architecture,
+      if (
+        !presetBoundToPath(
+          loadPresets.map((preset) => preset.modelPath),
+          m.primaryPath,
+        )
+      ) {
+        const baseConfig = createDefaultLoadConfig(m.primaryPath);
+        const newLoadPreset: LoadPreset = {
+          id: Bun.randomUUIDv7(),
+          name: allocateUniqueName(
+            autoPresetName(m, catalog),
+            loadPresets.map((preset) => preset.name),
           ),
-        },
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-      await createLoadPreset(newLoadPreset);
-      loadPresets.push(newLoadPreset);
-      if (newLoadPreset.isDefault) hasDefaultLoad = true;
-    }
+          modelPath: m.primaryPath,
+          isDefault: !hasDefaultLoad,
+          isReadonly: false,
+          chatTemplateOverride: m.metadata.chatTemplate ?? undefined,
+          preserveThinking:
+            analyzeTemplateCapabilities(m.metadata.chatTemplate ?? "")?.preserveThinkingDefault ??
+            false,
+          thinkingTagOverride: detectThinkingConfig(m.metadata.architecture),
+          config: {
+            ...baseConfig,
+            mmProjPath: m.mmProjPath,
+            contextSize: seededLoadContextSize(m.metadata.contextLength),
+            ...applyImageTokenBatchFloor(
+              baseConfig.batchSize,
+              baseConfig.microBatchSize,
+              baseConfig.imageMaxTokens,
+              m.metadata.architecture,
+            ),
+          },
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        insertLoadPresetInTransaction(newLoadPreset);
+        loadPresets.push(newLoadPreset);
+        if (newLoadPreset.isDefault) hasDefaultLoad = true;
+      }
 
-    if (
-      !presetBoundToPath(
-        infPresets.map((preset) => preset.sourceModelPath),
-        m.primaryPath,
-      )
-    ) {
-      const hasCoreSamplingParams =
-        m.metadata.defaultTemperature !== undefined &&
-        m.metadata.defaultTopK !== undefined &&
-        m.metadata.defaultTopP !== undefined;
+      if (
+        !presetBoundToPath(
+          infPresets.map((preset) => preset.sourceModelPath),
+          m.primaryPath,
+        )
+      ) {
+        const hasCoreSamplingParams =
+          m.metadata.defaultTemperature !== undefined &&
+          m.metadata.defaultTopK !== undefined &&
+          m.metadata.defaultTopP !== undefined;
 
-      const newInfPreset: import("../../shared/types").InferencePreset = {
-        id: Bun.randomUUIDv7(),
-        name: allocateUniqueName(
-          autoPresetName(m, catalog),
-          infPresets.map((preset) => preset.name),
-        ),
-        sourceModelPath: m.primaryPath,
-        isDefault: !hasDefaultInf,
-        ...createDefaultInferenceSampling(),
-        temperature: m.metadata.defaultTemperature ?? 0.8,
-        topK: m.metadata.defaultTopK ?? 40,
-        topP: m.metadata.defaultTopP ?? 0.95,
-        minP: m.metadata.defaultMinP ?? (hasCoreSamplingParams ? 0 : 0.05),
-        repeatPenalty: m.metadata.defaultRepeatPenalty ?? (hasCoreSamplingParams ? 1.0 : 1.1),
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-      await createInferencePreset(newInfPreset);
-      infPresets.push(newInfPreset);
-      if (newInfPreset.isDefault) hasDefaultInf = true;
+        const newInfPreset: import("../../shared/types").InferencePreset = {
+          id: Bun.randomUUIDv7(),
+          name: allocateUniqueName(
+            autoPresetName(m, catalog),
+            infPresets.map((preset) => preset.name),
+          ),
+          sourceModelPath: m.primaryPath,
+          isDefault: !hasDefaultInf,
+          ...createDefaultInferenceSampling(),
+          temperature: m.metadata.defaultTemperature ?? 0.8,
+          topK: m.metadata.defaultTopK ?? 40,
+          topP: m.metadata.defaultTopP ?? 0.95,
+          minP: m.metadata.defaultMinP ?? (hasCoreSamplingParams ? 0 : 0.05),
+          repeatPenalty: m.metadata.defaultRepeatPenalty ?? (hasCoreSamplingParams ? 1.0 : 1.1),
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        insertInferencePresetInTransaction(newInfPreset);
+        infPresets.push(newInfPreset);
+        if (newInfPreset.isDefault) hasDefaultInf = true;
+      }
     }
-  }
+  })();
 }

@@ -201,4 +201,28 @@ describe("mediaBudget", () => {
     expect(tokens).toBeGreaterThan(0);
     expect(videoEncoderTokens(0, 640, 480, 0, makeBaseFactors({ videoFps: 1 }))).toBe(0);
   });
+
+  it("guards streamed 0xFFFFFFFF WAV chunk lengths and gates lfm3 audio tokens on hasAudioEncoder", () => {
+    const streamedWav = makeWav({ dataBytes: 0xffffffff });
+    expect(readWavDurationSeconds(streamedWav, streamedWav.length)).toBeNull();
+
+    const oversizedDataWav = makeWav({ dataBytes: 999_999 });
+    expect(readWavDurationSeconds(oversizedDataWav, oversizedDataWav.length)).toBeNull();
+
+    const lfmWithAudio = videoEncoderTokens(
+      10,
+      640,
+      480,
+      10,
+      makeBaseFactors({ architecture: "lfm3", hasAudioEncoder: true }),
+    );
+    const lfmWithoutAudio = videoEncoderTokens(
+      10,
+      640,
+      480,
+      10,
+      makeBaseFactors({ architecture: "lfm3", hasAudioEncoder: false }),
+    );
+    expect(lfmWithAudio).toBeGreaterThan(lfmWithoutAudio);
+  });
 });

@@ -64,28 +64,27 @@ describe("overflow logic", () => {
     createdAt: Date.now(),
   });
 
-  it("TruncateMiddle protects system and first user message", async () => {
+  it("TruncateMiddle protects system and first closed user/assistant turn while preserving role alternation", async () => {
     const msgs = [
-      mockMsg("system", "SYS ".repeat(100)), // ~ 400 chars -> 114 tokens
-      mockMsg("user", "FIRST USER ".repeat(100)), // ~ 1100 chars -> 314 tokens
-      mockMsg("assistant", "MIDDLE ".repeat(1000)), // ~ 7000 chars -> 2000 tokens
+      mockMsg("system", "SYS ".repeat(20)),
+      mockMsg("user", "FIRST USER"),
+      mockMsg("assistant", "FIRST REPLY"),
+      mockMsg("user", "MIDDLE USER ".repeat(400)),
+      mockMsg("assistant", "MIDDLE REPLY ".repeat(400)),
       mockMsg("user", "LATEST QUERY"),
     ];
 
     // ctxSize 1024, maxTokens 512 -> maxPrompt 512 tokens.
-    // msgs total ~ 114 + 314 + 2000 + 3 = 2431 tokens.
-    // TruncateMiddle should remove the MIDDLE message.
+    // TruncateMiddle keeps [system, first user, first reply, latest query] with strict alternation.
     const result = await truncateMessages([...msgs], "TruncateMiddle", 1024, 512, 8080);
 
-    expect(result.length).toBe(3);
-    expect(result[0]?.role).toBe("system");
-    expect(result[1]?.role).toBe("user");
-    expect(result[1]?.content).toContain("FIRST USER");
-    expect(result[2]?.role).toBe("user");
-    expect(result[2]?.content).toBe("LATEST QUERY");
+    expect(result.map((m) => m.role)).toEqual(["system", "user", "assistant", "user"]);
+    expect(result[1]?.content).toBe("FIRST USER");
+    expect(result[2]?.content).toBe("FIRST REPLY");
+    expect(result[3]?.content).toBe("LATEST QUERY");
   });
 
-  it("RollingWindow removes oldest until fit (excluding system)", async () => {
+  it("RollingWindow removes oldest complete user/assistant turns so history starts with user", async () => {
     const msgs = [
       mockMsg("system", "SYS"),
       mockMsg("user", "OLD 1 ".repeat(400)),
@@ -93,14 +92,13 @@ describe("overflow logic", () => {
       mockMsg("user", "LATEST"),
     ];
 
-    // maxPrompt 512.
-    // msgs total ~ 1 + 342 + 342 + 1 = 686. Needs to remove OLD 1.
+    // Dropping the oldest turn removes [OLD 1, OLD 2] together rather than leaving
+    // a leading assistant message after system.
     const result = await truncateMessages([...msgs], "RollingWindow", 1024, 512, 8080);
 
-    expect(result.length).toBe(3);
+    expect(result.map((m) => m.role)).toEqual(["system", "user"]);
     expect(result[0]?.role).toBe("system");
-    expect(result[1]?.content).toContain("OLD 2");
-    expect(result[2]?.content).toBe("LATEST");
+    expect(result[1]?.content).toBe("LATEST");
   });
 
   it("throws when the only message still exceeds the window", async () => {
@@ -340,10 +338,7 @@ describe("overflow logic", () => {
     );
   });
 
-  it("drops only the minimum number of groups required via exact binary search", async () => {
-    // Each middle message is 800 chars, which raw-character heuristics would estimate as 800 tokens
-    // and drop all 3 groups at once. With exact tokenization (~100 tokens per message), dropping
-    // just 1 group brings total tokens under maxPromptTokens (512).
+  it("drops only the minimum number of complete turns required via exact binary search", async () => {
     const msgs = [
       mockMsg("system", "SYS"),
       mockMsg("user", "1".repeat(800)),
@@ -363,7 +358,7 @@ describe("overflow logic", () => {
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
-      // 8 chars per token so each 800-char message is 100 tokens; 4 messages = 400 + overhead.
+      // 8 chars per token so each 800-char message is 100 tokens; each turn is ~200 tokens.
       const tokens = Math.max(1, Math.ceil((body.content?.length ?? 0) / 8));
       return new Response(JSON.stringify({ tokens: new Array(tokens).fill(1) }), {
         status: 200,
@@ -372,12 +367,52 @@ describe("overflow logic", () => {
     });
     resetTokenCountCache();
 
-    // ctxSize 850, maxTokens 512 -> maxPromptTokens = 338.
-    // All 4 middle messages = ~402 tokens; dropping 1 leaves 3 middle messages (~302 tokens <= 338).
-    const result = await truncateMessages([...msgs], "RollingWindow", 850, 512, 8080);
-    expect(result.length).toBe(5);
-    expect(result[0]?.role).toBe("system");
-    expect(result[1]?.content).toBe("2".repeat(800));
+    // ctxSize 600, maxTokens 512 -> smooth 50% cap reserves 300 -> maxPromptTokens = 300.
+    // Two turns (~402 tokens) exceed 300; dropping only the first turn leaves turn 2 (~202 tokens <= 300).
+    const result = await truncateMessages([...msgs], "RollingWindow", 600, 512, 8080);
+    expect(result.map((m) => m.role)).toEqual(["system", "user", "assistant", "user"]);
+    expect(result[1]?.content).toBe("3".repeat(800));
+    expect(result[2]?.content).toBe("4".repeat(800));
     expect(result.at(-1)?.content).toBe("LATEST");
+  });
+
+  it("caps reserved completion tokens smoothly at 50% of ctxSize without a cliff at maxTokens = ctxSize - 1", async () => {
+    // 1000-token prompt on 4096 ctxSize: must fit for BOTH maxTokens=4095 and maxTokens=4096
+    // because smooth capping reserves at most 2048 (leaving 2048 prompt tokens), never 4095 (leaving 1).
+    globalThis.fetch = asFetch(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/apply-template")) {
+        return new Response(JSON.stringify({ prompt: "fixed" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ tokens: new Array(1000).fill(1) }), { status: 200 });
+    });
+    resetTokenCountCache();
+
+    const msgs = [mockMsg("user", "hello")];
+    const at4095 = await truncateMessages([...msgs], "StopAtLimit", 4096, 4095, 8080);
+    const at4096 = await truncateMessages([...msgs], "StopAtLimit", 4096, 4096, 8080);
+    expect(at4095).toHaveLength(1);
+    expect(at4096).toHaveLength(1);
+  });
+
+  it("never leaves a trailing [system, assistant, tool] sequence on tool-recursion overflow", async () => {
+    const toolCallsJson = JSON.stringify([
+      {
+        id: "call_active",
+        type: "function",
+        function: { name: "calculate", arguments: '{"expression":"1+1"}' },
+      },
+    ]);
+    const msgs: ChatMessage[] = [
+      mockMsg("system", "SYS"),
+      mockMsg("user", "OLD USER ".repeat(400)),
+      mockMsg("assistant", "OLD ASSISTANT ".repeat(400)),
+      mockMsg("user", "ACTIVE USER"),
+      { ...mockMsg("assistant", ""), toolCallsJson },
+      { ...mockMsg("tool", "2"), toolCallId: "call_active" },
+    ];
+
+    const result = await truncateMessages([...msgs], "RollingWindow", 1024, 512, 8080);
+    expect(result.map((m) => m.role)).toEqual(["system", "user", "assistant", "tool"]);
+    expect(result[1]?.content).toBe("ACTIVE USER");
   });
 });

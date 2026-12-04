@@ -86,6 +86,15 @@ describe("attachmentServe", () => {
     );
     expect(unsatisfiable.status).toBe(416);
     expect(unsatisfiable.headers.get("Content-Range")).toBe(`bytes */${file.size}`);
+    expect(unsatisfiable.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+    expect(unsatisfiable.headers.get("Content-Disposition")).toBeNull();
+
+    const multiRange = await serveAttachmentFile(
+      TEST_VID_PATH,
+      new Request("http://localhost/test_vid.mp4", { headers: { Range: "bytes=0-3, 8-11" } }),
+    );
+    expect(multiRange.status).toBe(200);
+    expect(Number(multiRange.headers.get("Content-Length"))).toBe(file.size);
 
     expect(isInlineMediaMime("image/svg+xml")).toBe(false);
     expect(attachmentContentDisposition("diagram.svg", "image/svg+xml")).toContain("attachment");
@@ -93,5 +102,20 @@ describe("attachmentServe", () => {
     const unicodeDisposition = attachmentContentDisposition("café\\report.pdf", "application/pdf");
     expect(unicodeDisposition).toContain('filename="caf_report.pdf"');
     expect(unicodeDisposition).toContain("filename*=UTF-8''caf%C3%A9report.pdf");
+  });
+
+  it("omits Accept-Ranges for non-inline attachment responses", async () => {
+    const tmpFile = `${TEST_VID_PATH}.noninline-test.txt`;
+    await Bun.write(tmpFile, "plain attachment text");
+    try {
+      const res = await serveAttachmentFile(tmpFile, new Request("http://localhost/note.txt"));
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Content-Disposition")).toContain("attachment");
+      expect(res.headers.get("Accept-Ranges")).toBeNull();
+    } finally {
+      await Bun.file(tmpFile)
+        .delete()
+        .catch(() => undefined);
+    }
   });
 });

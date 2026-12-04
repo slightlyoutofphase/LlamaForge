@@ -292,6 +292,9 @@ async function extractPdfText(data: Uint8Array): Promise<string> {
       fullText += `${content.items
         .map((item) => (typeof item.str === "string" ? item.str : ""))
         .join(" ")}\n`;
+      if (fullText.length > MAX_EXTRACTED_TEXT_CHARS_PER_ATTACHMENT) {
+        break;
+      }
     }
     return fullText;
   } finally {
@@ -424,28 +427,32 @@ export function resolveStoredAttachmentPath(relativePath: string): string | null
 }
 
 /**
- * Converts a stored attachment path into the `file://` URL form accepted by llama-server media loading.
+ * Converts a stored attachment path into the `file://` URL form accepted by
+ * llama-server when `--media-path` is anchored to `.llamaforge/attachments/`.
  *
  * @param relativePath - Persisted attachment path relative to `.llamaforge`.
- * @returns A relative `file://` URL, or `null` when the stored path is unsafe.
+ * @returns A `file://` URL relative to `.llamaforge/attachments/`, or `null` when unsafe.
  */
 function toLocalMediaUrl(relativePath: string): string | null {
-  const normalized = normalizeStoredAttachmentPath(relativePath);
-  return normalized ? `file://${normalized}` : null;
+  const absPath = resolveStoredAttachmentPath(relativePath);
+  if (!absPath) return null;
+  return toMediaPathUrlFromAbsolute(absPath);
 }
 
 /**
- * Converts an absolute path under the app data root into a `file://` URL relative
- * to llama-server's `--media-path`.
+ * Converts an absolute path inside `.llamaforge/attachments/` into a `file://` URL
+ * relative to llama-server's `--media-path`.
  *
  * @param absPath - Absolute filesystem path.
- * @returns Relative `file://` URL, or `null` when the path escapes the app root.
+ * @returns Relative `file://` URL, or `null` when the path escapes `.llamaforge/attachments/`.
  */
 function toMediaPathUrlFromAbsolute(absPath: string): string | null {
-  const appRoot = getAppDataDir();
-  const relative = path.relative(appRoot, absPath).split(path.sep).join("/");
-  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return null;
-  return toLocalMediaUrl(relative);
+  const attachmentsRoot = path.resolve(getAppDataDir(), "attachments");
+  const relative = path.relative(attachmentsRoot, path.resolve(absPath)).split(path.sep).join("/");
+  if (!relative || relative === "." || relative.startsWith("..") || path.isAbsolute(relative)) {
+    return null;
+  }
+  return `file://${relative}`;
 }
 
 /**
@@ -647,9 +654,15 @@ export async function processUpload(
     !mimeType.startsWith("audio/") &&
     !mimeType.startsWith("video/")
   ) {
-    const decoded = decodeUtf8Text(bytes);
+    const truncatedAtRead = bytes.byteLength > MAX_TEXT_READ_BYTES;
+    const textSlice = truncatedAtRead ? bytes.subarray(0, MAX_TEXT_READ_BYTES) : bytes;
+    const decoded = decodeUtf8Text(textSlice, truncatedAtRead);
     if (decoded !== null) {
       assignExtractedText(attachment, decoded);
+      if (truncatedAtRead) {
+        attachment.extractedTextWasTruncated = true;
+        attachment.textTruncated = true;
+      }
     } else {
       logWarn(`[multimodal] Skipping text extraction for non-UTF-8 file: ${fileName}`);
       if (!mimeType || mimeType === "application/octet-stream" || mimeType.startsWith("text/")) {
@@ -661,20 +674,27 @@ export async function processUpload(
   // NOTE: We no longer store base64Data in the attachment object permanently to save RAM.
   // Instead, the server will read the file from `relPath` when it needs to send it to the LLM.
 
-  // Save to DB
-  const stmt = getDb().prepare(
-    "INSERT INTO attachments (id, message_id, mime_type, file_path, file_name, vir_budget, created_at, text_truncated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-  );
-  stmt.run(
-    attachment.id,
-    attachment.messageId,
-    attachment.mimeType,
-    attachment.filePath,
-    attachment.fileName,
-    attachment.virBudget || null,
-    attachment.createdAt,
-    attachment.textTruncated ? 1 : 0,
-  );
+  // Save to DB, rolling back the written file if persistence fails.
+  try {
+    const stmt = getDb().prepare(
+      "INSERT INTO attachments (id, message_id, mime_type, file_path, file_name, vir_budget, created_at, text_truncated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    stmt.run(
+      attachment.id,
+      attachment.messageId,
+      attachment.mimeType,
+      attachment.filePath,
+      attachment.fileName,
+      attachment.virBudget || null,
+      attachment.createdAt,
+      attachment.textTruncated ? 1 : 0,
+    );
+  } catch (dbErr) {
+    await Bun.file(filePath)
+      .delete()
+      .catch(() => {});
+    throw dbErr;
+  }
 
   return attachment;
 }

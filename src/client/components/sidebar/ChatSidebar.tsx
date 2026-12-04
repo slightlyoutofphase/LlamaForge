@@ -96,6 +96,7 @@ export function ChatSidebar() {
       }
     } catch (err: unknown) {
       logError("Create chat failed", err);
+      addNotification(err instanceof Error ? err.message : "Failed to create chat.", "error");
     } finally {
       createLockRef.current = false;
     }
@@ -217,7 +218,7 @@ export function ChatSidebar() {
       a.href = url;
       a.download = `llama-chat-${id}.json`;
       a.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
     } catch (err: unknown) {
       logError("Failed to export chat", err);
       addNotification(err instanceof Error ? err.message : "Failed to export chat.", "error");
@@ -447,6 +448,7 @@ export function ChatSidebar() {
                   <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
                     <button
                       type="button"
+                      aria-label="Rename"
                       onClick={(e) => handleStartRename(c.id, c.name, e)}
                       className="p-1.5 hover:bg-[var(--color-surface)] rounded-lg text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]"
                       title="Rename">
@@ -454,6 +456,7 @@ export function ChatSidebar() {
                     </button>
                     <button
                       type="button"
+                      aria-label="Export"
                       onClick={(e) => handleExport(c.id, e)}
                       className="p-1.5 hover:bg-[var(--color-surface)] rounded-lg text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]"
                       title="Export">
@@ -461,6 +464,7 @@ export function ChatSidebar() {
                     </button>
                     <button
                       type="button"
+                      aria-label="Delete"
                       onClick={(e) => handleDelete(c.id, e)}
                       disabled={pendingDeleteId !== null || isActive}
                       className="p-1.5 hover:bg-red-500/10 rounded-lg text-[var(--color-text-muted)] hover:text-red-400 disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-[var(--color-text-muted)]"

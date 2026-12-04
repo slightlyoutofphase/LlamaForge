@@ -170,4 +170,65 @@ describe("db configuration", () => {
       await initDb(":memory:");
     }
   });
+
+  it("recovers from a corrupted SQLite file by renaming it to .corrupt.* and creating a fresh database", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "llamaforge-corrupt-"));
+    const file = path.join(dir, "llamaforge.db");
+    await Bun.write(file, "not a sqlite database file at all - corrupt header bytes");
+
+    try {
+      resetDb();
+      await initDb(file);
+      const db = getDb(file);
+      const tables = db
+        .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'")
+        .all()
+        .map((row) => row.name);
+      expect(tables).toContain("chats");
+      const files = await fs.readdir(dir);
+      expect(files.some((entry) => entry.startsWith("llamaforge.db.corrupt."))).toBe(true);
+    } finally {
+      resetDb();
+      await fs.rm(dir, { recursive: true, force: true });
+      await initDb(":memory:");
+    }
+  });
+
+  it("nulls pre-existing orphaned chats.parent_id references before checking foreign keys during migration", async () => {
+    const file = path.join(os.tmpdir(), `llamaforge-orphan-parent-${Date.now()}.db`);
+    const setup = new Database(file);
+    setup.exec("PRAGMA foreign_keys = OFF;");
+    setup.exec(`
+      CREATE TABLE chats (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL DEFAULT 'New Chat',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        parent_id TEXT REFERENCES chats(id),
+        is_branch INTEGER NOT NULL DEFAULT 0,
+        model_path TEXT,
+        system_preset_id TEXT,
+        inference_preset_id TEXT
+      );
+      INSERT INTO chats (id, name, created_at, updated_at, parent_id, is_branch)
+      VALUES ('child-1', 'Orphan Branch', 1, 1, 'deleted-parent', 1);
+    `);
+    setup.exec("PRAGMA user_version = 3;");
+    setup.close();
+
+    try {
+      resetDb();
+      const migrated = getDb(file);
+      const row = migrated
+        .query<{ parent_id: string | null }, [string]>("SELECT parent_id FROM chats WHERE id = ?")
+        .get("child-1");
+      expect(row?.parent_id).toBeNull();
+    } finally {
+      resetDb();
+      await fs.rm(file, { force: true });
+      await fs.rm(`${file}-wal`, { force: true });
+      await fs.rm(`${file}-shm`, { force: true });
+      await initDb(":memory:");
+    }
+  });
 });

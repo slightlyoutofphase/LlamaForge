@@ -137,4 +137,33 @@ describe("cleanupOrphanedAttachments", () => {
     await cleanupOrphanedAttachments({ minAgeMs: 60_000 });
     expect(await Bun.file(importingFile).exists()).toBe(true);
   });
+
+  it("does not attempt rmdir when readdir fails with a transient error", async () => {
+    const chatDir = path.join(rootDir, "transient-err-chat");
+    const msgDir = path.join(chatDir, "msg-1");
+    await fs.mkdir(msgDir, { recursive: true });
+    await Bun.write(path.join(msgDir, "keep.txt"), "keep");
+
+    const origReaddir = fs.readdir.bind(fs);
+    const rmdirSpy = spyOn(fs, "rmdir");
+    const readdirSpy = spyOn(fs, "readdir").mockImplementation((async (
+      target: Parameters<typeof fs.readdir>[0],
+      opts?: Parameters<typeof fs.readdir>[1],
+    ) => {
+      if (String(target) === msgDir) {
+        throw Object.assign(new Error("EMFILE"), { code: "EMFILE" });
+      }
+      return origReaddir(target, opts as never);
+    }) as typeof fs.readdir);
+
+    try {
+      await cleanupOrphanedAttachments({ minAgeMs: 0 });
+      const rmdirTargets = rmdirSpy.mock.calls.map((call) => String(call[0]));
+      expect(rmdirTargets).not.toContain(msgDir);
+      expect(rmdirTargets).not.toContain(chatDir);
+    } finally {
+      readdirSpy.mockRestore();
+      rmdirSpy.mockRestore();
+    }
+  });
 });

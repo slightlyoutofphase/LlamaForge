@@ -3,7 +3,8 @@
  * Tests for LlamaForge-scoped process memory parsers.
  */
 
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import * as llamaServerModule from "../../src/server/llamaServer";
 import { initDb, resetDb } from "../../src/server/persistence/db";
 import {
   __resetProcessUsageCache,
@@ -69,18 +70,23 @@ describe("processUsage parsers", () => {
     expect(rows[1]?.memoryBytes).toBeNull();
   });
 
-  it("parses nvidia-smi process table rows and Windows GPU counters", () => {
+  it("parses nvidia-smi process table rows including Windows WDDM C+G type and GPU counters", () => {
     const table = [
       "| NVIDIA-SMI 560.00 |",
       "| Processes:                                                              |",
       "|  GPU   GI   CI        PID   Type   Process name              GPU Memory |",
       "|=========================================================================|",
       "|    0   N/A  N/A      43210      C   llama-server.exe            4096MiB |",
+      "|    0   N/A  N/A      54321    C+G   C:\\bin\\llama-server.exe     2048MiB |",
     ].join("\n");
     const rows = parseNvidiaSmiProcessTable(table);
+    expect(rows).toHaveLength(2);
     expect(rows[0]?.pid).toBe(43210);
     expect(rows[0]?.memoryBytes).toBe(4096 * 1024 * 1024);
     expect(isLlamaServerProcessName(rows[0]?.processName)).toBe(true);
+    expect(rows[1]?.pid).toBe(54321);
+    expect(rows[1]?.memoryBytes).toBe(2048 * 1024 * 1024);
+    expect(isLlamaServerProcessName(rows[1]?.processName)).toBe(true);
 
     const counters = parseWindowsGpuProcessMemory("pid_43210_luid_0x0 2147483648\npid_99 12");
     expect(counters.get(43210)).toBe(2147483648);
@@ -128,11 +134,34 @@ describe("processUsage parsers", () => {
     ]);
   });
 
-  it("samples Windows processes with one CIM query and no tasklist", async () => {
+  it("reports zero VRAM without attributing foreign llama-server processes when idle", async () => {
+    await initDb(":memory:");
+    __resetProcessUsageCache();
+    __resetWindowsGpuCounterCache();
+    const pidSpy = spyOn(llamaServerModule, "getActiveServerPid").mockReturnValue(null);
+    const commands: string[][] = [];
+    __setProcessSpawnObserver((command) => {
+      commands.push([...command]);
+    });
+    try {
+      const usage = await getAppProcessUsage();
+      expect(usage.ramBytes).toBeGreaterThan(0);
+      expect(usage.vramBytes).toBe(0);
+      expect(commands).toHaveLength(0);
+    } finally {
+      pidSpy.mockRestore();
+      __setProcessSpawnObserver(null);
+      __resetProcessUsageCache();
+      resetDb();
+    }
+  });
+
+  it("samples Windows processes with one CIM query and no tasklist when a model is active", async () => {
     if (process.platform !== "win32") return;
     await initDb(":memory:");
     __resetProcessUsageCache();
     __resetWindowsGpuCounterCache();
+    const pidSpy = spyOn(llamaServerModule, "getActiveServerPid").mockReturnValue(process.pid);
     const commands: string[][] = [];
     __setProcessSpawnObserver((command) => {
       commands.push([...command]);
@@ -154,6 +183,7 @@ describe("processUsage parsers", () => {
       );
       expect(powershell.length).toBeLessThanOrEqual(2);
     } finally {
+      pidSpy.mockRestore();
       __setProcessSpawnObserver(null);
       __resetProcessUsageCache();
       resetDb();

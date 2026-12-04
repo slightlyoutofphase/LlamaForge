@@ -16,13 +16,18 @@ import {
 } from "../../src/server/videoFrames";
 
 describe("videoFrames", () => {
-  it("builds ffmpeg arguments that cap sampled JPEG stills", () => {
+  it("builds ffmpeg arguments that cap sampled JPEG stills and scales fps dynamically for long videos", () => {
     const args = buildFfmpegFrameArgs("/tmp/clip.mp4", "/tmp/video-frame-%03d.jpg");
     expect(args).toContain("-i");
     expect(args[args.indexOf("-i") + 1]).toBe("/tmp/clip.mp4");
     expect(args).toContain("-frames:v");
     expect(args[args.indexOf("-frames:v") + 1]).toBe(String(MAX_VIDEO_FRAMES));
+    expect(args[args.indexOf("-vf") + 1]).toContain("fps=1,");
     expect(args.at(-1)).toBe("/tmp/video-frame-%03d.jpg");
+
+    const longArgs = buildFfmpegFrameArgs("/tmp/long.mp4", "/tmp/video-frame-%03d.jpg", 320);
+    const vf = longArgs[longArgs.indexOf("-vf") + 1] ?? "";
+    expect(vf).toContain("fps=0.05,");
   });
 
   it("names extracted frames with a stable zero-padded prefix", () => {

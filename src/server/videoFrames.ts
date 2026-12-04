@@ -19,13 +19,28 @@ let cachedFfmpegPath: string | null | undefined;
 const inFlightFrameExtractions = new Map<string, Promise<string[]>>();
 
 /**
- * Builds ffmpeg arguments that sample up to {@link MAX_VIDEO_FRAMES} JPEG stills.
+ * Builds ffmpeg arguments that sample up to {@link MAX_VIDEO_FRAMES} evenly spaced JPEG stills.
+ *
+ * When `durationSeconds` exceeds {@link MAX_VIDEO_FRAMES}, the frame rate is scaled to
+ * `MAX_VIDEO_FRAMES / durationSeconds` so stills cover the full video rather than
+ * truncating after the first 16 seconds.
  *
  * @param inputPath - Absolute path of the source video.
  * @param outputPattern - ffmpeg output pattern, e.g. `frame-%03d.jpg`.
+ * @param durationSeconds - Optional video duration in seconds used to pace frame sampling.
  * @returns ffmpeg argv excluding the executable.
  */
-export function buildFfmpegFrameArgs(inputPath: string, outputPattern: string): string[] {
+export function buildFfmpegFrameArgs(
+  inputPath: string,
+  outputPattern: string,
+  durationSeconds?: number,
+): string[] {
+  const fpsValue =
+    typeof durationSeconds === "number" &&
+    Number.isFinite(durationSeconds) &&
+    durationSeconds > MAX_VIDEO_FRAMES
+      ? Math.max(0.001, Number((MAX_VIDEO_FRAMES / durationSeconds).toFixed(4)))
+      : 1;
   return [
     "-hide_banner",
     "-loglevel",
@@ -35,7 +50,7 @@ export function buildFfmpegFrameArgs(inputPath: string, outputPattern: string): 
     "-i",
     inputPath,
     "-vf",
-    `fps=1,scale='min(1280,iw)':-2`,
+    `fps=${fpsValue},scale='min(1280,iw)':-2`,
     "-q:v",
     "3",
     "-frames:v",
@@ -136,38 +151,100 @@ export async function resolveFfmpegPath(settings: AppSettings): Promise<string |
 }
 
 /**
+ * Spawns a subprocess with a wall-clock timeout and 1-second `SIGKILL` escalation.
+ *
+ * @param cmd - Executable and arguments.
+ * @param timeoutMs - Maximum runtime before terminating the child.
+ * @returns Captured stdout/stderr and exit code (`null` on spawn error or timeout).
+ */
+async function runSubprocessWithKillEscalation(
+  cmd: string[],
+  timeoutMs: number,
+): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
+  try {
+    const proc = spawn({
+      cmd,
+      stdout: "pipe",
+      stderr: "pipe",
+      windowsHide: true,
+    });
+    let timedOut = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      try {
+        proc.kill();
+      } catch {
+        // Already exited.
+      }
+      killTimer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }, 1000);
+    }, timeoutMs);
+    try {
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { stdout, stderr, exitCode: timedOut ? null : exitCode };
+    } finally {
+      clearTimeout(timeout);
+      if (killTimer) clearTimeout(killTimer);
+    }
+  } catch {
+    return { stdout: "", stderr: "", exitCode: null };
+  }
+}
+
+/**
  * Probes whether an ffmpeg executable can be launched.
  *
  * @param command - Candidate ffmpeg path.
  * @returns `true` when `ffmpeg -version` exits successfully.
  */
 async function ffmpegExists(command: string): Promise<boolean> {
-  try {
-    const proc = spawn([command, "-hide_banner", "-version"], {
-      stdout: "pipe",
-      stderr: "pipe",
-      windowsHide: true,
-    });
-    const timeout = setTimeout(() => {
-      try {
-        proc.kill();
-      } catch {
-        // Already exited.
-      }
-    }, 4000);
-    try {
-      const [, exitCode] = await Promise.all([
-        new Response(proc.stdout).text(),
-        proc.exited,
-        new Response(proc.stderr).text(),
-      ]);
-      return exitCode === 0;
-    } finally {
-      clearTimeout(timeout);
-    }
-  } catch {
-    return false;
-  }
+  const result = await runSubprocessWithKillEscalation([command, "-hide_banner", "-version"], 4000);
+  return result.exitCode === 0;
+}
+
+/**
+ * Best-effort duration probe using sibling `ffprobe` so frame extraction spans the full video.
+ *
+ * @param ffmpegPath - Resolved ffmpeg binary path or command name.
+ * @param inputPath - Absolute path of the video file.
+ * @returns Positive duration in seconds, or `undefined` when unavailable.
+ */
+async function probeVideoDurationSeconds(
+  ffmpegPath: string,
+  inputPath: string,
+): Promise<number | undefined> {
+  const probeExe = process.platform === "win32" ? "ffprobe.exe" : "ffprobe";
+  const ffprobeCmd =
+    path.basename(ffmpegPath) === ffmpegPath
+      ? probeExe
+      : path.join(path.dirname(ffmpegPath), probeExe);
+  const result = await runSubprocessWithKillEscalation(
+    [
+      ffprobeCmd,
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-show_entries",
+      "format=duration",
+      "-of",
+      "csv=p=0",
+      inputPath,
+    ],
+    10_000,
+  );
+  if (result.exitCode !== 0) return undefined;
+  const parsed = Number.parseFloat(result.stdout.trim());
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 /**
@@ -225,46 +302,41 @@ async function extractVideoFramesUncached(
   const tempDir = await fs.mkdtemp(path.join(outputDir, ".frames-tmp-"));
   const outputPattern = path.join(tempDir, videoFrameOutputPattern(stem));
   try {
-    const proc = spawn({
-      cmd: [ffmpeg, ...buildFfmpegFrameArgs(inputPath, outputPattern)],
-      stdout: "pipe",
-      stderr: "pipe",
-      windowsHide: true,
-    });
-    const timeout = setTimeout(() => {
-      try {
-        proc.kill();
-      } catch {
-        // Already exited.
-      }
-    }, 60_000);
-    try {
-      const [, stderr, exitCode] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-        proc.exited,
-      ]);
-      if (exitCode !== 0) {
-        logWarn("[videoFrames] ffmpeg frame extraction failed", {
-          inputPath,
-          exitCode,
-          stderr: stderr.slice(0, 500),
-        });
-        return [];
-      }
-    } finally {
-      clearTimeout(timeout);
+    const durationSeconds = await probeVideoDurationSeconds(ffmpeg, inputPath);
+    const result = await runSubprocessWithKillEscalation(
+      [ffmpeg, ...buildFfmpegFrameArgs(inputPath, outputPattern, durationSeconds)],
+      60_000,
+    );
+    if (result.exitCode !== 0) {
+      logWarn("[videoFrames] ffmpeg frame extraction failed", {
+        inputPath,
+        exitCode: result.exitCode,
+        stderr: result.stderr.slice(0, 500),
+      });
+      return [];
     }
 
     const stagedFrames = await listExistingVideoFrames(tempDir, stem);
     if (stagedFrames.length === 0) return [];
     const published: string[] = [];
-    for (const stagedPath of stagedFrames) {
-      const destPath = path.join(outputDir, path.basename(stagedPath));
-      await fs.rename(stagedPath, destPath);
-      published.push(destPath);
+    try {
+      for (const stagedPath of stagedFrames) {
+        const destPath = path.join(outputDir, path.basename(stagedPath));
+        await fs.rename(stagedPath, destPath);
+        published.push(destPath);
+      }
+      return published;
+    } catch (renameErr) {
+      // Roll back partial publishes so future calls do not cache an incomplete frame set.
+      for (const partialPath of published) {
+        await fs.unlink(partialPath).catch(() => {});
+      }
+      logWarn("[videoFrames] Failed to publish extracted frames atomically", {
+        inputPath,
+        error: renameErr instanceof Error ? renameErr.message : String(renameErr),
+      });
+      return [];
     }
-    return published;
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }

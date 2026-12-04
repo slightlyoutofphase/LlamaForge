@@ -5,7 +5,13 @@
 
 import { resolveSpecDraftModelPath } from "../shared/defaults";
 import { isExtractedVideoAudioAttachment } from "../shared/extractedAudio";
-import type { ChatMessage, LoadModelRequest, LoadPreset, ModelEntry } from "../shared/types";
+import type {
+  ChatMediaSummary,
+  ChatMessage,
+  LoadModelRequest,
+  LoadPreset,
+  ModelEntry,
+} from "../shared/types";
 
 /**
  * Outcome of planning a model load against the current transcript.
@@ -24,16 +30,20 @@ export type ModelLoadPlan =
  *
  * The request always uses the selected model path. Preset sampling, the preset id, a thinking-tag override,
  * a chat-template override that differs from the model default, and the resolved draft path are included when set.
+ * When speculative decoding is disabled (`specType === "off"` or unset), any stale `specDraftModelPath` is stripped
+ * so it cannot leak into the load request or persisted `lastLoadConfig`.
  *
  * @param model - Model the user chose to load.
  * @param preset - Load preset that has already been resolved for that model.
- * @param messages - Transcript that would stay open after the load.
+ * @param messages - Loaded transcript window that would stay open after the load.
+ * @param chatMediaSummary - Optional full-chat media summary covering messages outside the loaded window.
  * @returns A ready load request, or a guard describing attachments the model cannot accept.
  */
 export function planModelLoad(
   model: ModelEntry,
   preset: LoadPreset,
   messages: readonly ChatMessage[],
+  chatMediaSummary?: ChatMediaSummary | null,
 ): ModelLoadPlan {
   const request: LoadModelRequest = {
     ...preset.config,
@@ -43,14 +53,19 @@ export function planModelLoad(
   if (preset.thinkingTagOverride) {
     request.thinkingTagOverride = preset.thinkingTagOverride;
   }
-  const resolvedDraftPath = resolveSpecDraftModelPath(
-    preset.config.specType,
-    preset.config.specDraftModelPath,
-    model.draftModelPath,
-    model.draftSpecType,
-  );
-  if (resolvedDraftPath) {
-    request.specDraftModelPath = resolvedDraftPath;
+  const specMode = preset.config.specType ?? "off";
+  if (specMode === "off") {
+    delete request.specDraftModelPath;
+  } else {
+    const resolvedDraftPath = resolveSpecDraftModelPath(
+      preset.config.specType,
+      preset.config.specDraftModelPath,
+      model.draftModelPath,
+      model.draftSpecType,
+    );
+    if (resolvedDraftPath) {
+      request.specDraftModelPath = resolvedDraftPath;
+    }
   }
   if (
     preset.chatTemplateOverride &&
@@ -75,7 +90,11 @@ export function planModelLoad(
     ),
   );
 
-  if (!hasVision && visionMsgs.length > 0 && !hasAudio && audioMsgs.length > 0) {
+  const missingVision =
+    !hasVision && (visionMsgs.length > 0 || chatMediaSummary?.hasVision === true);
+  const missingAudio = !hasAudio && (audioMsgs.length > 0 || chatMediaSummary?.hasAudio === true);
+
+  if (missingVision && missingAudio) {
     return {
       kind: "guard",
       reason: "both",
@@ -83,10 +102,10 @@ export function planModelLoad(
       request,
     };
   }
-  if (!hasVision && visionMsgs.length > 0) {
+  if (missingVision) {
     return { kind: "guard", reason: "vision", messages: visionMsgs, request };
   }
-  if (!hasAudio && audioMsgs.length > 0) {
+  if (missingAudio) {
     return { kind: "guard", reason: "audio", messages: audioMsgs, request };
   }
   return { kind: "load", request };

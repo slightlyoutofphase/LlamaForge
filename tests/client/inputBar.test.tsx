@@ -392,4 +392,19 @@ describe("InputBar Component", () => {
       await Promise.resolve();
     });
   });
+
+  it("sets relative positioning on the dropzone root and accessible remove controls (H10, L10)", () => {
+    const view = render(
+      <InputBar onSend={mock()} isGenerating={false} isActive={true} onStop={mock()} />,
+    );
+    const rootDiv = view.container.firstElementChild as HTMLElement | null;
+    expect(rootDiv?.className).toContain("relative");
+
+    const sample = new File(["payload"], "readme.txt", { type: "text/plain" });
+    act(() => {
+      lastOnDrop?.([sample]);
+    });
+    const removeBtn = screen.getByRole("button", { name: "Remove attachment readme.txt" });
+    expect(removeBtn.className).toContain("focus:opacity-100");
+  });
 });
