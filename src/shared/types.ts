@@ -469,6 +469,20 @@ export interface WsServerStatusFrame {
 }
 
 /**
+ * Real-time model loading progress emitted from `llama-server`'s `/models/sse` endpoint.
+ */
+export interface WsLoadProgressFrame {
+  /** Packet type identifier for model-loading progress events. */
+  type: "load_progress";
+  /** Overall percentage (`0`–`100`), or `null` while indeterminate. */
+  progress: number | null;
+  /** Active loading stage (`starting`, `text_model`, `spec_model`, `mmproj_model`, `finalizing`). */
+  stage: string;
+  /** Human-readable status description for the active loading stage. */
+  detail?: string | undefined;
+}
+
+/**
  * Asynchronous response payload for automatically determining short display names for active conversations.
  */
 export interface WsAutonameFrame {
@@ -578,6 +592,7 @@ export type WsFrame =
   | WsErrorFrame
   | WsLogFrame
   | WsServerStatusFrame
+  | WsLoadProgressFrame
   | WsAutonameFrame
   | WsToolCallFrame
   | WsToolApprovalStateFrame

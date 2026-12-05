@@ -1,14 +1,32 @@
+/**
+ * @packageDocumentation
+ * Bun production build script for the LlamaForge client and server bundles.
+ */
+
 import { rm } from "node:fs/promises";
+import path from "node:path";
 import tailwind from "bun-plugin-tailwind";
 
-async function buildClient() {
-  await rm("dist/client", { recursive: true, force: true });
+/**
+ * Builds the static client bundle from `index.html` into `outdir`.
+ *
+ * Uses root-relative `publicPath: "/"` so assets referenced by `index.html`
+ * resolve from `/` even when the browser loads or refreshes a nested SPA route
+ * such as `/chat/<id>`.
+ *
+ * @param outdir - Output directory for the built client assets.
+ * @returns The Bun build result.
+ */
+export async function buildClient(outdir = "./dist/client"): Promise<Bun.BuildOutput> {
+  const resolvedOutdir = path.resolve(outdir);
+  await rm(resolvedOutdir, { recursive: true, force: true });
 
   // Static HTML build: bun processes <script src> + <link rel="stylesheet">, hashes assets, etc.
-  // Paths are resolved relative to the HTML file.
-  await Bun.build({
+  // Root-relative publicPath ensures nested SPA routes like /chat/<id> resolve chunks from /.
+  const result = await Bun.build({
     entrypoints: ["./index.html"],
-    outdir: "./dist/client",
+    outdir: resolvedOutdir,
+    publicPath: "/",
     target: "browser", // default, but explicit is nice
     format: "esm", // default
 
@@ -21,14 +39,27 @@ async function buildClient() {
     // Needed if your CSS contains @import "tailwindcss"; etc.
     plugins: [tailwind],
   });
+
+  if (!result.success) {
+    throw new AggregateError(result.logs, "Client build failed");
+  }
+
+  return result;
 }
 
-async function buildServer() {
-  await rm("dist/server", { recursive: true, force: true });
+/**
+ * Builds the Bun server bundle and worker entrypoint into `outdir`.
+ *
+ * @param outdir - Output directory for the built server bundles.
+ * @returns The Bun build result.
+ */
+export async function buildServer(outdir = "./dist/server"): Promise<Bun.BuildOutput> {
+  const resolvedOutdir = path.resolve(outdir);
+  await rm(resolvedOutdir, { recursive: true, force: true });
 
-  await Bun.build({
+  const result = await Bun.build({
     entrypoints: ["./src/server/index.ts", "./src/server/builtinTools/calculateWorker.ts"],
-    outdir: "./dist/server",
+    outdir: resolvedOutdir,
     target: "bun", // same as: bun build ... --target bun
     format: "esm", // default
 
@@ -36,14 +67,22 @@ async function buildServer() {
     // sourcemap: "linked", // if you want stack traces mapped
     minify: true,
   });
+
+  if (!result.success) {
+    throw new AggregateError(result.logs, "Server build failed");
+  }
+
+  return result;
 }
 
-try {
-  await buildClient();
-  await buildServer();
-  console.log("Build complete: dist/client + dist/server");
-} catch (e) {
-  // Bun.build throws an AggregateError on failure (per docs); printing it is usually enough.
-  console.error(e);
-  process.exit(1);
+if (import.meta.main) {
+  try {
+    await buildClient();
+    await buildServer();
+    console.log("Build complete: dist/client + dist/server");
+  } catch (e) {
+    // Bun.build throws an AggregateError on failure (per docs); printing it is usually enough.
+    console.error(e);
+    process.exit(1);
+  }
 }

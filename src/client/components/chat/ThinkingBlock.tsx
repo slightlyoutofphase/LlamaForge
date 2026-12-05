@@ -142,7 +142,9 @@ export const ThinkingBlock = memo(function ThinkingBlock({
   isLive,
   durationMs,
 }: ThinkingBlockProps) {
-  const [isExpanded, setIsExpanded] = useState(false);
+  const [isExpanded, setIsExpanded] = useState(Boolean(isLive));
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const autoScrollEnabledRef = useRef(true);
   const throttledContent = useThrottledThinking(
     content,
     LIVE_THINKING_THROTTLE_MS,
@@ -151,7 +153,30 @@ export const ThinkingBlock = memo(function ThinkingBlock({
 
   useEffect(() => {
     setIsExpanded(Boolean(isLive));
+    if (isLive) {
+      autoScrollEnabledRef.current = true;
+    }
   }, [isLive]);
+
+  useEffect(() => {
+    if (!throttledContent || !isLive || !isExpanded || !autoScrollEnabledRef.current) return;
+    const node = scrollContainerRef.current;
+    if (!node) return;
+    node.scrollTop = node.scrollHeight;
+  }, [isLive, isExpanded, throttledContent]);
+
+  /**
+   * Tracks whether the user stayed near the bottom of the live thinking viewport
+   * so manual upward scrolling is respected while streaming.
+   *
+   * @returns No return value.
+   */
+  const handleTraceScroll = () => {
+    const node = scrollContainerRef.current;
+    if (!node) return;
+    autoScrollEnabledRef.current =
+      node.scrollHeight - Math.ceil(node.scrollTop) - node.clientHeight < 24;
+  };
 
   return (
     <div className="mb-2 max-w-[85%] border border-[var(--color-border)] rounded-lg bg-[var(--color-surface)]/50 overflow-hidden text-sm animate-in fade-in slide-in-from-left-2 duration-500">
@@ -173,7 +198,10 @@ export const ThinkingBlock = memo(function ThinkingBlock({
       </button>
 
       {isExpanded && (
-        <div className="p-3 pt-1 border-t border-[var(--color-border)] text-[var(--color-text-secondary)] font-mono opacity-80 overflow-auto max-h-[400px]">
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleTraceScroll}
+          className="p-3 pt-1 border-t border-[var(--color-border)] text-[var(--color-text-secondary)] font-mono opacity-80 overflow-auto max-h-[400px]">
           <ThinkingTraceBody content={throttledContent} />
         </div>
       )}

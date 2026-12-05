@@ -72,6 +72,9 @@ export function createServerLifecycleSlice(
   return (set, get) => ({
     hardware: null,
     serverStatus: "idle",
+    loadProgress: null,
+    loadProgressStage: null,
+    loadProgressDetail: null,
     models: [],
     loadedModel: null,
     loadedConfig: null,
@@ -220,10 +223,36 @@ export function createServerLifecycleSlice(
                   };
                 }
               }
+              const serverLoadProgress =
+                data.status === "loading" &&
+                data.loadProgress &&
+                typeof data.loadProgress === "object"
+                  ? (data.loadProgress as {
+                      progress?: number | null;
+                      stage?: string;
+                      detail?: string;
+                    })
+                  : null;
               return {
                 serverStatus: data.status,
                 loadedModel,
                 loadedConfig: data.config ?? null,
+                ...(data.status === "loading"
+                  ? serverLoadProgress
+                    ? {
+                        loadProgress:
+                          typeof serverLoadProgress.progress === "number"
+                            ? serverLoadProgress.progress
+                            : null,
+                        loadProgressStage: serverLoadProgress.stage ?? null,
+                        loadProgressDetail: serverLoadProgress.detail ?? null,
+                      }
+                    : {}
+                  : {
+                      loadProgress: null,
+                      loadProgressStage: null,
+                      loadProgressDetail: null,
+                    }),
                 ...(preserveError ? {} : { errorMessage: null }),
                 ...(data.status === "idle"
                   ? {
@@ -269,14 +298,27 @@ export function createServerLifecycleSlice(
     },
 
     refreshProcessUsage: async () => {
-      try {
-        const res = await fetch("/api/runtime/usage");
-        if (!res.ok) return;
-        const usage = (await res.json()) as AppProcessUsage;
-        set({ processUsage: usage });
-      } catch (e: unknown) {
-        logDebug("Process usage refresh failed", e);
+      if (runtime.pendingProcessUsage) {
+        await runtime.pendingProcessUsage;
+        return;
       }
+      let runPromise: Promise<void> | null = null;
+      runPromise = (async () => {
+        try {
+          const res = await fetch("/api/runtime/usage");
+          if (!res.ok) return;
+          const usage = (await res.json()) as AppProcessUsage;
+          set({ processUsage: usage });
+        } catch (e: unknown) {
+          logDebug("Process usage refresh failed", e);
+        }
+      })().finally(() => {
+        if (runtime.pendingProcessUsage === runPromise) {
+          runtime.pendingProcessUsage = null;
+        }
+      });
+      runtime.pendingProcessUsage = runPromise;
+      await runPromise;
     },
 
     loadModel: async (config: LoadModelRequest): Promise<boolean> => {
@@ -298,6 +340,9 @@ export function createServerLifecycleSlice(
       }
       set({
         serverStatus: "loading",
+        loadProgress: null,
+        loadProgressStage: "starting",
+        loadProgressDetail: "Starting inference server",
       });
       try {
         const res = await fetch("/api/server/load", {
@@ -313,6 +358,9 @@ export function createServerLifecycleSlice(
           if (body.code === "LOAD_CANCELLED") {
             set({
               serverStatus: "idle",
+              loadProgress: null,
+              loadProgressStage: null,
+              loadProgressDetail: null,
               loadedModel: null,
               loadedConfig: null,
               errorMessage: null,
@@ -338,6 +386,9 @@ export function createServerLifecycleSlice(
           }
           set({
             serverStatus: "idle",
+            loadProgress: null,
+            loadProgressStage: null,
+            loadProgressDetail: null,
             loadedModel: null,
             loadedConfig: null,
           });
@@ -350,6 +401,9 @@ export function createServerLifecycleSlice(
         }
         set({
           serverStatus: "running",
+          loadProgress: null,
+          loadProgressStage: null,
+          loadProgressDetail: null,
           errorMessage: null,
           errorActionLabel: null,
           errorAction: null,
@@ -368,6 +422,9 @@ export function createServerLifecycleSlice(
         if (recovered) {
           set({
             serverStatus: "running",
+            loadProgress: null,
+            loadProgressStage: null,
+            loadProgressDetail: null,
             errorMessage: null,
             errorActionLabel: null,
             errorAction: null,
@@ -378,6 +435,9 @@ export function createServerLifecycleSlice(
         }
         set({
           serverStatus: "idle",
+          loadProgress: null,
+          loadProgressStage: null,
+          loadProgressDetail: null,
           loadedModel: null,
           loadedConfig: null,
           errorMessage: e instanceof Error ? e.message : "Model load failed.",
@@ -412,6 +472,9 @@ export function createServerLifecycleSlice(
         if (res.ok) {
           set({
             serverStatus: "idle",
+            loadProgress: null,
+            loadProgressStage: null,
+            loadProgressDetail: null,
             loadedConfig: null,
             loadedModel: null,
             errorMessage: null,

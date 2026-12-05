@@ -260,14 +260,10 @@ export async function buildApiMessages(
           attachment.mimeType.startsWith("video/"),
       ) || [];
 
-    const contentParts =
-      mediaAttachments.length > 0
-        ? await buildContentParts(
-            message.content,
-            message.attachments || [],
-            modelMeta || undefined,
-          )
-        : message.content;
+    const hasAttachments = (message.attachments?.length ?? 0) > 0;
+    const contentParts = hasAttachments
+      ? await buildContentParts(message.content, message.attachments || [], modelMeta || undefined)
+      : message.content;
 
     let finalContent: unknown = contentParts;
     const parsedToolCalls = parseToolCallsJson(message.toolCallsJson);

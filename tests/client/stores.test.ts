@@ -148,6 +148,11 @@ describe("stores logic", () => {
     expect((uploadedFile as File).size).toBe(file.size);
     expect(await (uploadedFile as File).text()).toBe("hello");
 
+    const optimisticUserMsg = useAppStore.getState().messages[0];
+    expect(optimisticUserMsg?.content).toBe("Hello world");
+    expect(optimisticUserMsg?.attachments?.[0]?.fileName).toBe("test.txt");
+    expect(optimisticUserMsg?.attachments?.[0]?.filePath).toBe("");
+
     globalThis.fetch = originalFetch;
   });
 
@@ -2450,8 +2455,102 @@ describe("stores logic", () => {
         }),
       );
       expect(useAppStore.getState().generationStats?.promptProgressTotal).toBeUndefined();
+
+      // Live load_progress frames update store load progress and clear once server_status leaves loading.
+      act(() => {
+        MockWebSocket.instance?.onmessage?.({
+          data: JSON.stringify({
+            type: "load_progress",
+            progress: null,
+            stage: "text_model",
+            detail: "Mapping model weights",
+          }),
+        });
+      });
+      expect(useAppStore.getState().loadProgress).toBeNull();
+      expect(useAppStore.getState().loadProgressStage).toBe("text_model");
+      expect(useAppStore.getState().loadProgressDetail).toBe("Mapping model weights");
+
+      act(() => {
+        MockWebSocket.instance?.onmessage?.({
+          data: JSON.stringify({
+            type: "load_progress",
+            progress: 74,
+            stage: "text_model",
+            detail: "Loading model weights",
+          }),
+        });
+      });
+      expect(useAppStore.getState().loadProgress).toBe(74);
+      expect(useAppStore.getState().loadProgressDetail).toBe("Loading model weights");
+
+      act(() => {
+        MockWebSocket.instance?.onmessage?.({
+          data: JSON.stringify({
+            type: "server_status",
+            status: "running",
+          }),
+        });
+      });
+      expect(useAppStore.getState().loadProgress).toBeNull();
+      expect(useAppStore.getState().loadProgressStage).toBeNull();
+      expect(useAppStore.getState().loadProgressDetail).toBeNull();
     } finally {
       globalThis.WebSocket = originalWebSocket;
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("batches log trims in one slice and coalesces concurrent refreshProcessUsage requests", async () => {
+    const { appendLogLinesWithTrimCount, MAX_LOG_LINES } =
+      await import("../../src/client/store/runtime");
+
+    const seed = Array.from({ length: MAX_LOG_LINES - 50 }, (_, index) => `old-${index}`);
+    const burst = Array.from({ length: 200 }, (_, index) => `new-${index}`);
+    const trimmed = appendLogLinesWithTrimCount(seed, burst);
+    expect(trimmed.dropped).toBe(Math.floor(MAX_LOG_LINES * 0.1));
+    expect(trimmed.logs.length).toBe(seed.length + burst.length - trimmed.dropped);
+    expect(trimmed.logs[0]).toBe(`old-${trimmed.dropped}`);
+    expect(trimmed.logs.at(-1)).toBe("new-199");
+
+    const hugeBurst = Array.from({ length: MAX_LOG_LINES + 623 }, (_, index) => `huge-${index}`);
+    const hugeTrimmed = appendLogLinesWithTrimCount([], hugeBurst);
+    expect(hugeTrimmed.logs.length).toBe(MAX_LOG_LINES);
+    expect(hugeTrimmed.dropped).toBe(623);
+    expect(hugeTrimmed.logs[0]).toBe("huge-623");
+    expect(hugeTrimmed.logs.at(-1)).toBe(`huge-${MAX_LOG_LINES + 622}`);
+
+    let usageFetches = 0;
+    let releaseUsage!: () => void;
+    const usageGate = new Promise<void>((resolve) => {
+      releaseUsage = resolve;
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = asFetch(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/runtime/usage")) {
+        usageFetches += 1;
+        await usageGate;
+        return new Response(
+          JSON.stringify({ ramBytes: 1024, vramBytes: 2048, llamaServerPid: 42 }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    try {
+      const first = useAppStore.getState().refreshProcessUsage();
+      const second = useAppStore.getState().refreshProcessUsage();
+      releaseUsage();
+      await Promise.all([first, second]);
+      expect(usageFetches).toBe(1);
+      expect(useAppStore.getState().processUsage).toEqual({
+        ramBytes: 1024,
+        vramBytes: 2048,
+        llamaServerPid: 42,
+      });
+    } finally {
       globalThis.fetch = originalFetch;
     }
   });

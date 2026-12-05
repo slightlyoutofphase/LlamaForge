@@ -179,6 +179,17 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
           throw error;
         }
         const optimisticMessageId = `temp-${crypto.randomUUID()}`;
+        const optimisticCreatedAt = Date.now();
+        const optimisticAttachments = files?.length
+          ? files.map((file, index) => ({
+              id: `temp-att-${optimisticMessageId}-${index}`,
+              messageId: optimisticMessageId,
+              mimeType: file.type || "application/octet-stream",
+              filePath: "",
+              fileName: file.name,
+              createdAt: optimisticCreatedAt,
+            }))
+          : undefined;
         runtime.releaseInboundGeneration();
         set((s) => ({
           messages: [
@@ -187,12 +198,11 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
               id: optimisticMessageId,
               chatId,
               role: "user" as const,
-              content:
-                content +
-                (files?.length ? `\n\n[Attachments: ${files.map((f) => f.name).join(", ")}]` : ""),
+              content,
               rawContent: content,
+              ...(optimisticAttachments ? { attachments: optimisticAttachments } : {}),
               position: nextMessagePosition(s.messages, s.totalMessages),
-              createdAt: Date.now(),
+              createdAt: optimisticCreatedAt,
             },
           ],
           isGenerating: true,

@@ -335,6 +335,12 @@ export function summarizeWindowsProcessSnapshot(
 /** Epoch ms until which the Windows GPU-counter fallback backs off after returning nothing. */
 let windowsGpuCounterRetryAt = 0;
 const WINDOWS_GPU_COUNTER_BACKOFF_MS = 60_000;
+/**
+ * Remembers an `nvidia-smi` executable path whose `--query-compute-apps` CSV
+ * returned `[N/A]` memory while the full process table succeeded (Windows WDDM),
+ * avoiding a wasted extra `nvidia-smi` spawn on every poll.
+ */
+let nvidiaSmiPreferTablePath: string | null = null;
 /** Records each command `execQuiet` launches. Tests use this to count PowerShell and tasklist. */
 let processSpawnObserver: ((command: readonly string[]) => void) | null = null;
 
@@ -359,6 +365,7 @@ export function __setProcessSpawnObserver(
  */
 export function __resetWindowsGpuCounterCache(): void {
   windowsGpuCounterRetryAt = 0;
+  nvidiaSmiPreferTablePath = null;
 }
 
 /**
@@ -571,20 +578,37 @@ async function collectGpuProcessUsage(
   powershellPath: string,
 ): Promise<GpuProcessUsage[]> {
   const rows: GpuProcessUsage[] = [];
-  const computeCsv = await execQuiet([
-    nvidiaSmi,
-    "--query-compute-apps=pid,process_name,used_gpu_memory",
-    "--format=csv,noheader",
-  ]);
-  if (computeCsv.trim()) {
-    rows.push(...parseNvidiaSmiComputeAppRows(computeCsv));
-  }
-
-  const hasNumericMemory = rows.some((row) => row.memoryBytes !== null && row.memoryBytes > 0);
-  if (!hasNumericMemory) {
+  if (nvidiaSmiPreferTablePath === nvidiaSmi) {
     const table = await execQuiet([nvidiaSmi]);
     if (table.trim()) {
       rows.push(...parseNvidiaSmiProcessTable(table));
+    } else {
+      nvidiaSmiPreferTablePath = null;
+    }
+  } else {
+    const computeCsv = await execQuiet([
+      nvidiaSmi,
+      "--query-compute-apps=pid,process_name,used_gpu_memory",
+      "--format=csv,noheader",
+    ]);
+    if (computeCsv.trim()) {
+      rows.push(...parseNvidiaSmiComputeAppRows(computeCsv));
+    }
+
+    const hadNonNumericComputeRows = rows.length > 0;
+    const hasNumericMemory = rows.some((row) => row.memoryBytes !== null && row.memoryBytes > 0);
+    if (!hasNumericMemory) {
+      const table = await execQuiet([nvidiaSmi]);
+      if (table.trim()) {
+        const tableRows = parseNvidiaSmiProcessTable(table);
+        rows.push(...tableRows);
+        if (
+          hadNonNumericComputeRows &&
+          tableRows.some((row) => row.memoryBytes !== null && row.memoryBytes > 0)
+        ) {
+          nvidiaSmiPreferTablePath = nvidiaSmi;
+        }
+      }
     }
   }
 
@@ -686,10 +710,14 @@ async function sampleAppProcessUsage(): Promise<AppProcessUsage> {
 
   const settings = await loadSettings();
   const powershellPath = settings.powershellPath || "powershell";
-  const windowsRecords =
-    process.platform === "win32" ? await loadWindowsProcessRecords(powershellPath) : null;
-  const hasWindowsRecords = windowsRecords !== null && windowsRecords.length > 0;
   const nvidiaSmi = settings.nvidiaSmiPath || "nvidia-smi";
+  const [windowsRecords, gpuRows] = await Promise.all([
+    process.platform === "win32"
+      ? loadWindowsProcessRecords(powershellPath)
+      : Promise.resolve(null),
+    collectGpuProcessUsage(nvidiaSmi, powershellPath),
+  ]);
+  const hasWindowsRecords = windowsRecords !== null && windowsRecords.length > 0;
   const windowsSummary = hasWindowsRecords
     ? summarizeWindowsProcessSnapshot(windowsRecords, llamaPid)
     : null;
@@ -697,7 +725,6 @@ async function sampleAppProcessUsage(): Promise<AppProcessUsage> {
     ? windowsSummary.treePids
     : await collectProcessTree(llamaPid, powershellPath);
   const ownedPids = new Set<number>([bunPid, ...llamaTree]);
-  const gpuRows = await collectGpuProcessUsage(nvidiaSmi, powershellPath);
 
   let ramBytes = 0;
   const countedRam = new Set<number>();
@@ -732,4 +759,5 @@ export function __resetProcessUsageCache(): void {
   lastProcessUsage = null;
   processUsageCachedAt = 0;
   processUsageInFlight = null;
+  nvidiaSmiPreferTablePath = null;
 }

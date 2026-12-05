@@ -7,21 +7,42 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useLocation, useNavigate } from "@tanstack/react-router";
 import { MessageSquare, Server, Settings, Terminal } from "lucide-react";
-import { useEffect, useRef } from "react";
-import { ConsoleLog } from "./ConsoleLog";
+import { lazy, Suspense, useEffect, useRef } from "react";
 import { ModelLoadOverlay } from "./components/ModelLoadOverlay";
-import { InferencePresetEditor } from "./components/preset/InferencePresetEditor";
-import { LoadPresetEditor } from "./components/preset/LoadPresetEditor";
-import { SystemPresetEditor } from "./components/preset/SystemPresetEditor";
 import { StatusBar } from "./components/StatusBar";
 import { ChatSidebar } from "./components/sidebar/ChatSidebar";
-import { ModelLibraryPanel } from "./components/sidebar/ModelLibraryPanel";
 import { HardwareInfo } from "./HardwareInfo";
 import { logError } from "./logger";
 import { queryKeys, useCreateChat, useSettings } from "./queries";
-import { SettingsPanel } from "./SettingsPanel";
 import { useAppStore } from "./store";
 import { useUiStore } from "./uiStore";
+
+const ConsoleLog = lazy(() =>
+  import("./ConsoleLog").then((module) => ({ default: module.ConsoleLog })),
+);
+const InferencePresetEditor = lazy(() =>
+  import("./components/preset/InferencePresetEditor").then((module) => ({
+    default: module.InferencePresetEditor,
+  })),
+);
+const LoadPresetEditor = lazy(() =>
+  import("./components/preset/LoadPresetEditor").then((module) => ({
+    default: module.LoadPresetEditor,
+  })),
+);
+const SystemPresetEditor = lazy(() =>
+  import("./components/preset/SystemPresetEditor").then((module) => ({
+    default: module.SystemPresetEditor,
+  })),
+);
+const ModelLibraryPanel = lazy(() =>
+  import("./components/sidebar/ModelLibraryPanel").then((module) => ({
+    default: module.ModelLibraryPanel,
+  })),
+);
+const SettingsPanel = lazy(() =>
+  import("./SettingsPanel").then((module) => ({ default: module.SettingsPanel })),
+);
 
 /**
  * The main application shell.
@@ -345,7 +366,11 @@ export default function App() {
           <div className="min-w-0 min-h-0 flex-1 flex flex-col">
             <Outlet />
           </div>
-          {isConsoleVisible ? <ConsoleLog /> : null}
+          {isConsoleVisible ? (
+            <Suspense fallback={null}>
+              <ConsoleLog />
+            </Suspense>
+          ) : null}
           <StatusBar />
 
           <div className="fixed right-4 bottom-4 z-50 flex flex-col gap-3">
@@ -399,7 +424,7 @@ export default function App() {
       </div>
 
       {/* Hardware / Right Panel */}
-      {renderRightPanel()}
+      <Suspense fallback={null}>{renderRightPanel()}</Suspense>
       <ModelLoadOverlay />
     </div>
   );

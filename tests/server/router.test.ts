@@ -5,7 +5,9 @@
 
 import { beforeAll, describe, expect, it, spyOn } from "bun:test";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { buildClient } from "../../build";
 import * as llamaServerModule from "../../src/server/llamaServer";
 import { addMessage, createChat, getChat } from "../../src/server/persistence/chatRepo";
 import { getAppDataDir, initDb } from "../../src/server/persistence/db";
@@ -111,6 +113,82 @@ describe("router", () => {
       setBunEnv("NODE_ENV", previousNodeEnv);
     }
   });
+
+  it("production bunbuild emits root-relative assets that load when refreshing /chat/:id", async () => {
+    const previousNodeEnv = Bun.env.NODE_ENV;
+    Bun.env.NODE_ENV = "production";
+    const tempOutdir = await fs.mkdtemp(path.join(os.tmpdir(), "llamaforge-bunbuild-"));
+
+    try {
+      // Seed a stale chunk to verify buildClient cleans previous outputs before building.
+      await Bun.write(path.join(tempOutdir, "stale-old-chunk.js"), "console.log('stale');");
+
+      await buildClient(tempOutdir);
+
+      const router = createRouter({ staticRoot: tempOutdir });
+      const nestedChatUrl = "http://localhost/chat/01a24483-abf1-77a7-a53a-44871ff757b2";
+      const pageRes = await router.fetch(
+        new Request(nestedChatUrl, {
+          headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+        }),
+        noUpgradeServer,
+      );
+
+      expect(pageRes?.status).toBe(200);
+      expect(pageRes?.headers.get("content-type")).toContain("text/html");
+      expect(pageRes?.headers.get("cache-control")).toBe("no-cache");
+      const html = (await pageRes?.text()) ?? "";
+
+      const stylesheetHrefs = Array.from(
+        html.matchAll(/<link\b[^>]*\bhref="([^"]+\.css)"/gi),
+        (match) => match[1] ?? "",
+      );
+      const scriptSrcs = Array.from(
+        html.matchAll(/<script\b[^>]*\bsrc="([^"]+\.js)"/gi),
+        (match) => match[1] ?? "",
+      );
+
+      expect(stylesheetHrefs.length).toBeGreaterThan(0);
+      expect(scriptSrcs.length).toBeGreaterThan(0);
+
+      for (const assetRef of [...stylesheetHrefs, ...scriptSrcs]) {
+        expect(assetRef.startsWith("/")).toBe(true);
+        expect(assetRef.startsWith("./")).toBe(false);
+
+        const resolved = new URL(assetRef, nestedChatUrl);
+        expect(resolved.pathname.startsWith("/chat/")).toBe(false);
+
+        const assetRes = await router.fetch(new Request(resolved.toString()), noUpgradeServer);
+        expect(assetRes?.status).toBe(200);
+        expect(assetRes?.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+
+        const contentType = assetRes?.headers.get("content-type") ?? "";
+        if (resolved.pathname.endsWith(".css")) {
+          expect(contentType).toContain("text/css");
+        } else {
+          expect(contentType).toContain("javascript");
+        }
+
+        const body = (await assetRes?.text()) ?? "";
+        expect(body.length).toBeGreaterThan(0);
+      }
+
+      const staleRes = await router.fetch(
+        new Request("http://localhost/stale-old-chunk.js"),
+        noUpgradeServer,
+      );
+      expect(staleRes?.status).toBe(404);
+
+      const missingNestedAssetRes = await router.fetch(
+        new Request("http://localhost/chat/chunk-missing.js"),
+        noUpgradeServer,
+      );
+      expect(missingNestedAssetRes?.status).toBe(404);
+    } finally {
+      setBunEnv("NODE_ENV", previousNodeEnv);
+      await fs.rm(path.resolve(tempOutdir), { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it("GET /api/settings returns settings", async () => {
     const router = createRouter();

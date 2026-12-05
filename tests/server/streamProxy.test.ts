@@ -1648,7 +1648,12 @@ describe("streamProxy", () => {
     expect(userMsg.content[1].text).toContain("Look at this");
   });
 
-  it("stores bounded summaries for large text attachments", async () => {
+  it("keeps text attachment bodies out of the chat message while sending bounded XML blocks to the model", async () => {
+    const wsHubModule = await import("../../src/server/wsHub");
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const broadcastSpy = spyOn(wsHubModule, "broadcast").mockImplementation((frame) => {
+      sentFrames.push(frame as unknown as Record<string, unknown>);
+    });
     const stream = buildSSEStream([chatDelta("summarized"), chatStop()]);
     const fetchMock = llamaFetch(async (_input: RequestInfo, init?: RequestInit) => {
       capturedBody = init?.body ? JSON.parse(init.body as string) : null;
@@ -1656,31 +1661,74 @@ describe("streamProxy", () => {
     });
     globalThis.fetch = asFetch(fetchMock);
 
-    const chat = await createChat("Large Text Attachment Test");
-    const file = new File(["A".repeat(30000)], "large.txt", { type: "text/plain" });
+    try {
+      const chat = await createChat("Large Text Attachment Test");
+      const file = new File(["A".repeat(30000)], "large.txt", { type: "text/plain" });
 
-    await proxyCompletion({
-      chatId: chat.id,
-      content: "Summarize the attachment",
-      attachments: [file],
-    });
+      await proxyCompletion({
+        chatId: chat.id,
+        content: "Summarize the attachment",
+        attachments: [file],
+      });
 
-    await waitForGenerationIdle();
+      await waitForGenerationIdle();
 
-    const reloaded = await getChat(chat.id);
-    const userMsg = reloaded?.messages?.find((message) => message.role === "user");
-    const payloadUserMsg = capturedBody.messages.find((message: any) => message.role === "user");
+      const reloaded = await getChat(chat.id);
+      const userMsg = reloaded?.messages?.find((message) => message.role === "user");
+      const payloadUserMsg = capturedBody.messages.find((message: any) => message.role === "user");
 
-    expect(userMsg).toBeDefined();
-    expect(userMsg?.content.length).toBeLessThan(13000);
-    expect(userMsg?.content).toContain(
-      "Attachment text truncated: kept 12000 of 30000 characters.",
-    );
-    expect(payloadUserMsg.content.length).toBeLessThan(13000);
-    expect(payloadUserMsg.content).not.toContain("A".repeat(15000));
+      // Stored chat message keeps only what the user typed — attachment text never pollutes the bubble.
+      expect(userMsg).toBeDefined();
+      expect(userMsg?.content).toBe("Summarize the attachment");
+      expect(userMsg?.rawContent).toBe("Summarize the attachment");
+      expect(userMsg?.attachments?.[0]?.fileName).toBe("large.txt");
+      expect(userMsg?.attachments?.[0]?.textTruncated).toBe(true);
+
+      // Broadcasted WS message frame must not carry raw extractedText buffers.
+      const userMessageFrame = sentFrames.find(
+        (frame) =>
+          frame["type"] === "message" &&
+          (frame["message"] as { role?: string } | undefined)?.role === "user",
+      ) as
+        | { message?: { content?: string; attachments?: Array<Record<string, unknown>> } }
+        | undefined;
+      expect(userMessageFrame?.message?.content).toBe("Summarize the attachment");
+      expect(userMessageFrame?.message?.attachments?.[0]?.["extractedText"]).toBeUndefined();
+
+      // Model payload wraps the bounded attachment text in <attached_file> XML ahead of the user prompt.
+      expect(payloadUserMsg.content.length).toBeLessThan(13000);
+      expect(payloadUserMsg.content).toContain(
+        '<attached_file name="large.txt" mime_type="text/plain" truncated="true" kept_chars="12000" total_chars="30000">',
+      );
+      expect(payloadUserMsg.content).toContain(
+        "Attachment text truncated: kept 12000 of 30000 characters.",
+      );
+      expect(payloadUserMsg.content).toContain("</attached_file>\n\nSummarize the attachment");
+      expect(payloadUserMsg.content).not.toContain("A".repeat(15000));
+
+      // Turn 2 reloaded from SQLite still injects the same XML attachment block for the model.
+      capturedBody = null;
+      globalThis.fetch = asFetch(
+        llamaFetch(async (_input: RequestInfo, init?: RequestInit) => {
+          capturedBody = init?.body ? JSON.parse(init.body as string) : null;
+          return sseResponse(buildSSEStream([chatDelta("follow-up"), chatStop()]));
+        }),
+      );
+      await proxyCompletion({
+        chatId: chat.id,
+        content: "And what was the first letter?",
+        attachments: [],
+      });
+      await waitForGenerationIdle();
+      const turn2FirstUser = capturedBody.messages.find((message: any) => message.role === "user");
+      expect(turn2FirstUser.content).toContain('<attached_file name="large.txt"');
+      expect(turn2FirstUser.content).toContain("</attached_file>\n\nSummarize the attachment");
+    } finally {
+      broadcastSpy.mockRestore();
+    }
   });
 
-  it("stores bounded summaries for large PDF attachments", async () => {
+  it("keeps PDF attachment bodies out of the chat message while sending bounded XML blocks to the model", async () => {
     mockPdfText = "P".repeat(30000);
     const stream = buildSSEStream([chatDelta("pdf summarized"), chatStop()]);
     const fetchMock = llamaFetch(async (_input: RequestInfo, init?: RequestInit) => {
@@ -1705,11 +1753,17 @@ describe("streamProxy", () => {
     const payloadUserMsg = capturedBody.messages.find((message: any) => message.role === "user");
 
     expect(userMsg).toBeDefined();
-    expect(userMsg?.rawContent.length).toBeLessThan(13000);
-    expect(userMsg?.rawContent).toContain(
+    expect(userMsg?.content).toBe("Summarize the PDF");
+    expect(userMsg?.rawContent).toBe("Summarize the PDF");
+    expect(userMsg?.attachments?.[0]?.textTruncated).toBe(true);
+    expect(payloadUserMsg.content.length).toBeLessThan(13000);
+    expect(payloadUserMsg.content).toContain(
+      '<attached_file name="large.pdf" mime_type="application/pdf" truncated="true"',
+    );
+    expect(payloadUserMsg.content).toContain(
       "Attachment text truncated: kept 12000 of 30001 characters.",
     );
-    expect(payloadUserMsg.content.length).toBeLessThan(13000);
+    expect(payloadUserMsg.content).toContain("</attached_file>\n\nSummarize the PDF");
     expect(payloadUserMsg.content).not.toContain("P".repeat(15000));
 
     mockPdfText = "PDF text";
@@ -3287,6 +3341,149 @@ describe("streamProxy", () => {
     } finally {
       debugSpy.mockRestore();
       infoSpy.mockRestore();
+    }
+  });
+
+  it("ignores pre-prefill <think>\\n emitted during prompt_progress so thinking duration excludes prefill and cancel cleans up empty rows", async () => {
+    const wsHubModule = await import("../../src/server/wsHub");
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const broadcastSpy = spyOn(wsHubModule, "broadcast").mockImplementation((frame) => {
+      sentFrames.push(frame as unknown as Record<string, unknown>);
+    });
+    const encoder = new TextEncoder();
+    try {
+      globalThis.fetch = asFetch(
+        llamaFetch(async () => {
+          const body = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              // Exact sequence observed from llama-server b12987 on Qwen 3.5 with return_progress: true.
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    prompt_progress: { total: 1107, cache: 0, processed: 0, time_ms: 0 },
+                    choices: [{ delta: { content: "<think>\n" } }],
+                    timings: { prompt_n: 0, predicted_n: 0 },
+                  })}\n\n`,
+                ),
+              );
+              await Bun.sleep(90);
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    prompt_progress: { total: 1107, cache: 0, processed: 1107, time_ms: 90 },
+                    choices: [{ delta: { role: "assistant", content: null } }],
+                    timings: { prompt_n: 1107, predicted_n: 0 },
+                  })}\n\n`,
+                ),
+              );
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    choices: [{ delta: { content: "Actual reasoning" } }],
+                    timings: { prompt_n: 1107, predicted_n: 1, predicted_per_second: 50 },
+                  })}\n\n`,
+                ),
+              );
+              await Bun.sleep(10);
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    choices: [{ delta: { content: "</think>Visible answer" } }],
+                    timings: { prompt_n: 1107, predicted_n: 4, predicted_per_second: 50 },
+                  })}\n\n`,
+                ),
+              );
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    choices: [{ delta: {}, finish_reason: "stop" }],
+                    timings: {
+                      cache_n: 0,
+                      prompt_n: 1107,
+                      prompt_ms: 90,
+                      predicted_n: 4,
+                      predicted_ms: 15,
+                      predicted_per_second: 50,
+                    },
+                  })}\n\n`,
+                ),
+              );
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+              controller.close();
+            },
+          });
+          return new Response(body, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }),
+      );
+
+      const chat = await createChat("Pre-prefill Think Guard");
+      await proxyCompletion({ chatId: chat.id, content: "Describe photo", attachments: [] });
+      await waitForGenerationIdle();
+
+      // No whitespace-only token frame should have been broadcast before the first real thinking token.
+      const tokenFrames = sentFrames.filter((frame) => frame["type"] === "token");
+      expect(tokenFrames.length).toBeGreaterThanOrEqual(2);
+      expect(tokenFrames[0]?.["thinkingDelta"]).toBe("Actual reasoning");
+
+      const reloaded = await getChat(chat.id);
+      const assistantMsg = reloaded?.messages?.find((m) => m.role === "assistant");
+      expect(assistantMsg?.thinkingContent).toBe("Actual reasoning");
+      expect(assistantMsg?.content).toBe("Visible answer");
+      // Thinking duration must exclude the 90ms prefill pause!
+      expect(assistantMsg?.metrics?.thinkingDurationMs).toBeDefined();
+      expect(assistantMsg?.metrics?.thinkingDurationMs ?? 999).toBeLessThan(70);
+
+      // Cancelling during prefill after <think>\n (0 predicted tokens) must delete the empty assistant row.
+      const chatCancel = await createChat("Cancel During Prefill Think");
+      let streamStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        streamStarted = resolve;
+      });
+      globalThis.fetch = asFetch(
+        llamaFetch(async (_input: RequestInfo, init?: RequestInit) => {
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    prompt_progress: { total: 12701, cache: 0, processed: 0, time_ms: 0 },
+                    choices: [{ delta: { content: "<think>\n" } }],
+                    timings: { prompt_n: 0, predicted_n: 0 },
+                  })}\n\n`,
+                ),
+              );
+              streamStarted();
+              init?.signal?.addEventListener(
+                "abort",
+                () => {
+                  controller.error(new DOMException("Aborted", "AbortError"));
+                },
+                { once: true },
+              );
+            },
+          });
+          return new Response(body, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }),
+      );
+
+      await proxyCompletion({ chatId: chatCancel.id, content: "Describe video", attachments: [] });
+      await started;
+      await Bun.sleep(20);
+      for (const [id] of getActiveGenerations()) {
+        abortGeneration(id, "cancelled");
+      }
+      await waitForGenerationIdle();
+
+      const afterCancel = await getChat(chatCancel.id);
+      expect(afterCancel?.messages?.filter((m) => m.role === "assistant")).toHaveLength(0);
+    } finally {
+      broadcastSpy.mockRestore();
     }
   });
 });

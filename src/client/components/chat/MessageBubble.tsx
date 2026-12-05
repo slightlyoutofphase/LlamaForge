@@ -4,7 +4,7 @@
  * Handles markdown rendering, tool call cards, thinking blocks, and message action toolbars.
  */
 
-import { Check, FileText, X } from "lucide-react";
+import { Check, FileText, Loader2, X } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
@@ -272,8 +272,35 @@ export function resolveVideoAttachmentSrc(
  */
 export function resolveEditableMessageContent(message: ChatMessage): string {
   if (message.content.length > 0) return message.content;
-  if (message.thinkingContent) return "";
+  if (message.thinkingContent?.trim()) return "";
   return message.rawContent || "";
+}
+
+/**
+ * Isolated leaf indicator shown above an empty streaming assistant bubble while
+ * `llama-server` is still evaluating prompt / multimodal tokens (`prompt_progress`).
+ * Subscribing to `generationStats` here avoids re-rendering historical bubbles.
+ *
+ * @returns Compact prefill progress pill, or `null` when generation has started.
+ */
+function PrefillStatusIndicator() {
+  const generationStats = useAppStore((s) => s.generationStats);
+  const total = generationStats?.promptProgressTotal;
+  const processed = generationStats?.promptProgressProcessed ?? 0;
+  const hasProgress =
+    generationStats?.totalPredicted === undefined && typeof total === "number" && total > 0;
+  if (!hasProgress) return null;
+  const pct = Math.min(100, Math.round((processed / total) * 100));
+  return (
+    <div
+      data-testid="prefill-progress-indicator"
+      className="mb-2 inline-flex items-center gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)]/50 px-3 py-1.5 font-mono text-xs text-[var(--color-text-muted)]">
+      <Loader2 size={12} className="animate-spin text-[var(--color-accent)] shrink-0" />
+      <span>
+        Processing prompt ({processed.toLocaleString()} / {total.toLocaleString()} tokens · {pct}%)
+      </span>
+    </div>
+  );
 }
 
 /**
@@ -344,8 +371,8 @@ export const MessageBubble = React.memo(
     );
 
     const textareaRef = useRef<HTMLTextAreaElement>(null);
-    const renderedContent =
-      message.content || (message.thinkingContent ? "" : message.rawContent) || "";
+    const hasThinking = Boolean(message.thinkingContent?.trim());
+    const renderedContent = message.content || (hasThinking ? "" : message.rawContent) || "";
     const markdownContent = useThrottledValue(
       renderedContent,
       STREAMING_MARKDOWN_INTERVAL_MS,
@@ -365,14 +392,6 @@ export const MessageBubble = React.memo(
           : message.role === "user"
             ? "max-w-[85%] rounded-3xl p-5 shadow-sm text-base bg-[var(--color-surface-elevated)] border border-[var(--color-border)] text-[var(--color-text-primary)] rounded-tr-sm"
             : "max-w-[85%] rounded-3xl p-5 shadow-sm text-base bg-transparent text-[var(--color-text-primary)] rounded-tl-sm";
-
-    const editableContent = resolveEditableMessageContent(message);
-
-    useEffect(() => {
-      if (!isEditing) {
-        setEditContent(editableContent);
-      }
-    }, [editableContent, isEditing]);
 
     useEffect(() => {
       if (isEditing && textareaRef.current) {
@@ -456,7 +475,7 @@ export const MessageBubble = React.memo(
             className={`flex flex-wrap gap-2 max-w-[85%] ${message.role === "user" ? "ml-auto justify-end" : "justify-start"} mb-2`}>
             {message.attachments.map((att) => {
               if (isExtractedVideoAudioAttachment(att)) return null;
-              if (att.mimeType.startsWith("image/")) {
+              if (att.filePath && att.mimeType.startsWith("image/")) {
                 return (
                   <img
                     key={att.id}
@@ -467,7 +486,7 @@ export const MessageBubble = React.memo(
                   />
                 );
               }
-              if (att.mimeType.startsWith("audio/")) {
+              if (att.filePath && att.mimeType.startsWith("audio/")) {
                 return (
                   <audio
                     key={att.id}
@@ -478,7 +497,7 @@ export const MessageBubble = React.memo(
                   </audio>
                 );
               }
-              if (att.mimeType.startsWith("video/")) {
+              if (att.filePath && att.mimeType.startsWith("video/")) {
                 const videoSrc = resolveVideoAttachmentSrc(att.filePath, isGenerating);
                 return (
                   <video
@@ -493,11 +512,34 @@ export const MessageBubble = React.memo(
                   </video>
                 );
               }
+              if (att.filePath) {
+                return (
+                  <a
+                    key={att.id}
+                    href={`/api/attachments/${encodeAttachmentPath(att.filePath)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={`Open ${att.fileName}`}
+                    className="px-3 py-2 border border-[var(--color-border)] bg-[var(--color-surface-elevated)] hover:border-[var(--color-accent)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] transition-colors rounded-lg shadow-sm text-xs flex items-center gap-2">
+                    <FileText size={14} className="shrink-0 text-[var(--color-accent)]" />
+                    <span className="truncate max-w-[260px]">{att.fileName}</span>
+                    {att.textTruncated ? (
+                      <span
+                        data-testid="attachment-truncated"
+                        className="text-[var(--color-text-muted)]">
+                        {" "}
+                        (truncated)
+                      </span>
+                    ) : null}
+                  </a>
+                );
+              }
               return (
                 <div
                   key={att.id}
-                  className="px-3 py-2 border border-[var(--color-border)] bg-[var(--color-surface-elevated)] fill-[var(--color-text-muted)] text-[var(--color-text-muted)] rounded-lg shadow-sm text-xs flex items-center gap-2">
-                  <FileText size={14} /> {att.fileName}
+                  className="px-3 py-2 border border-[var(--color-border)] bg-[var(--color-surface-elevated)] text-[var(--color-text-muted)] rounded-lg shadow-sm text-xs flex items-center gap-2">
+                  <FileText size={14} className="shrink-0" />
+                  <span className="truncate max-w-[260px]">{att.fileName}</span>
                   {att.textTruncated ? (
                     <span data-testid="attachment-truncated"> (truncated)</span>
                   ) : null}
@@ -519,7 +561,7 @@ export const MessageBubble = React.memo(
               onKeyDown={(e) => {
                 if (e.key === "Escape") {
                   setIsEditing(false);
-                  setEditContent(editableContent);
+                  setEditContent(resolveEditableMessageContent(message));
                 } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                   saveEdit();
                 }
@@ -530,7 +572,7 @@ export const MessageBubble = React.memo(
                 type="button"
                 onClick={() => {
                   setIsEditing(false);
-                  setEditContent(editableContent);
+                  setEditContent(resolveEditableMessageContent(message));
                 }}
                 className="px-3 py-1.5 text-xs font-semibold rounded hover:bg-[var(--color-surface)] text-[var(--color-text-muted)] flex items-center">
                 <X size={14} className="mr-1" /> Cancel
@@ -546,9 +588,14 @@ export const MessageBubble = React.memo(
           </div>
         ) : (
           <>
-            {message.role === "assistant" && message.thinkingContent && (
+            {message.role === "assistant" &&
+              Boolean(isStreaming) &&
+              !renderedContent &&
+              !hasThinking &&
+              !(toolCalls && toolCalls.length > 0) && <PrefillStatusIndicator />}
+            {message.role === "assistant" && hasThinking && (
               <ThinkingBlock
-                content={message.thinkingContent}
+                content={message.thinkingContent ?? ""}
                 isLive={isThinkingTraceLive(
                   !!isStreaming,
                   message.thinkingContent,
@@ -559,21 +606,25 @@ export const MessageBubble = React.memo(
                 durationMs={metrics?.thinkingDurationMs}
               />
             )}
-            <div
-              data-bubble-style={bubbleStyle}
-              data-testid="message-bubble-shell"
-              className={bubbleClassName}>
-              {message.role === "user" ? (
-                <div data-testid="user-message-text" className="whitespace-pre-wrap break-words">
-                  {renderedContent}
-                </div>
-              ) : (
-                <AssistantMarkdownBody
-                  content={markdownContent}
-                  isStreaming={Boolean(isStreaming)}
-                />
-              )}
-            </div>
+            {(message.role !== "user" ||
+              renderedContent.length > 0 ||
+              !(message.attachments && message.attachments.length > 0)) && (
+              <div
+                data-bubble-style={bubbleStyle}
+                data-testid="message-bubble-shell"
+                className={bubbleClassName}>
+                {message.role === "user" ? (
+                  <div data-testid="user-message-text" className="whitespace-pre-wrap break-words">
+                    {renderedContent}
+                  </div>
+                ) : (
+                  <AssistantMarkdownBody
+                    content={markdownContent}
+                    isStreaming={Boolean(isStreaming)}
+                  />
+                )}
+              </div>
+            )}
             {message.role === "assistant" && metrics && !isStreaming && (
               <ResponseStatusBar metrics={metrics} />
             )}

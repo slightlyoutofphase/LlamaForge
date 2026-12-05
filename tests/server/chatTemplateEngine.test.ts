@@ -489,6 +489,42 @@ describe("chatTemplateEngine", () => {
       expect(state.prevThinking).toBe("step 1");
     });
 
+    it("strips leading whitespace right after <think> so pre-prefill <think>\\n does not emit an empty thinking delta", () => {
+      const state = {
+        fullRawContent: "",
+        prevContent: "",
+        prevThinking: "",
+        usedNativeReasoning: false,
+      };
+      const prePrefill = applyAssistantStreamDelta(state, "<think>\n", "", "<think>", "</think>");
+      expect(prePrefill).toEqual({
+        contentDelta: "",
+        thinkingDelta: "",
+        isThinking: true,
+      });
+      expect(state.prevThinking).toBe("");
+
+      const firstToken = applyAssistantStreamDelta(state, "Analyze", "", "<think>", "</think>");
+      expect(firstToken).toEqual({
+        contentDelta: "",
+        thinkingDelta: "Analyze",
+        isThinking: true,
+      });
+
+      const close = applyAssistantStreamDelta(state, "</think>Done", "", "<think>", "</think>");
+      expect(close).toEqual({
+        contentDelta: "Done",
+        thinkingDelta: "",
+        isThinking: false,
+      });
+
+      expect(parseThinkTags("<think>\n\nPlan</think>Done", "<think>", "</think>")).toEqual({
+        content: "Done",
+        thinking: "Plan",
+        isThinking: false,
+      });
+    });
+
     it("parses long character-by-character streams incrementally without quadratic slowdown", () => {
       const state = {
         fullRawContent: "",

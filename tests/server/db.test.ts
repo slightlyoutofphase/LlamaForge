@@ -31,6 +31,15 @@ describe("db configuration", () => {
     expect(tableNames).toContain("model_cache");
     expect(tableNames).toContain("settings");
 
+    const indexes = db
+      .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='index'")
+      .all()
+      .map((row) => row.name);
+    expect(indexes).toContain("idx_attachments_file_path");
+
+    expect(db.query<{ synchronous: number }, []>("PRAGMA synchronous").get()?.synchronous).toBe(1);
+    expect(db.query<{ temp_store: number }, []>("PRAGMA temp_store").get()?.temp_store).toBe(2);
+
     const messageColumns = db
       .query<{ name: string }, []>("PRAGMA table_info(messages)")
       .all()

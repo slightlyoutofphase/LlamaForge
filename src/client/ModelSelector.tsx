@@ -5,7 +5,7 @@
 
 import { clsx } from "clsx";
 import { ChevronDown, Cpu, Database, Play, Square } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { modelOptionLabel, presetMenuLabels } from "../shared/presetNames";
 import { loadPresetsForModel, pickLoadPresetForModel } from "../shared/presetScope";
 import { metadataHasToolCalling } from "../shared/templateCapabilities";
@@ -49,7 +49,17 @@ export function ModelSelector() {
     }
   }, [selectedPresets]);
 
-  const catalog = models.filter((model) => !model.metadata?.isDraftModel);
+  const catalog = useMemo(() => models.filter((model) => !model.metadata?.isDraftModel), [models]);
+  const modelCards = useMemo(
+    () =>
+      catalog.map((model) => {
+        const label = modelOptionLabel(model, catalog);
+        const modelPresets = loadPresetsForModel(loadPresets ?? [], model.primaryPath);
+        const presetLabels = presetMenuLabels(modelPresets);
+        return { model, label, modelPresets, presetLabels };
+      }),
+    [catalog, loadPresets],
+  );
   const unloadDisabled = isGenerating || isWaitingForToolApproval;
 
   /**
@@ -114,7 +124,7 @@ export function ModelSelector() {
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {catalog.length === 0 ? (
+          {modelCards.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-24 text-[var(--color-text-muted)] bg-[var(--color-surface)] border border-[var(--color-border)] rounded-2xl border-dashed">
               <Database size={48} className="opacity-30 mb-4" />
               <p className="text-sm font-mono">
@@ -123,11 +133,13 @@ export function ModelSelector() {
               </p>
             </div>
           ) : (
-            catalog.map((model) => {
+            modelCards.map(({ model, label, modelPresets, presetLabels }) => {
               const isLoaded = loadedModel?.primaryPath === model.primaryPath;
-              const label = modelOptionLabel(model, catalog);
-              const modelPresets = loadPresetsForModel(loadPresets ?? [], model.primaryPath);
-              const presetLabels = presetMenuLabels(modelPresets);
+              const selectedPreset = pickLoadPresetForModel(
+                modelPresets,
+                model.primaryPath,
+                selectedPresets[model.primaryPath],
+              );
 
               return (
                 <div
@@ -201,13 +213,7 @@ export function ModelSelector() {
                       <select
                         aria-label={`Load preset for ${label}`}
                         disabled={serverStatus !== "idle" || isLoaded}
-                        value={
-                          pickLoadPresetForModel(
-                            loadPresets ?? [],
-                            model.primaryPath,
-                            selectedPresets[model.primaryPath],
-                          )?.id ?? ""
-                        }
+                        value={selectedPreset?.id ?? ""}
                         onChange={(e) =>
                           setSelectedPresets((prev) => ({
                             ...prev,
@@ -236,13 +242,7 @@ export function ModelSelector() {
                         type="button"
                         onClick={() => handleLoadGuard(model)}
                         disabled={
-                          serverStatus !== "idle" ||
-                          isLoaded ||
-                          pickLoadPresetForModel(
-                            loadPresets ?? [],
-                            model.primaryPath,
-                            selectedPresets[model.primaryPath],
-                          ) === undefined
+                          serverStatus !== "idle" || isLoaded || selectedPreset === undefined
                         }
                         className={clsx(
                           "inline-flex items-center justify-center w-full sm:w-auto px-6 py-2 rounded-xl font-bold text-sm transition-all",

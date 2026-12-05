@@ -20,7 +20,7 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useLoadPresets, useSettings } from "../../queries";
 import { useAppStore } from "../../store";
 import { useUiStore } from "../../uiStore";
@@ -51,11 +51,23 @@ export function ModelLibraryPanel() {
       onAfterNewChatSwitch: () => setRightPanelView(null),
     });
 
-  const catalog = models.filter((model) => !model.metadata?.isDraftModel);
-  const filteredModels = catalog.filter((model) => {
-    const haystack = `${modelOptionLabel(model, catalog)} ${model.modelName} ${model.primaryPath}`;
-    return haystack.toLowerCase().includes(search.toLowerCase());
-  });
+  const catalog = useMemo(() => models.filter((model) => !model.metadata?.isDraftModel), [models]);
+  const modelCards = useMemo(
+    () =>
+      catalog.map((model) => {
+        const label = modelOptionLabel(model, catalog);
+        const modelPresets = loadPresetsForModel(loadPresets ?? [], model.primaryPath);
+        const presetLabels = presetMenuLabels(modelPresets);
+        const searchable = `${label} ${model.modelName} ${model.primaryPath}`.toLowerCase();
+        return { model, label, modelPresets, presetLabels, searchable };
+      }),
+    [catalog, loadPresets],
+  );
+  const filteredModels = useMemo(() => {
+    const query = search.toLowerCase();
+    if (!query) return modelCards;
+    return modelCards.filter((card) => card.searchable.includes(query));
+  }, [modelCards, search]);
 
   const selectedModel = models.find((m) => m.primaryPath === selectedPath);
   const requestInFlight = isGenerating || isWaitingForToolApproval || serverStatus === "loading";
@@ -148,12 +160,9 @@ export function ModelLibraryPanel() {
             <p className="text-sm">No models found in the registry.</p>
           </div>
         ) : (
-          filteredModels.map((model) => {
+          filteredModels.map(({ model, label, modelPresets, presetLabels }) => {
             const isLoaded = loadedModel?.primaryPath === model.primaryPath;
             const isSelected = selectedPath === model.primaryPath;
-            const label = modelOptionLabel(model, catalog);
-            const modelPresets = loadPresetsForModel(loadPresets ?? [], model.primaryPath);
-            const presetLabels = presetMenuLabels(modelPresets);
 
             return (
               <div key={model.primaryPath} className="space-y-2">

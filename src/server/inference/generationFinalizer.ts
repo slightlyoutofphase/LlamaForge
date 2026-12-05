@@ -230,7 +230,7 @@ export class GenerationFinalizer {
    * @returns Closed thinking duration in ms when finished, otherwise `undefined`.
    */
   recordThinkingProgress(thinkingDelta: string, isThinking: boolean): number | undefined {
-    if (thinkingDelta && this.thinkingStartedAt === null) {
+    if (thinkingDelta.trim().length > 0 && this.thinkingStartedAt === null) {
       this.thinkingStartedAt = Date.now();
     }
     if (this.thinkingStartedAt !== null && !isThinking && this.thinkingEndedAt === null) {
@@ -278,7 +278,7 @@ export class GenerationFinalizer {
         >("SELECT content, thinking_content, tool_calls_json FROM messages WHERE id = ?")
         .get(this.assistantMessageId);
       const hasContent = Boolean(row?.content);
-      const hasThinking = Boolean(row?.thinking_content);
+      const hasThinking = Boolean(row?.thinking_content?.trim());
       const hasToolCalls = Boolean(row?.tool_calls_json);
       if (row && !hasContent && !hasThinking && !hasToolCalls) {
         db.prepare("DELETE FROM messages WHERE id = ?").run(this.assistantMessageId);

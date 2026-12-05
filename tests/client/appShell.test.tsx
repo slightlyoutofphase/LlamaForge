@@ -180,17 +180,21 @@ describe("App shell settings", () => {
     });
   });
 
-  it("shows the model load overlay over the shell while a model is loading", async () => {
+  it("shows the model load overlay progress bar over the shell while a model is loading", async () => {
     useAppStore.setState({
       ...defaultAppState,
       serverStatus: "loading",
+      loadProgress: 42,
+      loadProgressStage: "text_model",
+      loadProgressDetail: "Loading model weights",
     });
 
     await renderApp();
 
     expect(screen.getByText("Loading model")).toBeTruthy();
-    expect(screen.queryByText("42%")).toBeNull();
-    expect(screen.queryByText("Loading tensor blocks")).toBeNull();
+    expect(screen.getByText("42%")).toBeTruthy();
+    expect(screen.getByText("Loading model weights")).toBeTruthy();
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("42");
     expect(screen.getByRole("alertdialog")).toBeTruthy();
   });
 

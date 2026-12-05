@@ -268,10 +268,12 @@ function openAndProbeDb(resolvedPath: string): { db: Database; currentVersion: n
   try {
     db.exec("PRAGMA busy_timeout = 5000;");
     db.exec("PRAGMA foreign_keys = ON;");
+    db.exec("PRAGMA temp_store = MEMORY;");
     const currentVersion =
       db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
     if (currentVersion <= LATEST_DB_VERSION) {
       db.exec("PRAGMA journal_mode = WAL;");
+      db.exec("PRAGMA synchronous = NORMAL;");
     }
     db.query("SELECT count(*) FROM sqlite_master").get();
     return { db, currentVersion };
@@ -554,6 +556,7 @@ export function initDbSchema(db: Database): void {
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_chat_position ON messages(chat_id, position);");
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_position ON messages(position);");
   db.run("CREATE INDEX IF NOT EXISTS idx_attachments_message_id ON attachments(message_id);");
+  db.run("CREATE INDEX IF NOT EXISTS idx_attachments_file_path ON attachments(file_path);");
   try {
     db.run("ALTER TABLE attachments ADD COLUMN text_truncated INTEGER NOT NULL DEFAULT 0");
   } catch (err: unknown) {

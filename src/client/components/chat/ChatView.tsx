@@ -191,6 +191,9 @@ const assistantToolCallCache = new Map<
   { raw: string | undefined; parsed: ReturnType<typeof parseToolCallsJson> }
 >();
 
+/** Shared empty map reused when a chat has no tool-result messages so memoized bubbles keep identity equality. */
+const EMPTY_TOOL_RESULTS: ReadonlyMap<string, ChatMessage> = new Map();
+
 /**
  * Parses assistant tool calls once per message until `toolCallsJson` changes.
  *
@@ -411,14 +414,32 @@ export function ChatView() {
   );
   const bubbleStyle = settings?.chatBubbleStyle ?? "bubble";
   const visibleMessages = useMemo(() => messages.filter((msg) => msg.role !== "tool"), [messages]);
+  const prevToolResultsRef = useRef<ReadonlyMap<string, ChatMessage>>(EMPTY_TOOL_RESULTS);
   const toolResultsByCallId = useMemo(() => {
-    const results = new Map<string, ChatMessage>();
+    let next: Map<string, ChatMessage> | null = null;
     for (const message of messages) {
       if (message.role === "tool" && message.toolCallId) {
-        results.set(message.toolCallId, message);
+        if (!next) next = new Map();
+        next.set(message.toolCallId, message);
       }
     }
-    return results;
+    if (!next) {
+      prevToolResultsRef.current = EMPTY_TOOL_RESULTS;
+      return EMPTY_TOOL_RESULTS;
+    }
+    const prev = prevToolResultsRef.current;
+    if (prev.size === next.size) {
+      let identical = true;
+      for (const [callId, msg] of next) {
+        if (prev.get(callId) !== msg) {
+          identical = false;
+          break;
+        }
+      }
+      if (identical) return prev;
+    }
+    prevToolResultsRef.current = next;
+    return next;
   }, [messages]);
   const latestAssistantId = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -496,6 +517,10 @@ export function ChatView() {
   const activeInfPresetId = activeInfPreset?.id;
   const persistedInferencePresetId = currentChatMetadata?.inferencePresetId;
   const hasChatMetadata = Boolean(currentChatMetadata);
+  const handleSendMessage = useCallback(
+    (content: string, files: File[]) => sendMessage(content, files, activeInfPresetId),
+    [sendMessage, activeInfPresetId],
+  );
 
   useEffect(() => {
     if (!currentChatId || !activeInfPresetId || !hasChatMetadata) return;
@@ -1270,7 +1295,7 @@ export function ChatView() {
           <InputBar
             key={chatId}
             conversationId={chatId}
-            onSend={(content, files) => sendMessage(content, files, activeInfPreset?.id)}
+            onSend={handleSendMessage}
             isGenerating={isGenerating || isWaitingForToolApproval}
             isSending={isSending}
             isActive={active}

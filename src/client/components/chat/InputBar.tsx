@@ -5,7 +5,7 @@
 
 import { Loader2, Paperclip, Plus, Send, X } from "lucide-react";
 import type React from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useDropzone } from "react-dropzone";
 import { useAppStore } from "../../store";
 
@@ -17,6 +17,14 @@ interface PendingAttachment {
 
 const MAX_COMPOSER_FILES = 5;
 const MAX_COMPOSER_FILE_BYTES = 10 * 1024 * 1024;
+/** Stable MIME allowlist passed to `useDropzone` so renders never churn its config object. */
+const COMPOSER_ACCEPT: Record<string, string[]> = {
+  "image/*": [],
+  "audio/*": [],
+  "video/*": [],
+  "application/pdf": [],
+  "text/*": [],
+};
 
 /**
  * Creates a local preview URL for attachments that can be rendered inline.
@@ -94,7 +102,7 @@ interface InputBarProps {
  * @param props - The component properties: {@link InputBarProps}.
  * @returns The rendered React element.
  */
-export function InputBar({
+export const InputBar = memo(function InputBar({
   onSend,
   isGenerating,
   isSending = false,
@@ -185,13 +193,7 @@ export function InputBar({
     noKeyboard: true,
     disabled: composerLocked || isGenerating || isSending,
     maxFiles: MAX_COMPOSER_FILES,
-    accept: {
-      "image/*": [],
-      "audio/*": [],
-      "video/*": [],
-      "application/pdf": [],
-      "text/*": [],
-    },
+    accept: COMPOSER_ACCEPT,
   });
 
   /**
@@ -364,4 +366,4 @@ export function InputBar({
       </div>
     </div>
   );
-}
+});

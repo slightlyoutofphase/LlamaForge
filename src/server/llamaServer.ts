@@ -15,11 +15,17 @@ import { isGemma4Architecture } from "../shared/thinkingTags";
 import type { LlamaServerStatus, ModelLoadConfig, ThinkingTagConfig } from "../shared/types";
 import { parseGgufMetadata } from "./ggufReader";
 import { logDebug, logError, logInfo, logWarn, shouldEmitLog } from "./logger";
+import {
+  formatLoadStageDetail,
+  type ModelLoadProgressSnapshot,
+  type StageByteWeights,
+  watchModelLoadProgress,
+} from "./modelLoadProgress";
 import { resetTokenCountCache } from "./overflow";
 import { attachChildProcessToParentLifetime } from "./windowsLifetime";
 import { getAppDataDir } from "./persistence/db";
 import { findFreePort } from "./utils/network";
-import { broadcastLog, broadcastStatus } from "./wsHub";
+import { broadcastLoadProgress, broadcastLog, broadcastStatus } from "./wsHub";
 
 let proc: Subprocess<"ignore", "pipe", "pipe"> | null = null;
 /** PID of the spawned llama-server, kept until the process tree is confirmed dead. */
@@ -29,6 +35,7 @@ let currentConfig: ModelLoadConfig | null = null;
 let currentThinkingTagOverride: ThinkingTagConfig | undefined;
 let activeTempJinjaPath: string | undefined;
 let currentStatus: LlamaServerStatus = "idle";
+let currentLoadProgress: ModelLoadProgressSnapshot | null = null;
 let loadingLock = false;
 /** Active model-load promise so unload/switch can wait for an interrupted load to release the lock. */
 let loadPromise: Promise<number> | null = null;
@@ -322,7 +329,47 @@ export function getRecentServerLogs(limit: number = 20): string[] {
  */
 function setStatus(status: LlamaServerStatus): void {
   currentStatus = status;
+  if (status !== "loading") {
+    currentLoadProgress = null;
+  }
   broadcastStatus(status);
+}
+
+/**
+ * Publishes an updated model-load progress snapshot and broadcasts it over WebSocket.
+ *
+ * @param snapshot - Normalized loading stage and percentage.
+ * @returns No return value.
+ */
+function publishLoadProgress(snapshot: ModelLoadProgressSnapshot): void {
+  currentLoadProgress = snapshot;
+  broadcastLoadProgress(snapshot.progress, snapshot.stage, snapshot.detail);
+}
+
+/**
+ * Collects on-disk byte sizes for the text model and optional projector/draft sidecars
+ * so multi-stage progress bars weight each stage proportionally to bytes loaded.
+ *
+ * @param config - Active model load configuration.
+ * @returns Stage byte weights for any files whose sizes can be read.
+ */
+function collectStageByteWeights(config: ModelLoadConfig): StageByteWeights {
+  const weights: StageByteWeights = {};
+  const recordSize = (stage: string, filePath: string | undefined): void => {
+    if (!filePath) return;
+    try {
+      const size = Bun.file(filePath).size;
+      if (Number.isFinite(size) && size > 0) {
+        weights[stage] = size;
+      }
+    } catch {
+      // Missing or inaccessible path falls back to default stage weights.
+    }
+  };
+  recordSize("text_model", config.modelPath);
+  recordSize("mmproj_model", config.mmProjPath);
+  recordSize("spec_model", config.specDraftModelPath);
+  return weights;
 }
 
 /**
@@ -331,7 +378,12 @@ function setStatus(status: LlamaServerStatus): void {
  * @returns An object containing the current status string, active port, and current model configuration.
  */
 export function getServerStatus() {
-  return { status: currentStatus, port: activePort, config: currentConfig };
+  return {
+    status: currentStatus,
+    port: activePort,
+    config: currentConfig,
+    ...(currentLoadProgress ? { loadProgress: currentLoadProgress } : {}),
+  };
 }
 
 /**
@@ -666,12 +718,18 @@ export function loadModel(
       }
 
       setStatus("loading");
+      publishLoadProgress({
+        progress: null,
+        stage: "starting",
+        detail: formatLoadStageDetail("starting"),
+      });
       logInfo("Starting model load sequence", {
         model: config.modelPath,
         contextSize: config.contextSize,
       });
 
       const persistedConfig: ModelLoadConfig = { ...config };
+      const stageBytes = collectStageByteWeights(persistedConfig);
 
       currentConfig = persistedConfig;
       currentThinkingTagOverride = thinkingTagOverride;
@@ -750,7 +808,10 @@ export function loadModel(
         consumeLogs(spawnedProc.stderr, "server");
         consumeLogs(spawnedProc.stdout, "server");
 
-        const isReady = await waitForHealthCheck(spawnedProc, port);
+        const isReady = await waitForHealthCheck(spawnedProc, port, {
+          stageBytes,
+          useMmap: !persistedConfig.noMmap,
+        });
         if (
           isReady &&
           !loadCancelRequested &&
@@ -781,6 +842,11 @@ export function loadModel(
           await stopCurrentServerProcess();
           clearBootLogs();
           setStatus("loading");
+          publishLoadProgress({
+            progress: null,
+            stage: "starting",
+            detail: formatLoadStageDetail("starting"),
+          });
           searchMinPort = port + 1;
           continue;
         }
@@ -861,11 +927,12 @@ export function loadModel(
 async function waitForHealthCheck(
   target: Subprocess<"ignore", "pipe", "pipe">,
   port: number,
+  progressOptions?: { stageBytes?: StageByteWeights; useMmap?: boolean },
 ): Promise<boolean> {
   // A large model on a slow disk can stay healthy-but-not-ready well past a minute.
-  // Keep polling while the process is alive and its log is still moving. A dead
-  // process fails immediately. A quiet process fails after a few minutes. The
-  // ceiling stops a load that logs forever without ever opening the port.
+  // Keep polling while the process is alive and its log or /models/sse stream is still
+  // moving. A dead process fails immediately. A quiet process fails after a few minutes.
+  // The ceiling stops a load that logs forever without ever opening the port.
   const READY_CEILING_MS = 10 * 60 * 1000;
   const QUIET_FAIL_MS = 3 * 60 * 1000;
   const startedAt = Date.now();
@@ -873,35 +940,54 @@ async function waitForHealthCheck(
   let lastProgressAt = startedAt;
   let attempt = 0;
 
-  while (Date.now() - startedAt < READY_CEILING_MS) {
-    if (loadCancelRequested || proc !== target || target.exitCode !== null) {
-      return false;
-    }
-    try {
-      if (await probeHealthEndpoint(port)) {
-        return !loadCancelRequested && proc === target && target.exitCode === null;
+  const progressAbort = new AbortController();
+  void watchModelLoadProgress({
+    port,
+    signal: progressAbort.signal,
+    stageBytes: progressOptions?.stageBytes,
+    useMmap: progressOptions?.useMmap,
+    onSnapshot: (snapshot) => {
+      if (loadCancelRequested || proc !== target || target.exitCode !== null) return;
+      lastProgressAt = Date.now();
+      publishLoadProgress(snapshot);
+    },
+  }).catch(() => {
+    // /models/sse is best-effort; health polling remains the readiness source of truth.
+  });
+
+  try {
+    while (Date.now() - startedAt < READY_CEILING_MS) {
+      if (loadCancelRequested || proc !== target || target.exitCode !== null) {
+        return false;
       }
-    } catch {
-      // Ignore network errors while booting
+      try {
+        if (await probeHealthEndpoint(port)) {
+          return !loadCancelRequested && proc === target && target.exitCode === null;
+        }
+      } catch {
+        // Ignore network errors while booting
+      }
+
+      const now = Date.now();
+      const logCount = bootLogTotal;
+      if (logCount !== lastLogCount) {
+        lastLogCount = logCount;
+        lastProgressAt = now;
+      } else if (isLoadStalled({ now, startedAt, lastProgressAt, quietFailMs: QUIET_FAIL_MS })) {
+        logWarn("llama-server stopped reporting load progress before it became ready", { port });
+        return false;
+      }
+
+      const delay = attempt < 50 ? 100 : attempt < 130 ? 250 : 500;
+      attempt += 1;
+      await new Promise((resolve) => setTimeout(resolve, delay));
     }
 
-    const now = Date.now();
-    const logCount = bootLogTotal;
-    if (logCount !== lastLogCount) {
-      lastLogCount = logCount;
-      lastProgressAt = now;
-    } else if (isLoadStalled({ now, startedAt, lastProgressAt, quietFailMs: QUIET_FAIL_MS })) {
-      logWarn("llama-server stopped reporting load progress before it became ready", { port });
-      return false;
-    }
-
-    const delay = attempt < 50 ? 100 : attempt < 130 ? 250 : 500;
-    attempt += 1;
-    await new Promise((resolve) => setTimeout(resolve, delay));
+    logWarn("llama-server was still loading when the readiness ceiling elapsed", { port });
+    return false;
+  } finally {
+    progressAbort.abort();
   }
-
-  logWarn("llama-server was still loading when the readiness ceiling elapsed", { port });
-  return false;
 }
 
 /**

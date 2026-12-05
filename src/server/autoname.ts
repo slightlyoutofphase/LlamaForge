@@ -370,8 +370,14 @@ export async function triggerAutoname(
       return null;
     }
 
+    const rawUserText =
+      userMsg.content.trim().length > 0
+        ? userMsg.content
+        : userMsg.attachments?.length
+          ? `[Attached files: ${userMsg.attachments.map((att) => att.fileName).join(", ")}]`
+          : "";
     const userContent = sanitizeTranscriptSnippet(
-      userMsg.content.length > 500 ? `${userMsg.content.slice(0, 500)}...` : userMsg.content,
+      rawUserText.length > 500 ? `${rawUserText.slice(0, 500)}...` : rawUserText,
     );
     const asstContent = sanitizeTranscriptSnippet(
       asstMsg.content.length > 500 ? `${asstMsg.content.slice(0, 500)}...` : asstMsg.content,

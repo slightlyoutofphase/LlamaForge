@@ -81,26 +81,54 @@ function wantsHtmlDocument(req: Request): boolean {
   return accept.includes("text/html") || accept.includes("application/xhtml+xml");
 }
 
+/** Matches content-hashed Bun (`/chunk-<hash>.*`) or Vite (`/assets/<name>-<hash>.*`) assets. */
+const IMMUTABLE_HASHED_ASSET_PATTERN =
+  /^\/(?:chunk-[a-z0-9]+\.[a-z0-9]+|assets\/.+-[a-z0-9_-]{8,}\.[a-z0-9]+)$/i;
+
+/**
+ * Resolves the `Cache-Control` header value for a static production asset.
+ *
+ * Content-hashed JS/CSS/font bundles can be cached immutably; unhashed static
+ * files get a short cache window.
+ *
+ * @param pathname - Requested static asset pathname.
+ * @returns HTTP `Cache-Control` directive string.
+ */
+function staticAssetCacheControl(pathname: string): string {
+  return IMMUTABLE_HASHED_ASSET_PATTERN.test(pathname)
+    ? "public, max-age=31536000, immutable"
+    : "public, max-age=3600";
+}
+
 /**
  * Serves built frontend assets and SPA document fallbacks in production mode.
  *
  * @param req - Incoming HTTP request.
  * @param url - Parsed request URL.
+ * @param staticRootOverride - Optional directory containing the built client assets; defaults to `dist/client`.
  * @returns Static file or 404 response.
  */
-async function serveProductionStaticAsset(req: Request, url: URL): Promise<Response> {
+async function serveProductionStaticAsset(
+  req: Request,
+  url: URL,
+  staticRootOverride?: string,
+): Promise<Response> {
   if (!isStaticMethod(req.method)) {
     return new Response("Not Found", { status: 404 });
   }
 
-  const staticRoot = path.resolve(process.cwd(), "dist/client");
+  const staticRoot = path.resolve(staticRootOverride ?? path.resolve(process.cwd(), "dist/client"));
   const relativeUrlPath = url.pathname.replace(/^\/+/, "");
   const requestedPath = resolveContainedPath(staticRoot, relativeUrlPath);
 
   if (requestedPath) {
     const requestedFile = Bun.file(requestedPath);
     if (url.pathname !== "/" && (await requestedFile.exists())) {
-      return new Response(requestedFile);
+      return new Response(requestedFile, {
+        headers: {
+          "Cache-Control": staticAssetCacheControl(url.pathname),
+        },
+      });
     }
   } else if (isAssetLikePath(url.pathname)) {
     return new Response("Not Found", { status: 404 });
@@ -121,7 +149,11 @@ async function serveProductionStaticAsset(req: Request, url: URL): Promise<Respo
     return new Response("Not Found", { status: 404 });
   }
 
-  return new Response(indexFile);
+  return new Response(indexFile, {
+    headers: {
+      "Cache-Control": "no-cache",
+    },
+  });
 }
 
 /**
@@ -136,6 +168,8 @@ export type RouterServer = Pick<Server<unknown>, "upgrade">;
 export interface CreateRouterOptions {
   /** Shared model refresh coordinator; defaults to an isolated per-router coordinator. */
   modelCoordinator?: ModelRefreshCoordinator | undefined;
+  /** Optional directory for built production frontend assets; defaults to `dist/client`. */
+  staticRoot?: string | undefined;
 }
 
 /**
@@ -192,7 +226,7 @@ export function createRouter(options: CreateRouterOptions = {}) {
         !url.pathname.startsWith("/api/") &&
         !url.pathname.startsWith("/health")
       ) {
-        return serveProductionStaticAsset(req, url);
+        return serveProductionStaticAsset(req, url, options.staticRoot);
       }
 
       try {

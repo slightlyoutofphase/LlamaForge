@@ -192,15 +192,19 @@ async function collectHardwareInfo(): Promise<HardwareInfo> {
   const gpus: GpuInfo[] = [];
 
   if (process.platform === "win32" || process.platform === "linux") {
-    // Try nvidia-smi
-    let hasNvidia = false;
-    try {
-      const output = await execPromise([
+    // Probe NVIDIA and ROCm concurrently so hybrid hosts report all GPUs without serial latency.
+    const [nvidiaResult, rocmResult] = await Promise.allSettled([
+      execPromise([
         commandPaths.nvidiaSmi,
         "--query-gpu=memory.total,name",
         "--format=csv,noheader",
-      ]);
-      const lines = output.trim().split("\n");
+      ]),
+      execPromise([commandPaths.rocmSmi, "--showmeminfo", "vram", "--json"]),
+    ]);
+
+    let hasNvidia = false;
+    if (nvidiaResult.status === "fulfilled") {
+      const lines = nvidiaResult.value.trim().split("\n");
       for (const line of lines) {
         if (!line.trim()) continue;
         const parts = line.split(",");
@@ -223,29 +227,27 @@ async function collectHardwareInfo(): Promise<HardwareInfo> {
           }
         }
       }
-    } catch {
-      // Ignore
     }
 
-    // Try rocm-smi independently of NVIDIA detection so hybrid NVIDIA+AMD hosts report all GPUs.
-    try {
-      const output = await execPromise([commandPaths.rocmSmi, "--showmeminfo", "vram", "--json"]);
-      const parsed = JSON.parse(output);
-      for (const key of Object.keys(parsed)) {
-        if (key.startsWith("card")) {
-          const card = parsed[key];
-          const vramUsed = Number.parseFloat(card["VRAM Total Memory (B)"] || "0");
-          if (vramUsed > 0) {
-            gpus.push({
-              name: `AMD Radeon (${key})`,
-              vramBytes: vramUsed,
-              backend: "rocm",
-            });
+    if (rocmResult.status === "fulfilled") {
+      try {
+        const parsed = JSON.parse(rocmResult.value);
+        for (const key of Object.keys(parsed)) {
+          if (key.startsWith("card")) {
+            const card = parsed[key];
+            const vramUsed = Number.parseFloat(card["VRAM Total Memory (B)"] || "0");
+            if (vramUsed > 0) {
+              gpus.push({
+                name: `AMD Radeon (${key})`,
+                vramBytes: vramUsed,
+                backend: "rocm",
+              });
+            }
           }
         }
+      } catch {
+        // Ignore malformed rocm-smi output
       }
-    } catch {
-      // Ignore
     }
 
     if (!hasNvidia && process.platform === "win32" && gpus.length === 0) {

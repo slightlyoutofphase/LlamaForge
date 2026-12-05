@@ -3,7 +3,7 @@
  * LM Studio-style pill row showing per-message generation metrics.
  */
 
-import { Clock, Gauge, Hash, Sparkles } from "lucide-react";
+import { Clock, Gauge, Hash, Sparkles, Timer } from "lucide-react";
 import { formatDurationSeconds, formatStopReasonLabel } from "../../../shared/generationMetrics";
 import type { MessageMetrics } from "../../../shared/types";
 
@@ -35,7 +35,8 @@ function formatTokPerSec(tokensPerSecond: number): string {
  */
 export function ResponseStatusBar({ metrics }: ResponseStatusBarProps) {
   const stopLabel = formatStopReasonLabel(metrics.stopReason);
-  const elapsedMs = metrics.generationMs ?? metrics.promptMs;
+  const promptMs = metrics.promptMs;
+  const generationMs = metrics.generationMs;
   const draftPercent =
     typeof metrics.draftTokens === "number" &&
     metrics.draftTokens > 0 &&
@@ -59,12 +60,20 @@ export function ResponseStatusBar({ metrics }: ResponseStatusBarProps) {
         <Hash size={12} className="shrink-0 text-[var(--color-text-muted)]" />
         {metrics.predictedTokens.toLocaleString()} tokens
       </span>
-      {elapsedMs !== undefined && elapsedMs > 0 && (
+      {promptMs !== undefined && promptMs > 0 && (
+        <span
+          className="inline-flex items-center gap-1.5 rounded-full bg-[var(--color-surface-elevated)] px-2.5 py-1 text-[11px] text-[var(--color-text-primary)]"
+          title="Time to first token (prompt evaluation)">
+          <Timer size={12} className="shrink-0 text-[var(--color-text-muted)]" />
+          TTFT {formatDurationSeconds(promptMs)}
+        </span>
+      )}
+      {generationMs !== undefined && generationMs > 0 && (
         <span
           className="inline-flex items-center gap-1.5 rounded-full bg-[var(--color-surface-elevated)] px-2.5 py-1 text-[11px] text-[var(--color-text-primary)]"
           title="Generation duration">
           <Clock size={12} className="shrink-0 text-[var(--color-text-muted)]" />
-          {formatDurationSeconds(elapsedMs)}
+          {formatDurationSeconds(generationMs)}
         </span>
       )}
       {stopLabel && (

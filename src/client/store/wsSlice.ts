@@ -44,7 +44,8 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
     isConnected: false,
     shouldReconnect: true,
 
-    reloadServerBackedClientState: async () => {
+    reloadServerBackedClientState: async (options) => {
+      const shouldInvalidateQueries = options?.invalidateQueries ?? true;
       const chatId = get().currentChatId;
       set({
         isGenerating: false,
@@ -55,15 +56,17 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
         loadedConfig: null,
       });
       void get().fetchModels();
+      // fetchServerStatus refreshes process usage once server status is resolved.
       void get().fetchServerStatus();
       void get().fetchHardware();
-      void get().refreshProcessUsage();
-      void queryClient.invalidateQueries({ queryKey: queryKeys.presetsLoad() });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.presetsInference() });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.presetsSystem() });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.tools() });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.settings() });
-      void queryClient.invalidateQueries({ queryKey: ["chats"] });
+      if (shouldInvalidateQueries) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.presetsLoad() });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.presetsInference() });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.presetsSystem() });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.tools() });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.settings() });
+        void queryClient.invalidateQueries({ queryKey: ["chats"] });
+      }
       if (chatId) {
         void get().loadChat(chatId);
       }
@@ -135,9 +138,11 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
             socket.close(4000, "Inbound watchdog");
           }
         }, WATCHDOG_POLL_MS);
+        const isReconnect = runtime.hasConnectedOnce;
+        runtime.hasConnectedOnce = true;
         set({ isConnected: true, errorMessage: null, errorActionLabel: null, errorAction: null });
         logInfo("WS connected");
-        void get().reloadServerBackedClientState();
+        void get().reloadServerBackedClientState({ invalidateQueries: isReconnect });
       };
 
       socket.onerror = () => {
@@ -217,6 +222,11 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
             }
             set(() => {
               const updates: Partial<AppState> = { serverStatus: frame.status };
+              if (frame.status !== "loading") {
+                updates.loadProgress = null;
+                updates.loadProgressStage = null;
+                updates.loadProgressDetail = null;
+              }
               if (frame.status === "idle") {
                 updates.isGenerating = false;
                 updates.isWaitingForToolApproval = false;
@@ -234,6 +244,12 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
             ) {
               void get().fetchServerStatus();
             }
+          } else if (frame.type === "load_progress") {
+            set({
+              loadProgress: typeof frame.progress === "number" ? frame.progress : null,
+              loadProgressStage: frame.stage,
+              loadProgressDetail: frame.detail ?? null,
+            });
           } else if (frame.type === "log") {
             runtime.enqueueLogLine(`[${frame.level}] ${frame.body}`);
           } else if (frame.type === "prompt_progress") {

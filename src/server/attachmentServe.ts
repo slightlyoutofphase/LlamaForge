@@ -164,6 +164,7 @@ export async function serveAttachmentFile(
   const baseHeaders: Record<string, string> = {
     "Content-Type": mimeType,
     ...(inlineMedia ? { "Accept-Ranges": "bytes" } : {}),
+    "Cache-Control": "private, max-age=31536000, immutable",
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": "default-src 'none'",
     "Content-Disposition": disposition,

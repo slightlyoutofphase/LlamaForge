@@ -318,6 +318,27 @@ export function broadcastStatus(status: LlamaServerStatus): void {
 }
 
 /**
+ * Broadcasts real-time model-loading progress to all connected clients.
+ *
+ * @param progress - Overall completion percentage (`0`–`100`), or `null` when indeterminate.
+ * @param stage - Active `llama-server` loading stage identifier.
+ * @param detail - Optional human-readable description of the active stage.
+ * @returns No return value.
+ */
+export function broadcastLoadProgress(
+  progress: number | null,
+  stage: string,
+  detail?: string,
+): void {
+  broadcast({
+    type: "load_progress",
+    progress,
+    stage,
+    ...(detail ? { detail } : {}),
+  });
+}
+
+/**
  * Broadcasts a system log message to all clients.
  *
  * @param level - The severity level of the log.

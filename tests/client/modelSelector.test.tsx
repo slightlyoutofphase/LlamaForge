@@ -25,6 +25,9 @@ const defaultState = {
   loadedModel: null,
   messages: [],
   isGenerating: false,
+  loadProgress: null,
+  loadProgressStage: null,
+  loadProgressDetail: null,
 };
 
 let originalFetch: typeof global.fetch;
@@ -300,6 +303,9 @@ describe("ModelSelector Component", () => {
       loadedModel: null,
       messages: [],
       isGenerating: false,
+      loadProgress: null,
+      loadProgressStage: "text_model",
+      loadProgressDetail: "Mapping model weights",
     } as any);
 
     await act(async () => {
@@ -313,9 +319,21 @@ describe("ModelSelector Component", () => {
 
     expect(screen.queryByText("Initializing Weights")).toBeNull();
     expect(await screen.findByText("Loading model")).toBeTruthy();
-    expect(screen.getByText("Loading model")).toBeTruthy();
-    expect(screen.queryByText("42%")).toBeNull();
-    expect(screen.queryByText("Loading tensor blocks")).toBeNull();
+    expect(screen.getByText("Mapping model weights")).toBeTruthy();
+    expect(screen.getByTestId("model-load-bar-indeterminate")).toBeTruthy();
+    expect(screen.queryByTestId("model-load-percent")).toBeNull();
+
+    await act(async () => {
+      useAppStore.setState({
+        loadProgress: 68,
+        loadProgressStage: "text_model",
+        loadProgressDetail: "Loading model weights",
+      } as any);
+    });
+
+    expect(screen.getByTestId("model-load-percent").textContent).toBe("68%");
+    expect(screen.getByTestId("model-load-bar-fill").style.width).toBe("68%");
+    expect(screen.getByText("Loading model weights")).toBeTruthy();
   });
 
   it("hides draft models from the selectable library", async () => {

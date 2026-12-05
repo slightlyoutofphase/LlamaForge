@@ -119,7 +119,33 @@ export function mergeBufferedText(existing: string, addition: string, offset?: n
 }
 
 /**
- * Appends a log line while enforcing the in-memory log buffer size limit,
+ * Appends a batch of log lines in a single allocation while enforcing the
+ * in-memory log buffer limit, returning how many oldest lines were trimmed so
+ * virtualized row keys stay monotonic.
+ *
+ * @param logs - Existing UI log lines.
+ * @param lines - Formatted log lines to append.
+ * @returns Updated log buffer and count of dropped head lines.
+ */
+export function appendLogLinesWithTrimCount(
+  logs: string[],
+  lines: readonly string[],
+): { logs: string[]; dropped: number } {
+  if (lines.length === 0) {
+    return { logs, dropped: 0 };
+  }
+  const next = logs.concat(lines);
+  if (next.length <= MAX_LOG_LINES) {
+    return { logs: next, dropped: 0 };
+  }
+  const overflow = next.length - MAX_LOG_LINES;
+  const minDrop = Math.max(1, Math.floor(MAX_LOG_LINES * 0.1));
+  const dropCount = Math.max(overflow, minDrop);
+  return { logs: next.slice(dropCount), dropped: dropCount };
+}
+
+/**
+ * Appends a single log line while enforcing the in-memory log buffer size limit,
  * returning how many oldest lines were trimmed so virtualized row keys stay monotonic.
  *
  * @param logs - Existing UI log lines.
@@ -130,12 +156,7 @@ export function appendLogLineWithTrimCount(
   logs: string[],
   line: string,
 ): { logs: string[]; dropped: number } {
-  const next = logs.concat(line);
-  if (next.length <= MAX_LOG_LINES) {
-    return { logs: next, dropped: 0 };
-  }
-  const dropCount = Math.max(1, Math.floor(MAX_LOG_LINES * 0.1));
-  return { logs: next.slice(dropCount), dropped: dropCount };
+  return appendLogLinesWithTrimCount(logs, [line]);
 }
 
 /**
@@ -202,6 +223,10 @@ export interface StoreRuntime {
   pendingServerStatusHint: LlamaServerStatus | null;
   /** In-flight coalesced `/api/server/status` refresh promise. */
   pendingServerStatus: Promise<void> | null;
+  /** In-flight coalesced `/api/runtime/usage` refresh promise. */
+  pendingProcessUsage: Promise<void> | null;
+  /** Whether a WebSocket connection has already opened at least once in this session. */
+  hasConnectedOnce: boolean;
   /** Queued UI log lines awaiting animation-frame batch flush. */
   queuedLogLines: string[];
   /** Animation-frame handle for log batching. */
@@ -294,6 +319,8 @@ export function createStoreRuntime(): StoreRuntime {
     activeServerStatusRequestId: 0,
     pendingServerStatusHint: null,
     pendingServerStatus: null,
+    pendingProcessUsage: null,
+    hasConnectedOnce: false,
     queuedLogLines: [],
     liveLogFrameHandle: null,
     queuedLiveTokenFrames: [],
@@ -380,16 +407,10 @@ export function createStoreRuntime(): StoreRuntime {
       const batch = runtime.queuedLogLines.splice(0);
       if (batch.length === 0 || !runtime.setState) return;
       runtime.setState((state) => {
-        let logs = state.logs;
-        let droppedTotal = 0;
-        for (const line of batch) {
-          const result = appendLogLineWithTrimCount(logs, line);
-          logs = result.logs;
-          droppedTotal += result.dropped;
-        }
+        const result = appendLogLinesWithTrimCount(state.logs, batch);
         return {
-          logs,
-          logStartSeq: state.logStartSeq + droppedTotal,
+          logs: result.logs,
+          logStartSeq: state.logStartSeq + result.dropped,
         };
       });
     },

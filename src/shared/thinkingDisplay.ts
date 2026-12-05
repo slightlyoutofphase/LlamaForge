@@ -54,6 +54,7 @@ export function isThinkingTraceLive(
   return Boolean(
     isStreaming &&
     thinkingContent &&
+    thinkingContent.trim().length > 0 &&
     visibleContent.length === 0 &&
     !hasToolCalls &&
     thinkingDurationMs === undefined,

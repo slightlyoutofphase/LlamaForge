@@ -150,4 +150,18 @@
   .thinking-trace :where(hr) {
     margin-block: 0.55em;
   }
+
+  @keyframes indeterminate-load-bar {
+    0% {
+      transform: translateX(-100%);
+    }
+    100% {
+      transform: translateX(260%);
+    }
+  }
+
+  .model-load-bar-indeterminate {
+    width: 40%;
+    animation: indeterminate-load-bar 1.4s ease-in-out infinite;
+  }
 }

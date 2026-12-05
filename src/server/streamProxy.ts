@@ -8,7 +8,7 @@
 import { createDefaultInferenceSampling } from "../shared/defaults";
 import { contextOccupancyTokens, readPromptCacheCounts } from "../shared/generationMetrics";
 import { resolveInferencePreset } from "../shared/inferencePresetResolve";
-import type { ChatMessage, WsStopFrame } from "../shared/types";
+import type { Attachment, ChatMessage, WsStopFrame } from "../shared/types";
 import { cancelActiveAutoname } from "./autoname";
 import {
   applyAssistantStreamDelta,
@@ -39,11 +39,7 @@ import {
 import { runToolCallLoop } from "./inference/toolLoop";
 import { getActiveThinkingTagOverride, getServerStatus } from "./llamaServer";
 import { logDebug, logError, logWarn } from "./logger";
-import {
-  mergeExtractedAttachmentText,
-  type ProcessedAttachment,
-  processUpload,
-} from "./multimodal";
+import { type ProcessedAttachment, processUpload } from "./multimodal";
 import { ContextOverflowError } from "./overflow";
 import {
   addMessage,
@@ -372,7 +368,6 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
       throw new Error("Generation cancelled.");
     }
 
-    const dbContent = mergeExtractedAttachmentText(newMessage, processedAttachments);
     const modelMeta = server.config?.modelPath
       ? await getMetadataForPath(server.config.modelPath)
       : null;
@@ -417,17 +412,26 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
     }
 
     if (!isContinue && !isRegenerate && !isToolRecurse && userMsg) {
-      userMsg.content = dbContent;
-      userMsg.rawContent = dbContent;
       userMsg.attachments = processedAttachments;
       rawMessages.push(userMsg);
 
-      getDb()
-        .prepare("UPDATE messages SET content = ?, raw_content = ? WHERE id = ?")
-        .run(dbContent, dbContent, userMessageId);
-
+      // Strip transient extracted-text buffers before broadcasting the persisted message row.
+      const broadcastAttachments: Attachment[] = processedAttachments.map((att) => ({
+        id: att.id,
+        messageId: att.messageId,
+        mimeType: att.mimeType,
+        filePath: att.filePath,
+        fileName: att.fileName,
+        createdAt: att.createdAt,
+        ...(att.virBudget !== undefined ? { virBudget: att.virBudget } : {}),
+        ...(att.textTruncated ? { textTruncated: true } : {}),
+      }));
       // Reconcile optimistic client-side temp IDs with the persisted user message ID.
-      broadcast({ type: "message", chatId, message: userMsg });
+      broadcast({
+        type: "message",
+        chatId,
+        message: { ...userMsg, attachments: broadcastAttachments },
+      });
       userMessageInserted = false;
     }
 
@@ -689,13 +693,19 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
                 thinkingConfig.openTag,
                 thinkingConfig.closeTag,
               );
-              const thinkingDurationMs = finalizer.recordThinkingProgress(
-                thinkingDelta,
-                isThinking,
-              );
+              const isPrePrefillOnlyProgress =
+                Boolean(progress) &&
+                (!parsed.timings?.predicted_n || parsed.timings.predicted_n <= 0) &&
+                contentDelta.length === 0 &&
+                thinkingDelta.trim().length === 0;
+              const thinkingDurationMs = isPrePrefillOnlyProgress
+                ? undefined
+                : finalizer.recordThinkingProgress(thinkingDelta, isThinking);
 
-              if (contentDelta || thinkingDelta) {
-                hasReceivedGenerationOutput = true;
+              if (!isPrePrefillOnlyProgress && (contentDelta || thinkingDelta)) {
+                if (contentDelta.length > 0 || thinkingDelta.trim().length > 0) {
+                  hasReceivedGenerationOutput = true;
+                }
                 const contentOffset = contentDelta
                   ? Math.max(0, streamState.prevContent.length - contentDelta.length)
                   : undefined;

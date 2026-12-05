@@ -32,6 +32,8 @@ describe("thinking display helpers", () => {
 
   it("keeps the thought timer live only while thinking and the answer is still empty", () => {
     expect(isThinkingTraceLive(true, "plan", "")).toBe(true);
+    expect(isThinkingTraceLive(true, "\n", "")).toBe(false);
+    expect(isThinkingTraceLive(true, "   \n  ", "")).toBe(false);
     expect(isThinkingTraceLive(true, "plan", "answer")).toBe(false);
     expect(isThinkingTraceLive(true, undefined, "")).toBe(false);
     expect(isThinkingTraceLive(false, "plan", "")).toBe(false);

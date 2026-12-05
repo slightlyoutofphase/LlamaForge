@@ -120,7 +120,7 @@ export interface WsSlice {
   /** Establishes or re-establishes the WebSocket connection. */
   connectWs: (manual?: boolean) => void;
   /** Reloads client state that comes from the Bun process after the socket opens. */
-  reloadServerBackedClientState: () => Promise<void>;
+  reloadServerBackedClientState: (options?: { invalidateQueries?: boolean }) => Promise<void>;
   /** Disconnects the WebSocket and suppresses automatic reconnect attempts. */
   disconnectWs: () => void;
 }
@@ -212,6 +212,12 @@ export interface ServerLifecycleSlice {
   hardware: HardwareInfo | null;
   /** Lifecycle state of the llama-server process. */
   serverStatus: LlamaServerStatus;
+  /** Real-time model loading percentage (`0`–`100`), or `null` when indeterminate or idle. */
+  loadProgress: number | null;
+  /** Active `llama-server` loading stage (`starting`, `text_model`, `spec_model`, `mmproj_model`, `finalizing`). */
+  loadProgressStage: string | null;
+  /** Human-readable description of the active model loading stage. */
+  loadProgressDetail: string | null;
   /** List of all models found in the models directory. */
   models: ModelEntry[];
   /** Reference to the currently loaded model, if any. */

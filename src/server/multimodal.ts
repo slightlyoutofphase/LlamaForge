@@ -449,40 +449,79 @@ function assignExtractedText(attachment: ProcessedAttachment, extractedText: str
 }
 
 /**
- * Wraps extracted attachment text in the textual block format appended to prompts.
+ * Escapes special characters for safe embedding inside double-quoted XML attributes.
+ *
+ * @param value - Raw attribute string such as an uploaded filename or MIME type.
+ * @returns Attribute-safe string.
+ */
+function escapeXmlAttribute(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/**
+ * Prevents uploaded file contents from prematurely closing the enclosing `<attached_file>` tag.
+ *
+ * @param body - Extracted file text.
+ * @returns Sanitized text safe to place inside `<attached_file>...</attached_file>`.
+ */
+function sanitizeAttachmentBody(body: string): string {
+  return body.replace(/<\/attached_file>/gi, "<\\/attached_file>");
+}
+
+/**
+ * Wraps extracted attachment text in an XML-delimited block so models distinguish
+ * attached document content from the user's own instructions.
  *
  * @param fileName - Original attachment filename.
+ * @param mimeType - Optional attachment MIME type.
  * @param body - Extracted text body to embed.
  * @param truncated - Whether the embedded text was truncated.
  * @param includedLength - Number of characters included in the prompt.
  * @param originalLength - Original extracted character count before truncation.
- * @returns A formatted attachment block ready to append to the prompt text.
+ * @returns A formatted `<attached_file>` block ready to inject into the LLM prompt.
  */
 function formatAttachmentTextBlock(
   fileName: string,
+  mimeType: string | undefined,
   body: string,
   truncated: boolean,
   includedLength: number,
   originalLength: number,
 ): string {
+  const attrs = [`name="${escapeXmlAttribute(fileName)}"`];
+  const baseMime = mimeType?.split(";")[0]?.trim();
+  if (baseMime) {
+    attrs.push(`mime_type="${escapeXmlAttribute(baseMime)}"`);
+  }
+  if (truncated) {
+    attrs.push('truncated="true"');
+    attrs.push(`kept_chars="${includedLength}"`);
+    attrs.push(`total_chars="${originalLength}"`);
+  }
+  const safeBody = sanitizeAttachmentBody(body);
   const truncationNote = truncated
     ? `\n[Attachment text truncated: kept ${includedLength} of ${originalLength} characters.]`
     : "";
-  return `\n--- Attached file: ${fileName} ---\n${body}${truncationNote}\n--- End of file ---\n`;
+  return `<attached_file ${attrs.join(" ")}>\n${safeBody}${truncationNote}\n</attached_file>`;
 }
 
 /**
- * Appends attachment-derived text to a message using fixed per-attachment and per-message budgets.
+ * Formats attachment-derived text into bounded XML `<attached_file>` blocks and joins
+ * them with `baseText` using fixed per-attachment and per-message character budgets.
  *
- * @param baseText - Existing message body.
+ * @param baseText - Existing message body (empty string when building standalone attachment blocks).
  * @param attachments - Attachments with extracted text populated.
- * @returns Message text augmented with bounded attachment summaries.
+ * @returns Message text augmented with bounded XML attachment blocks.
  */
 export function mergeExtractedAttachmentText(
   baseText: string,
   attachments: Array<Pick<Attachment, "fileName"> & Partial<ProcessedAttachment>>,
 ): string {
-  let nextText = baseText;
+  const blocks: string[] = [];
   let remainingBudget = MAX_EXTRACTED_TEXT_CHARS_PER_MESSAGE;
 
   for (const attachment of attachments) {
@@ -491,12 +530,15 @@ export function mergeExtractedAttachmentText(
     }
 
     if (remainingBudget <= 0) {
-      nextText += formatAttachmentTextBlock(
-        attachment.fileName,
-        ATTACHMENT_TEXT_BUDGET_EXHAUSTED_NOTICE,
-        false,
-        0,
-        attachment.extractedTextOriginalLength ?? attachment.extractedText.length,
+      blocks.push(
+        formatAttachmentTextBlock(
+          attachment.fileName,
+          attachment.mimeType,
+          ATTACHMENT_TEXT_BUDGET_EXHAUSTED_NOTICE,
+          false,
+          0,
+          attachment.extractedTextOriginalLength ?? attachment.extractedText.length,
+        ),
       );
       continue;
     }
@@ -509,17 +551,22 @@ export function mergeExtractedAttachmentText(
       Boolean(attachment.extractedTextWasTruncated) ||
       includedLength < attachment.extractedText.length;
 
-    nextText += formatAttachmentTextBlock(
-      attachment.fileName,
-      excerpt,
-      truncated,
-      includedLength,
-      originalLength,
+    blocks.push(
+      formatAttachmentTextBlock(
+        attachment.fileName,
+        attachment.mimeType,
+        excerpt,
+        truncated,
+        includedLength,
+        originalLength,
+      ),
     );
     remainingBudget = Math.max(0, remainingBudget - includedLength);
   }
 
-  return nextText;
+  if (blocks.length === 0) return baseText;
+  const joinedBlocks = blocks.join("\n\n");
+  return baseText ? `${baseText}\n\n${joinedBlocks}` : joinedBlocks;
 }
 
 /**
@@ -633,6 +680,14 @@ export async function processUpload(
       .delete()
       .catch(() => {});
     throw dbErr;
+  }
+
+  if (attachment.extractedText) {
+    rememberAttachmentText(path.resolve(filePath), {
+      text: attachment.extractedText,
+      originalLength: attachment.extractedTextOriginalLength ?? attachment.extractedText.length,
+      truncated: Boolean(attachment.extractedTextWasTruncated),
+    });
   }
 
   return attachment;
@@ -913,22 +968,29 @@ export async function buildContentParts(
    * @returns `true` when an unconsumed embedded marker exists in `text` for this attachment.
    */
   const alreadyEmbeddedAttachmentText = (attachment: Attachment): boolean => {
-    const marker = `--- Attached file: ${attachment.fileName} ---`;
-    let remaining = remainingEmbeddedMarkers.get(marker);
-    if (remaining === undefined) {
-      remaining = 0;
-      let searchFrom = 0;
-      while (true) {
-        const idx = text.indexOf(marker, searchFrom);
-        if (idx < 0) break;
-        remaining += 1;
-        searchFrom = idx + marker.length;
+    const markers = [
+      `<attached_file name="${escapeXmlAttribute(attachment.fileName)}"`,
+      `--- Attached file: ${attachment.fileName} ---`,
+    ];
+    for (const marker of markers) {
+      let remaining = remainingEmbeddedMarkers.get(marker);
+      if (remaining === undefined) {
+        remaining = 0;
+        let searchFrom = 0;
+        while (true) {
+          const idx = text.indexOf(marker, searchFrom);
+          if (idx < 0) break;
+          remaining += 1;
+          searchFrom = idx + marker.length;
+        }
+        remainingEmbeddedMarkers.set(marker, remaining);
       }
-      remainingEmbeddedMarkers.set(marker, remaining);
+      if (remaining > 0) {
+        remainingEmbeddedMarkers.set(marker, remaining - 1);
+        return true;
+      }
     }
-    if (remaining <= 0) return false;
-    remainingEmbeddedMarkers.set(marker, remaining - 1);
-    return true;
+    return false;
   };
 
   /**
@@ -1080,8 +1142,12 @@ export async function buildContentParts(
     }
   }
 
-  finalString = mergeExtractedAttachmentText(finalString, extractedTextAttachments);
-  finalString += (finalString ? "\n" : "") + text;
+  const attachmentsBlock = mergeExtractedAttachmentText("", extractedTextAttachments);
+  if (attachmentsBlock && text) {
+    finalString = `${attachmentsBlock}\n\n${text}`;
+  } else {
+    finalString = attachmentsBlock || text;
+  }
 
   if (parts.length > 0) {
     parts.push({ type: "text", text: finalString });

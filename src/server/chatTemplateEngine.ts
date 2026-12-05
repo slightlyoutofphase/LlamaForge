@@ -117,9 +117,7 @@ export function parseThinkTags(
         content += raw.substring(curr, openIdx);
         isThinking = true;
         curr = openIdx + openTag.length;
-        if (/[A-Za-z0-9]$/.test(openTag)) {
-          while (curr < raw.length && /\s/.test(raw[curr] ?? "")) curr += 1;
-        }
+        while (curr < raw.length && /\s/.test(raw[curr] ?? "")) curr += 1;
       }
     } else {
       const closeIdx = raw.indexOf(closeTag, curr);
@@ -371,7 +369,7 @@ function advanceIncrementalTagParser(
       }
       parser.activePair = bestDefinite.pair;
       parser.isThinking = true;
-      parser.skippingOpenWhitespace = /[A-Za-z0-9]$/.test(bestDefinite.pair.openTag);
+      parser.skippingOpenWhitespace = true;
       parser.pending = parser.pending.slice(bestDefinite.idx + bestDefinite.pair.openTag.length);
       continue;
     }

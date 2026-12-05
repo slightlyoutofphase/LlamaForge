@@ -649,21 +649,38 @@ export async function getChat(
 
   // Summarize multimodal attachments across the entire chat (including turns
   // outside the loaded pagination window) so model-switch guards never miss
-  // older image, video, or audio history.
-  const mediaRows = db
-    .query<{ mimeType: string; filePath: string; fileName: string }, [string]>(
-      "SELECT a.mime_type as mimeType, a.file_path as filePath, a.file_name as fileName FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.chat_id = ?",
-    )
-    .all(id);
+  // older image, video, or audio history. When every message in the chat is
+  // already loaded in memory, derive the summary without an extra SQL JOIN.
+  const allMessagesLoaded =
+    chat.totalMessages === undefined || chat.messages.length >= chat.totalMessages;
   let hasVision = false;
   let hasAudio = false;
-  for (const row of mediaRows) {
-    if (row.mimeType.startsWith("image/") || row.mimeType.startsWith("video/")) {
-      hasVision = true;
-    } else if (!isExtractedVideoAudioAttachment(row) && row.mimeType.startsWith("audio/")) {
-      hasAudio = true;
+  if (allMessagesLoaded) {
+    for (const msg of chat.messages) {
+      for (const att of msg.attachments ?? []) {
+        if (att.mimeType.startsWith("image/") || att.mimeType.startsWith("video/")) {
+          hasVision = true;
+        } else if (!isExtractedVideoAudioAttachment(att) && att.mimeType.startsWith("audio/")) {
+          hasAudio = true;
+        }
+        if (hasVision && hasAudio) break;
+      }
+      if (hasVision && hasAudio) break;
     }
-    if (hasVision && hasAudio) break;
+  } else {
+    const mediaRows = db
+      .query<{ mimeType: string; filePath: string; fileName: string }, [string]>(
+        "SELECT a.mime_type as mimeType, a.file_path as filePath, a.file_name as fileName FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.chat_id = ?",
+      )
+      .all(id);
+    for (const row of mediaRows) {
+      if (row.mimeType.startsWith("image/") || row.mimeType.startsWith("video/")) {
+        hasVision = true;
+      } else if (!isExtractedVideoAudioAttachment(row) && row.mimeType.startsWith("audio/")) {
+        hasAudio = true;
+      }
+      if (hasVision && hasAudio) break;
+    }
   }
   chat.mediaSummary = { hasVision, hasAudio };
 

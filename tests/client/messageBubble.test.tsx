@@ -1265,4 +1265,122 @@ describe("MessageBubble Component", () => {
     );
     expect(screen.queryByText(/Thinking\.\.\./i)).toBeNull();
   });
+
+  it("displays both TTFT and generation duration in the response status bar when promptMs is present", () => {
+    const msg: ChatMessage = {
+      id: "a-ttft",
+      chatId: "c1",
+      role: "assistant",
+      content: "Described photo",
+      rawContent: "Described photo",
+      position: 26,
+      createdAt: 26,
+      metrics: {
+        predictedTokens: 545,
+        tokensPerSecond: 52.25,
+        promptTokens: 1107,
+        promptTokensPerSecond: 40.9,
+        cachedPromptTokens: 0,
+        evaluatedPromptTokens: 1107,
+        promptMs: 27_073,
+        generationMs: 10_430,
+        stopReason: "eos",
+      },
+    };
+
+    const view = render(<MessageBubble message={msg} {...bubbleActions} />);
+    expect(within(view.container).getByText("TTFT 27.1s")).toBeTruthy();
+    expect(within(view.container).getByText("10.4s")).toBeTruthy();
+  });
+
+  it("shows prefill progress instead of an empty ThinkingBlock when thinkingContent is whitespace-only during prefill", () => {
+    useAppStore.setState({
+      isGenerating: true,
+      generationStats: {
+        tokensCached: 0,
+        tokensEvaluated: 12_701,
+        promptTokens: 12_701,
+        promptProgressProcessed: 5_082,
+        promptProgressTotal: 12_701,
+        contextSize: 32_768,
+      },
+    });
+    try {
+      const msg: ChatMessage = {
+        id: "a-prefill",
+        chatId: "c1",
+        role: "assistant",
+        content: "",
+        rawContent: "",
+        thinkingContent: "\n",
+        position: 27,
+        createdAt: 27,
+      };
+      const view = render(<MessageBubble message={msg} isStreaming={true} {...bubbleActions} />);
+      expect(within(view.container).queryByTestId("thinking-trace")).toBeNull();
+      expect(within(view.container).queryByText(/Thinking/)).toBeNull();
+      expect(
+        within(view.container).getByTestId("prefill-progress-indicator").textContent,
+      ).toContain("Processing prompt (5,082 / 12,701 tokens · 40%)");
+      view.unmount();
+    } finally {
+      act(() => {
+        useAppStore.setState({ isGenerating: false, generationStats: null });
+      });
+    }
+  });
+
+  it("renders persisted text attachments as clickable file links and omits empty bubble shell for attachment-only user turns", () => {
+    const persistedMsg: ChatMessage = {
+      id: "u-att-only",
+      chatId: "c1",
+      role: "user",
+      content: "",
+      rawContent: "",
+      position: 28,
+      createdAt: 28,
+      attachments: [
+        {
+          id: "att-txt",
+          messageId: "u-att-only",
+          mimeType: "text/plain",
+          filePath: "attachments/c1/u-att-only/notes.txt",
+          fileName: "notes.txt",
+          createdAt: 28,
+          textTruncated: true,
+        },
+      ],
+    };
+
+    const view = render(<MessageBubble message={persistedMsg} {...bubbleActions} />);
+    const link = within(view.container).getByRole("link", { name: /notes\.txt/i });
+    expect(link.getAttribute("href")).toBe("/api/attachments/attachments/c1/u-att-only/notes.txt");
+    expect(within(view.container).getByTestId("attachment-truncated")).toBeTruthy();
+    expect(within(view.container).queryByTestId("message-bubble-shell")).toBeNull();
+
+    // Optimistic pending upload with empty filePath renders a non-link chip without broken media src.
+    view.rerender(
+      <MessageBubble
+        message={{
+          ...persistedMsg,
+          content: "Summarize",
+          rawContent: "Summarize",
+          attachments: [
+            {
+              id: "temp-att-1",
+              messageId: "u-att-only",
+              mimeType: "image/png",
+              filePath: "",
+              fileName: "uploading.png",
+              createdAt: 28,
+            },
+          ],
+        }}
+        {...bubbleActions}
+      />,
+    );
+    expect(view.container.querySelector("img")).toBeNull();
+    expect(within(view.container).getByText("uploading.png")).toBeTruthy();
+    expect(within(view.container).getByTestId("user-message-text").textContent).toBe("Summarize");
+  });
 });

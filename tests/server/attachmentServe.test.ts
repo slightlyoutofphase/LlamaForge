@@ -49,6 +49,7 @@ describe("attachmentServe", () => {
     expect(ranged.headers.get("Content-Type")).toBe("video/mp4");
     expect(ranged.headers.get("Content-Disposition")).toContain("inline");
     expect(ranged.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(ranged.headers.get("Cache-Control")).toBe("private, max-age=31536000, immutable");
     expect(ranged.headers.get("Content-Range")).toBe(`bytes 4-7/${file.size}`);
     expect(new Uint8Array(await ranged.arrayBuffer())).toEqual(ftyp);
 
@@ -58,6 +59,7 @@ describe("attachmentServe", () => {
     );
     expect(full.status).toBe(200);
     expect(full.headers.get("Content-Type")).toBe("video/mp4");
+    expect(full.headers.get("Cache-Control")).toBe("private, max-age=31536000, immutable");
     expect(Number(full.headers.get("Content-Length"))).toBe(file.size);
     expect((await full.arrayBuffer()).byteLength).toBe(file.size);
   });
@@ -88,6 +90,7 @@ describe("attachmentServe", () => {
     expect(unsatisfiable.headers.get("Content-Range")).toBe(`bytes */${file.size}`);
     expect(unsatisfiable.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
     expect(unsatisfiable.headers.get("Content-Disposition")).toBeNull();
+    expect(unsatisfiable.headers.get("Cache-Control")).toBeNull();
 
     const multiRange = await serveAttachmentFile(
       TEST_VID_PATH,
