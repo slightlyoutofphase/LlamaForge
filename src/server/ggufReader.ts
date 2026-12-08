@@ -174,6 +174,8 @@ export async function parseGgufMetadata(fileAbsolutePath: string): Promise<GgufD
   const headCountKv = metadata?.[`${arch}.attention.head_count_kv`];
   const keyLen = metadata?.[`${arch}.attention.key_length`];
   const valueLen = metadata?.[`${arch}.attention.value_length`];
+  const perLayerInputEmb = metadata?.[`${arch}.embedding_length_per_layer_input`];
+  const sharedKv = metadata?.[`${arch}.attention.shared_kv_layers`];
   const blockCount = metadata?.[`${arch}.block_count`];
   const ffLen = metadata?.[`${arch}.feed_forward_length`];
 
@@ -191,6 +193,8 @@ export async function parseGgufMetadata(fileAbsolutePath: string): Promise<GgufD
 
   const attentionKeyLength = readGgufNumericOrAverage(keyLen, true);
   const attentionValueLength = readGgufNumericOrAverage(valueLen, true);
+  const perLayerInputEmbeddingLength = readGgufNumericOrAverage(perLayerInputEmb, true);
+  const sharedKvLayers = readGgufNumericOrAverage(sharedKv, true);
   const parsedFeedForward = readGgufNumericOrAverage(ffLen, true);
 
   return {
@@ -203,6 +207,8 @@ export async function parseGgufMetadata(fileAbsolutePath: string): Promise<GgufD
     attentionHeadCountKv: readGgufNumericOrAverage(headCountKv, true),
     ...(attentionKeyLength !== undefined ? { attentionKeyLength } : {}),
     ...(attentionValueLength !== undefined ? { attentionValueLength } : {}),
+    ...(perLayerInputEmbeddingLength !== undefined ? { perLayerInputEmbeddingLength } : {}),
+    ...(sharedKvLayers !== undefined ? { sharedKvLayers } : {}),
     blockCount: readGgufNumericOrAverage(blockCount, true),
     feedForwardLength: parsedFeedForward !== undefined ? Math.round(parsedFeedForward) : undefined,
     quantType:

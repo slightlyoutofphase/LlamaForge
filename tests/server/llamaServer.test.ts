@@ -265,6 +265,74 @@ describe("llamaServer", () => {
     expect(resolved).toContain("{%- if enable_thinking -%}");
   });
 
+  it("strips mismatched empty-thought prefills for Gemma 4 edge checkpoints while preserving them for 12B/26B/31B", async () => {
+    const template31B = `{%- set enable_thinking = enable_thinking | default(false) -%}
+{{- '<|think|>' -}}
+{{- '<|channel>thought' -}}
+{%- if add_generation_prompt -%}
+  {{- '<|turn>model\\n' -}}
+  {%- if not enable_thinking -%}
+    {{- '<|channel>thought\\n<channel|>' -}}
+  {%- endif -%}
+{%- endif -%}`;
+
+    const forEdge = await resolveChatTemplateForSpawn(
+      { ...baseConfig, chatTemplateContent: template31B },
+      "gemma4",
+      null,
+      true,
+    );
+    expect(forEdge).not.toContain("<|channel>thought\\n<channel|>");
+    expect(forEdge).toContain(GEMMA4_FOLLOWUP_THOUGHT_MARKER);
+
+    const forDense = await resolveChatTemplateForSpawn(
+      { ...baseConfig, chatTemplateContent: template31B },
+      "gemma4",
+      null,
+      false,
+    );
+    expect(forDense).toContain("<|channel>thought\\n<channel|>");
+    expect(forDense).toContain(GEMMA4_FOLLOWUP_THOUGHT_MARKER);
+
+    // When no override is set and the GGUF header has not been pre-parsed,
+    // edge detection comes from the GGUF metadata parse itself.
+    const spy = spyOn(ggufReader, "parseGgufMetadata").mockResolvedValue({
+      architecture: "gemma4",
+      name: "gemma-4-e4b",
+      fileSizeBytes: 1,
+      contextLength: 131072,
+      embeddingLength: 2560,
+      attentionHeadCount: 8,
+      attentionHeadCountKv: 2,
+      perLayerInputEmbeddingLength: 256,
+      sharedKvLayers: 18,
+      blockCount: 42,
+      feedForwardLength: 10240,
+      quantType: "Q4_0",
+      hasVisionEncoder: false,
+      hasAudioEncoder: false,
+      hasToolCalling: false,
+      isDraftModel: false,
+      defaultTemperature: undefined,
+      defaultTopK: undefined,
+      defaultTopP: undefined,
+      defaultMinP: undefined,
+      defaultRepeatPenalty: undefined,
+      chatTemplate: template31B,
+    });
+    try {
+      const { chatTemplateContent: _template, ...configWithoutTemplate } = baseConfig;
+      const fromEdgeGguf = await resolveChatTemplateForSpawn(
+        { ...configWithoutTemplate, modelPath: "gemma-e4b.gguf" },
+        "gemma4",
+      );
+      expect(fromEdgeGguf).not.toContain("<|channel>thought\\n<channel|>");
+      expect(fromEdgeGguf).toContain(GEMMA4_FOLLOWUP_THOUGHT_MARKER);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("does not patch non-Gemma chat template overrides", async () => {
     const template = "{%- if add_generation_prompt -%}{{ bos_token }}{%- endif -%}";
     const resolved = await resolveChatTemplateForSpawn(

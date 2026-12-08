@@ -170,6 +170,16 @@ export interface GgufDisplayMetadata {
   attentionKeyLength?: number | undefined;
   /** Per-head value dimension from `${arch}.attention.value_length`, when explicitly present. */
   attentionValueLength?: number | undefined;
+  /**
+   * Per-layer input embedding width from `${arch}.embedding_length_per_layer_input`,
+   * when positive (e.g. `256` on Gemma 4 E2B/E4B edge checkpoints).
+   */
+  perLayerInputEmbeddingLength?: number | undefined;
+  /**
+   * Number of KV-shared layers from `${arch}.attention.shared_kv_layers`,
+   * when positive (e.g. `20` on Gemma 4 E2B, `18` on Gemma 4 E4B).
+   */
+  sharedKvLayers?: number | undefined;
   /** Number of transformer blocks or layers. */
   blockCount: number | undefined;
   /** Size of the feed-forward network layer. */

@@ -59,6 +59,26 @@ mock.module("@huggingface/gguf", () => {
           },
         };
       }
+      if (filePath === "gemma4-e4b.gguf") {
+        return {
+          metadata: {
+            "general.architecture": "gemma4",
+            "general.name": "Gemma 4 E4B",
+            "gemma4.embedding_length_per_layer_input": 256,
+            "gemma4.attention.shared_kv_layers": 18,
+          },
+        };
+      }
+      if (filePath === "gemma4-12b.gguf") {
+        return {
+          metadata: {
+            "general.architecture": "gemma4",
+            "general.name": "Gemma 4 12B",
+            "gemma4.embedding_length_per_layer_input": 0,
+            "gemma4.attention.shared_kv_layers": 0,
+          },
+        };
+      }
       if (filePath === "hybrid-array.gguf") {
         return {
           metadata: {
@@ -156,6 +176,16 @@ describe("ggufReader", () => {
     expect(meta.attentionKeyLength).toBe(256);
     expect(meta.attentionValueLength).toBe(128);
     expect(meta.feedForwardLength).toBe(6144);
+  });
+
+  it("reads Gemma 4 per-layer input embedding and shared-KV counts only when positive", async () => {
+    const edge = await parseGgufMetadata("gemma4-e4b.gguf");
+    expect(edge.perLayerInputEmbeddingLength).toBe(256);
+    expect(edge.sharedKvLayers).toBe(18);
+
+    const dense = await parseGgufMetadata("gemma4-12b.gguf");
+    expect(dense.perLayerInputEmbeddingLength).toBeUndefined();
+    expect(dense.sharedKvLayers).toBeUndefined();
   });
 
   it("rejects remote URI schemes instead of allowing outbound HTTP requests", async () => {

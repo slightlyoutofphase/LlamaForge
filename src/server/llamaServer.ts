@@ -9,7 +9,11 @@ import os from "node:os";
 import path from "node:path";
 import { type Subprocess, spawn } from "bun";
 import { clampVideoFps, DEFAULT_VIDEO_FPS } from "../shared/defaults";
-import { ensureGemma4GenerationOpensThought } from "../shared/gemma4ChatTemplate";
+import {
+  ensureGemma4GenerationOpensThought,
+  isGemma4EdgeModel,
+  stripGemma4EmptyThoughtPrefill,
+} from "../shared/gemma4ChatTemplate";
 import { applyImageTokenBatchFloor, resolveImageMinTokens } from "../shared/imageTokens";
 import { isGemma4Architecture } from "../shared/thinkingTags";
 import type { LlamaServerStatus, ModelLoadConfig, ThinkingTagConfig } from "../shared/types";
@@ -562,19 +566,25 @@ export function buildArgs(
 }
 
 /**
- * Reads architecture and chat template from one GGUF parse.
+ * Reads architecture, chat template, and edge-model flags from one GGUF parse.
  *
  * @param modelPath - Absolute path to the model being spawned.
  * @returns Header fields, or `undefined` when the file cannot be parsed.
  */
-async function readModelHeader(
-  modelPath: string,
-): Promise<{ architecture: string | undefined; chatTemplate: string | null } | undefined> {
+async function readModelHeader(modelPath: string): Promise<
+  | {
+      architecture: string | undefined;
+      chatTemplate: string | null;
+      isGemma4Edge: boolean;
+    }
+  | undefined
+> {
   try {
     const metadata = await parseGgufMetadata(modelPath);
     return {
       architecture: metadata.architecture,
       chatTemplate: metadata.chatTemplate ?? null,
+      isGemma4Edge: isGemma4EdgeModel(metadata),
     };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
@@ -588,21 +598,28 @@ async function readModelHeader(
  *
  * Load-preset overrides win. Gemma 4 also reads the GGUF template when no
  * override is set so {@link ensureGemma4GenerationOpensThought} can open a
- * thought channel on follow-up turns. Pass `ggufChatTemplate` from a parse that
- * already happened so the file is not read again. `null` means that parse found
- * no template. Omit the argument to read the GGUF here.
+ * thought channel on follow-up turns. For Gemma 4 E2B/E4B edge checkpoints
+ * (`stripEmptyThoughtPrefill: true`), any mismatched non-thinking
+ * `<|channel>thought\n<channel|>` prefill (from a pasted 12B/26B/31B template)
+ * is stripped so disabling thinking does not leak chain-of-thought into the
+ * visible reply. Pass `ggufChatTemplate` from a parse that already happened so
+ * the file is not read again. `null` means that parse found no template. Omit
+ * the argument to read the GGUF here.
  *
  * @param config - Load configuration for this spawn.
  * @param architecture - GGUF `general.architecture`, when readable.
  * @param ggufChatTemplate - Template from an earlier parse, or `null` when that parse had none.
+ * @param stripEmptyThoughtPrefill - Whether the model is a Gemma 4 E2B/E4B edge checkpoint.
  * @returns Template source to write, or `undefined` to use llama-server's GGUF default.
  */
 export async function resolveChatTemplateForSpawn(
   config: ModelLoadConfig,
   architecture?: string,
   ggufChatTemplate?: string | null,
+  stripEmptyThoughtPrefill?: boolean,
 ): Promise<string | undefined> {
   let template = config.chatTemplateContent;
+  let shouldStripEmptyThought = stripEmptyThoughtPrefill;
   if (template === undefined && isGemma4Architecture(architecture)) {
     if (typeof ggufChatTemplate === "string") {
       template = ggufChatTemplate;
@@ -610,7 +627,11 @@ export async function resolveChatTemplateForSpawn(
       template = undefined;
     } else {
       try {
-        template = (await parseGgufMetadata(config.modelPath)).chatTemplate;
+        const metadata = await parseGgufMetadata(config.modelPath);
+        template = metadata.chatTemplate;
+        if (shouldStripEmptyThought === undefined) {
+          shouldStripEmptyThought = isGemma4EdgeModel(metadata);
+        }
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);
         logWarn("Could not read Gemma 4 GGUF chat template for follow-up thinking patch", {
@@ -622,7 +643,14 @@ export async function resolveChatTemplateForSpawn(
   }
   if (template === undefined) return undefined;
   if (isGemma4Architecture(architecture)) {
-    return ensureGemma4GenerationOpensThought(template);
+    const strip = Boolean(shouldStripEmptyThought);
+    const normalized = strip ? stripGemma4EmptyThoughtPrefill(template) : template;
+    if (strip && normalized !== template) {
+      logInfo("Stripped non-thinking empty thought prefill for Gemma 4 edge checkpoint", {
+        modelPath: config.modelPath,
+      });
+    }
+    return ensureGemma4GenerationOpensThought(normalized);
   }
   return template;
 }
@@ -742,6 +770,7 @@ export function loadModel(
         persistedConfig,
         architecture,
         header ? header.chatTemplate : undefined,
+        header?.isGemma4Edge,
       );
       if (loadCancelRequested) {
         throw new LoadCancelledError();
