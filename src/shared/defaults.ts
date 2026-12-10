@@ -100,6 +100,8 @@ export function createDefaultInferenceSampling(): DefaultInferenceSampling {
     drySequenceBreakers: ["\n", ":", '"', "*"],
     xtcProbability: 0.0,
     xtcThreshold: 0.1,
+    topNSigma: -1.0,
+    samplers: undefined,
     seed: -1,
     maxTokens: -1,
     stopStrings: [],
@@ -108,6 +110,8 @@ export function createDefaultInferenceSampling(): DefaultInferenceSampling {
     structuredOutput: undefined,
     contextOverflowPolicy: "TruncateMiddle",
     thinkingEnabled: true,
+    reasoningBudget: -1,
+    reasoningBudgetMessage: undefined,
   };
 }
 
@@ -120,9 +124,16 @@ export function createDefaultInferenceSampling(): DefaultInferenceSampling {
 export function createDefaultLoadConfig(modelPath: string = ""): ModelLoadConfig {
   return {
     modelPath,
+    loadMmproj: true,
     contextSize: 4096,
     contextShift: false,
-    gpuLayers: 0,
+    gpuLayers: "auto",
+    fit: "on",
+    nCpuFfn: 0,
+    cpuMoe: false,
+    nCpuMoe: 0,
+    moeCacheMib: 0,
+    moeCacheCpuShare: 0,
     threads: 3,
     threadsBatch: -1,
     ...defaultBatchingForImageTokens(DEFAULT_IMAGE_MAX_TOKENS),
@@ -139,6 +150,7 @@ export function createDefaultLoadConfig(modelPath: string = ""): ModelLoadConfig
     kvUnified: true,
     noKvOffload: false,
     cacheReuse: 0,
+    slotCacheEnabled: false,
     contextCheckpoints: 32,
     imageMaxTokens: DEFAULT_IMAGE_MAX_TOKENS,
     imageMinTokens: DEFAULT_IMAGE_MIN_TOKENS,
@@ -150,6 +162,7 @@ export function createDefaultLoadConfig(modelPath: string = ""): ModelLoadConfig
     specDraftNMin: 0,
     specDraftPMin: 0.75,
     specDraftModelPath: "",
+    loraAdapters: [],
   };
 }
 

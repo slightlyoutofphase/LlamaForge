@@ -218,7 +218,75 @@ export function getDbGeneration(): number {
   return _dbGeneration;
 }
 
-const LATEST_DB_VERSION = 5;
+const LATEST_DB_VERSION = 6;
+
+/**
+ * Ensures `messages` swipe columns and the `messages_fts` full-text search virtual
+ * table and triggers exist. When `backfillFts` is true and `messages_fts` is empty,
+ * indexes all existing message rows.
+ *
+ * @param db - Writable SQLite database handle.
+ * @param backfillFts - Whether to populate `messages_fts` from existing `messages` rows.
+ * @returns No return value.
+ */
+function ensureSwipesAndFtsSchema(db: Database, backfillFts: boolean): void {
+  if (hasTable(db, "messages")) {
+    if (!hasColumn(db, "messages", "swipes_json")) {
+      db.run("ALTER TABLE messages ADD COLUMN swipes_json TEXT");
+    }
+    if (!hasColumn(db, "messages", "active_swipe_index")) {
+      db.run("ALTER TABLE messages ADD COLUMN active_swipe_index INTEGER NOT NULL DEFAULT 0");
+    }
+  }
+
+  db.run(`
+    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+      content,
+      chat_id UNINDEXED,
+      message_id UNINDEXED
+    );
+  `);
+
+  if (hasTable(db, "messages")) {
+    db.run(`
+      CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+        INSERT INTO messages_fts (content, chat_id, message_id)
+        VALUES (NEW.content, NEW.chat_id, NEW.id);
+      END;
+    `);
+    db.run(`
+      CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+        DELETE FROM messages_fts WHERE message_id = OLD.id;
+      END;
+    `);
+    db.run(`
+      CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF content ON messages BEGIN
+        DELETE FROM messages_fts WHERE message_id = OLD.id;
+        INSERT INTO messages_fts (content, chat_id, message_id)
+        VALUES (NEW.content, NEW.chat_id, NEW.id);
+      END;
+    `);
+  }
+
+  if (hasTable(db, "chats")) {
+    db.run(`
+      CREATE TRIGGER IF NOT EXISTS chats_fts_ad AFTER DELETE ON chats BEGIN
+        DELETE FROM messages_fts WHERE chat_id = OLD.id;
+      END;
+    `);
+  }
+
+  if (backfillFts && hasTable(db, "messages")) {
+    const existingIndexed =
+      db.query<{ cnt: number }, []>("SELECT COUNT(*) as cnt FROM messages_fts").get()?.cnt ?? 0;
+    if (existingIndexed === 0) {
+      db.run(`
+        INSERT INTO messages_fts (content, chat_id, message_id)
+        SELECT content, chat_id, id FROM messages;
+      `);
+    }
+  }
+}
 
 /**
  * Returns whether an error thrown by SQLite indicates on-disk database corruption
@@ -403,6 +471,12 @@ export function getDb(path?: string): Database {
         enableIncrementalAutoVacuum(_db);
         _db.exec("PRAGMA user_version = 5;");
       }
+      if (currentVersion < 6) {
+        _db.exec("BEGIN TRANSACTION;");
+        ensureSwipesAndFtsSchema(_db, true);
+        _db.exec("PRAGMA user_version = 6;");
+        _db.exec("COMMIT;");
+      }
       if (hasAnyTables) {
         logInfo(`Migration to version ${LATEST_DB_VERSION} complete.`);
       }
@@ -474,7 +548,9 @@ export function initDbSchema(db: Database): void {
       created_at      INTEGER NOT NULL,
       tool_call_id    TEXT,
       tool_calls_json TEXT,
-      metrics_json    TEXT
+      metrics_json    TEXT,
+      swipes_json     TEXT,
+      active_swipe_index INTEGER NOT NULL DEFAULT 0
     );
   `);
 
@@ -571,6 +647,7 @@ export function initDbSchema(db: Database): void {
   }
   db.run("CREATE INDEX IF NOT EXISTS idx_chats_created_at ON chats(created_at);");
   db.run("CREATE INDEX IF NOT EXISTS idx_chats_updated_at ON chats(updated_at);");
+  ensureSwipesAndFtsSchema(db, false);
 }
 
 /**

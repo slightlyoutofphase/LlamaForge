@@ -10,7 +10,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { StrictMode, type ReactNode } from "react";
 import { InputBar } from "../../src/client/components/chat/InputBar";
 import { useAppStore } from "../../src/client/store";
-import { asFetch } from "../fixtures";
+import { asFetch, ggufDisplayMetadata } from "../fixtures";
 
 /**
  * Router link stand-in for the chat view tests.
@@ -613,7 +613,7 @@ describe("ChatView in-place message actions", () => {
     window.confirm = originalConfirm;
   });
 
-  it("drops the existing assistant locally before posting an in-place regenerate", async () => {
+  it("keeps the existing assistant in place for swipe regeneration before posting regenerate", async () => {
     await renderChatView(ChatView);
 
     await act(async () => {
@@ -626,7 +626,7 @@ describe("ChatView in-place message actions", () => {
       );
     });
     expect(regenerateUrls.some((url) => url.includes("branch-and-regenerate"))).toBe(false);
-    expect(useAppStore.getState().messages.map((message) => message.id)).toEqual(["u1"]);
+    expect(useAppStore.getState().messages.map((message) => message.id)).toEqual(["u1", "a1"]);
     expect(useAppStore.getState().isGenerating).toBe(true);
   });
 
@@ -943,5 +943,162 @@ describe("ChatView preset menus", () => {
     });
     expect(screen.getByText(/Predicted: 17 tokens/)).toBeTruthy();
     expect(screen.queryByText(/Prompt: 4,096 \/ 12,696 tokens/)).toBeNull();
+  });
+
+  it("shows live LoRA scale popover in header, updates scales without reload, and hides vision indicator when loadMmproj is false", async () => {
+    let postedLoraPayload: unknown = null;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = asFetch(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/server/lora-adapters") && (!init?.method || init.method === "GET")) {
+        return new Response(
+          JSON.stringify([{ id: 0, path: "D:\\Models\\sompoa-lora.gguf", scale: 0.8 }]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/server/lora-adapters") && init?.method === "POST") {
+        postedLoraPayload = JSON.parse(String(init.body));
+        return new Response(
+          JSON.stringify([{ id: 0, path: "D:\\Models\\sompoa-lora.gguf", scale: 0.5 }]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    useAppStore.setState({
+      serverStatus: "running",
+      loadedModel: {
+        publisher: "google",
+        modelName: "Gemma 4 26B",
+        primaryPath: "D:\\Models\\gemma4-26b.gguf",
+        metadata: ggufDisplayMetadata({
+          name: "Gemma 4 26B",
+          architecture: "gemma4",
+          hasVisionEncoder: true,
+        }),
+      },
+      loadedConfig: {
+        modelPath: "D:\\Models\\gemma4-26b.gguf",
+        loadMmproj: false,
+        loraAdapters: [{ path: "D:\\Models\\sompoa-lora.gguf", scale: 0.8, enabled: true }],
+      } as any,
+    });
+
+    try {
+      await renderChatView(ChatView);
+
+      expect(screen.queryByTitle("Vision Capable")).toBeNull();
+
+      const loraBtn = await screen.findByRole("button", { name: "Live LoRA Scales" });
+      expect(loraBtn.textContent).toContain("LoRA (1)");
+
+      await act(async () => {
+        fireEvent.click(loraBtn);
+      });
+      expect(screen.getByTestId("live-lora-menu")).toBeTruthy();
+
+      const scaleInput = screen.getByLabelText("sompoa-lora") as HTMLInputElement;
+      fireEvent.change(scaleInput, { target: { value: "0.5" } });
+      fireEvent.blur(scaleInput);
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Apply Scales" }));
+      });
+      expect(postedLoraPayload).toEqual({ adapters: [{ id: 0, scale: 0.5 }] });
+      expect(await screen.findByText("Applied.")).toBeTruthy();
+      expect(useAppStore.getState().loadedConfig?.loraAdapters?.[0]?.scale).toBe(0.5);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("opens Quick Tune popover in header and saves updated Temperature, Min-P, and Thinking", async () => {
+    let putInferenceBody: Record<string, unknown> | null = null;
+    const originalFetch = globalThis.fetch;
+    const quickInfPreset = {
+      id: "inf-quick",
+      name: "Standard",
+      isDefault: true,
+      temperature: 0.8,
+      topK: 40,
+      topP: 0.95,
+      minP: 0.05,
+      topNSigma: -1,
+      thinkingEnabled: true,
+      reasoningBudget: -1,
+      repeatPenalty: 1.1,
+      repeatLastN: 64,
+      typicalP: 1,
+      presencePenalty: 0,
+      frequencyPenalty: 0,
+      mirostat: 0 as const,
+      mirostatTau: 5,
+      mirostatEta: 0.1,
+      dynaTempRange: 0,
+      dynaTempExponent: 1,
+      seed: -1,
+      maxTokens: -1,
+      stopStrings: [],
+      toolCallsEnabled: false,
+      tools: [],
+      structuredOutput: undefined,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    globalThis.fetch = asFetch(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/presets/inference/inf-quick") && init?.method === "PUT") {
+        putInferenceBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/api/presets/inference")) {
+        return new Response(JSON.stringify([quickInfPreset]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/api/settings")) {
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    try {
+      await renderChatView(ChatView);
+
+      const tuneBtn = await screen.findByRole("button", { name: "Quick tune sampling" });
+      expect(tuneBtn.textContent).toContain("T 0.80");
+
+      await act(async () => {
+        fireEvent.click(tuneBtn);
+      });
+      expect(screen.getByTestId("quick-tune-menu")).toBeTruthy();
+
+      fireEvent.change(screen.getByLabelText(/Temperature/i), { target: { value: "1.1" } });
+      fireEvent.change(screen.getByLabelText(/Min-P/i), { target: { value: "0.08" } });
+      fireEvent.click(screen.getByLabelText(/Thinking \/ CoT/i));
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+      });
+      await waitFor(() => {
+        expect(putInferenceBody).not.toBeNull();
+      });
+      const body = putInferenceBody as Record<string, unknown> | null;
+      if (!body) throw new Error("expected PUT inference payload");
+      expect(body["temperature"]).toBe(1.1);
+      expect(body["minP"]).toBe(0.08);
+      expect(body["thinkingEnabled"]).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

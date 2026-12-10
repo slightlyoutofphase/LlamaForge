@@ -177,6 +177,8 @@ export async function parseGgufMetadata(fileAbsolutePath: string): Promise<GgufD
   const perLayerInputEmb = metadata?.[`${arch}.embedding_length_per_layer_input`];
   const sharedKv = metadata?.[`${arch}.attention.shared_kv_layers`];
   const blockCount = metadata?.[`${arch}.block_count`];
+  const expertCountRaw = metadata?.[`${arch}.expert_count`];
+  const expertUsedCountRaw = metadata?.[`${arch}.expert_used_count`];
   const ffLen = metadata?.[`${arch}.feed_forward_length`];
 
   const explicitVision = readOptionalGgufFlag(metadata?.["clip.has_vision_encoder"]);
@@ -185,6 +187,14 @@ export async function parseGgufMetadata(fileAbsolutePath: string): Promise<GgufD
   const hasVision =
     explicitVision ?? (arch === "clip" || metadata?.["clip.projector_type"] !== undefined);
   const hasAudio = explicitAudio ?? projectorType.includes("audio");
+  const generalType = String(metadata?.["general.type"] ?? "").toLowerCase();
+  const adapterType = String(metadata?.["adapter.type"] ?? "").toLowerCase();
+  const isLoraAdapter = generalType === "adapter" || adapterType === "lora";
+  const rawBaseModelName = metadata?.["general.base_model.0.name"];
+  const baseModelName =
+    typeof rawBaseModelName === "string" && rawBaseModelName.trim().length > 0
+      ? rawBaseModelName.trim()
+      : undefined;
 
   const chatTemplate =
     typeof metadata?.["tokenizer.chat_template"] === "string"
@@ -195,6 +205,8 @@ export async function parseGgufMetadata(fileAbsolutePath: string): Promise<GgufD
   const attentionValueLength = readGgufNumericOrAverage(valueLen, true);
   const perLayerInputEmbeddingLength = readGgufNumericOrAverage(perLayerInputEmb, true);
   const sharedKvLayers = readGgufNumericOrAverage(sharedKv, true);
+  const parsedExpertCount = readGgufNumericOrAverage(expertCountRaw, true);
+  const parsedExpertUsedCount = readGgufNumericOrAverage(expertUsedCountRaw, true);
   const parsedFeedForward = readGgufNumericOrAverage(ffLen, true);
 
   return {
@@ -210,6 +222,10 @@ export async function parseGgufMetadata(fileAbsolutePath: string): Promise<GgufD
     ...(perLayerInputEmbeddingLength !== undefined ? { perLayerInputEmbeddingLength } : {}),
     ...(sharedKvLayers !== undefined ? { sharedKvLayers } : {}),
     blockCount: readGgufNumericOrAverage(blockCount, true),
+    ...(parsedExpertCount !== undefined ? { expertCount: Math.round(parsedExpertCount) } : {}),
+    ...(parsedExpertUsedCount !== undefined
+      ? { expertUsedCount: Math.round(parsedExpertUsedCount) }
+      : {}),
     feedForwardLength: parsedFeedForward !== undefined ? Math.round(parsedFeedForward) : undefined,
     quantType:
       typeof metadata?.["general.file_type"] === "number"
@@ -219,6 +235,8 @@ export async function parseGgufMetadata(fileAbsolutePath: string): Promise<GgufD
     hasAudioEncoder: hasAudio,
     hasToolCalling: templateSupportsToolCalling(chatTemplate),
     isDraftModel: false,
+    ...(isLoraAdapter ? { isLoraAdapter: true } : {}),
+    ...(baseModelName !== undefined ? { baseModelName } : {}),
     defaultTemperature:
       typeof metadata?.["tokenizer.ggml.sampling.temperature"] === "number"
         ? (metadata["tokenizer.ggml.sampling.temperature"] as number)

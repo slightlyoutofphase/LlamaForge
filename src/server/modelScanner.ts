@@ -5,7 +5,7 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { GgufDisplayMetadata, ModelEntry } from "../shared/types";
+import type { DiscoveredLoraAdapter, GgufDisplayMetadata, ModelEntry } from "../shared/types";
 import * as ggufReader from "./ggufReader";
 import { logError, logInfo, logWarn } from "./logger";
 import { cachedGgufMetadata, setCachedGgufMetadata } from "./persistence/chatRepo";
@@ -613,6 +613,40 @@ async function walkDir(
 }
 
 /**
+ * Determines whether a cached GGUF metadata record predates LoRA adapter detection
+ * and looks like an adapter header (missing both `blockCount` and `contextLength`).
+ *
+ * @param metadata - Cached GGUF display metadata.
+ * @returns `true` when the header should be re-parsed from disk to classify LoRA adapters.
+ */
+function shouldReparseForLoraMetadata(metadata: GgufDisplayMetadata): boolean {
+  return (
+    metadata.isLoraAdapter === undefined &&
+    metadata.blockCount === undefined &&
+    metadata.contextLength === undefined
+  );
+}
+
+/**
+ * Resolves effective directory scan options from call-site overrides and environment variables.
+ *
+ * @param options - Optional caller overrides.
+ * @returns Concrete depth and entry limits.
+ */
+function resolveScanOptions(options: ScanOptions = {}): Required<ScanOptions> {
+  const env = process.env as NodeJS.ProcessEnv & {
+    MODEL_SCAN_MAX_DEPTH?: string;
+    MODEL_SCAN_MAX_ENTRIES?: string;
+  };
+  const envMaxDepth = Number(env.MODEL_SCAN_MAX_DEPTH);
+  const envMaxEntries = Number(env.MODEL_SCAN_MAX_ENTRIES);
+  return {
+    maxDepth: options.maxDepth ?? (envMaxDepth || DEFAULT_SCAN_MAX_DEPTH),
+    maxEntries: options.maxEntries ?? (envMaxEntries || DEFAULT_SCAN_MAX_ENTRIES),
+  };
+}
+
+/**
  * Scans the provided directory path for models, partitioned by publisher and model name.
  *
  * @param rootPath - Absolute path to the models directory.
@@ -628,16 +662,7 @@ export async function scanModels(
   options: ScanOptions = {},
 ): Promise<ModelEntry[]> {
   const entries: ModelEntry[] = [];
-  const env = process.env as NodeJS.ProcessEnv & {
-    MODEL_SCAN_MAX_DEPTH?: string;
-    MODEL_SCAN_MAX_ENTRIES?: string;
-  };
-  const envMaxDepth = Number(env.MODEL_SCAN_MAX_DEPTH);
-  const envMaxEntries = Number(env.MODEL_SCAN_MAX_ENTRIES);
-  const resolvedOptions: Required<ScanOptions> = {
-    maxDepth: options.maxDepth ?? (envMaxDepth || DEFAULT_SCAN_MAX_DEPTH),
-    maxEntries: options.maxEntries ?? (envMaxEntries || DEFAULT_SCAN_MAX_ENTRIES),
-  };
+  const resolvedOptions = resolveScanOptions(options);
 
   logInfo(`Scanning models at: ${rootPath}`);
   logInfo(`Scan options: depth=${resolvedOptions.maxDepth} entries=${resolvedOptions.maxEntries}`);
@@ -666,15 +691,16 @@ export async function scanModels(
       (f) => !path.basename(f).toUpperCase().includes("MMPROJ"),
     );
 
-    // Detect draft models (architecture or filename tokens). They are omitted
-    // from the returned catalog the same way mmproj companions are omitted.
+    // Detect draft models and LoRA adapters. Both are omitted from the primary
+    // model catalog the same way mmproj companions are omitted.
     const draftModelPaths = new Set<string>();
+    const loraAdapterPaths = new Set<string>();
     const draftSpecs = new Map<string, NonNullable<ModelEntry["draftSpecType"]>>();
     for (const filePath of primaryGgufs) {
       try {
         const stat = await fs.stat(filePath);
         let metadata = await cachedGgufMetadata(filePath, stat.mtimeMs);
-        if (!metadata) {
+        if (!metadata || shouldReparseForLoraMetadata(metadata)) {
           metadata = await ggufReader.parseGgufMetadata(filePath);
           metadata.fileSizeBytes = await summedGgufSize(filePath, stat.size);
           applyDraftModelClassification(filePath, metadata);
@@ -682,18 +708,22 @@ export async function scanModels(
         } else if (applyDraftModelClassification(filePath, metadata)) {
           await setCachedGgufMetadata(filePath, stat.mtimeMs, metadata);
         }
-        if (metadata.isDraftModel) {
+        if (metadata.isLoraAdapter) {
+          loraAdapterPaths.add(filePath);
+        } else if (metadata.isDraftModel) {
           draftModelPaths.add(filePath);
           draftSpecs.set(filePath, specTypeForDraft(filePath, metadata.architecture));
         }
       } catch (err: unknown) {
         logWarn(
-          `Failed to detect draft model for ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+          `Failed to classify sidecar GGUF for ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }
 
-    const mainModels = primaryGgufs.filter((f) => !draftModelPaths.has(f));
+    const mainModels = primaryGgufs.filter(
+      (f) => !draftModelPaths.has(f) && !loraAdapterPaths.has(f),
+    );
     const primaryCountByDir = new Map<string, number>();
     for (const modelPath of mainModels) {
       const dir = path.dirname(modelPath);
@@ -772,6 +802,78 @@ export async function scanModels(
   }
 
   return entries;
+}
+
+/**
+ * Scans the models directory for GGUF LoRA adapters (`general.type = adapter` or `adapter.type = lora`).
+ *
+ * Reuses the SQLite GGUF metadata cache so repeated lookups avoid re-parsing headers from disk.
+ *
+ * @param rootPath - Absolute path to the configured models directory.
+ * @param options - Optional overrides for recursion depth and scan entry limits.
+ * @returns Discovered LoRA adapters sorted by display name.
+ */
+export async function scanLoraAdapters(
+  rootPath: string,
+  options: ScanOptions = {},
+): Promise<DiscoveredLoraAdapter[]> {
+  const adapters: DiscoveredLoraAdapter[] = [];
+  const resolvedOptions = resolveScanOptions(options);
+
+  try {
+    const stats = await fs.stat(rootPath);
+    if (!stats.isDirectory()) {
+      return [];
+    }
+
+    const allGgufFiles = await walkDir(
+      rootPath,
+      0,
+      { count: 0, truncated: false, seen: new Set() },
+      resolvedOptions,
+    );
+    const candidateFiles = allGgufFiles.filter((filePath) => {
+      if (path.basename(filePath).toUpperCase().includes("MMPROJ")) return false;
+      const shard = parseGgufShardName(filePath);
+      return shard === null || shard.index === 1;
+    });
+
+    for (const filePath of candidateFiles) {
+      try {
+        const stat = await fs.stat(filePath);
+        let metadata = await cachedGgufMetadata(filePath, stat.mtimeMs);
+        if (!metadata || shouldReparseForLoraMetadata(metadata)) {
+          metadata = await ggufReader.parseGgufMetadata(filePath);
+          metadata.fileSizeBytes = await summedGgufSize(filePath, stat.size);
+          applyDraftModelClassification(filePath, metadata);
+          await setCachedGgufMetadata(filePath, stat.mtimeMs, metadata);
+        }
+        if (metadata.isLoraAdapter) {
+          const fallbackName = path.basename(filePath).replace(/\.gguf$/i, "");
+          const displayName =
+            metadata.name && metadata.name !== "Unknown" ? metadata.name : fallbackName;
+          adapters.push({
+            path: filePath,
+            name: displayName,
+            architecture: metadata.architecture || "unknown",
+            fileSizeBytes: metadata.fileSizeBytes || stat.size,
+            ...(metadata.baseModelName ? { baseModelName: metadata.baseModelName } : {}),
+          });
+        }
+      } catch (err: unknown) {
+        logWarn(
+          `Failed to inspect potential LoRA GGUF ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  } catch (err: unknown) {
+    const code = getErrorCode(err);
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      logError(`Error scanning LoRA adapters at ${rootPath}:`, err);
+    }
+  }
+
+  return adapters.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /**

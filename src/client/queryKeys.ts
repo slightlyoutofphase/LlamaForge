@@ -11,6 +11,8 @@ export const queryKeys = {
   presetsInference: () => ["presets", "inference"] as const,
   presetsSystem: () => ["presets", "system"] as const,
   tools: () => ["tools"] as const,
+  loras: () => ["loras"] as const,
+  activeLoras: () => ["server", "lora-adapters"] as const,
   chats: (q?: string) => ["chats", { q }] as const,
   settings: () => ["settings"] as const,
 };

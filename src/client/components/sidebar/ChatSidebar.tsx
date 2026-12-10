@@ -9,6 +9,7 @@ import {
   Check,
   Download,
   Edit2,
+  FileText,
   FileUp,
   Loader2,
   MessageSquare,
@@ -243,28 +244,47 @@ export function ChatSidebar() {
   };
 
   /**
-   * Exports a chat session as a downloaded JSON file and reports network/server failures.
+   * Builds a portable download filename stem from a chat's display name.
+   *
+   * @param id - Chat identifier used as fallback.
+   * @returns Sanitized filename stem without extension.
+   */
+  const exportFileStem = (id: string): string => {
+    const rawName = chatsById.get(id)?.name?.trim() ?? "";
+    const slug = rawName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48);
+    return slug ? `llama-${slug}` : `llama-chat-${id}`;
+  };
+
+  /**
+   * Exports a chat session as a downloaded JSON or Markdown file and reports failures.
    *
    * @param id - Chat identifier to export.
+   * @param format - Export format (`"json"` for re-importable archive, `"markdown"` for readable transcript).
    * @returns A promise that resolves once the export download has been triggered or failed.
    */
-  const exportChatById = async (id: string) => {
+  const exportChatById = async (id: string, format: "json" | "markdown" = "json") => {
     try {
       const res = await fetch(`/api/chats/${id}/export`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ format: "json" }),
+        body: JSON.stringify({ format }),
       });
       if (!res.ok) {
         addNotification(await responseErrorMessage(res, "Failed to export chat."), "error");
         return;
       }
       const content = await res.text();
-      const blob = new Blob([content], { type: "application/json" });
+      const mimeType = format === "markdown" ? "text/markdown; charset=utf-8" : "application/json";
+      const extension = format === "markdown" ? "md" : "json";
+      const blob = new Blob([content], { type: mimeType });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `llama-chat-${id}.json`;
+      a.download = `${exportFileStem(id)}.${extension}`;
       a.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
     } catch (err: unknown) {
@@ -274,16 +294,21 @@ export function ChatSidebar() {
   };
 
   /**
-   * Exports a single chat row as JSON.
+   * Exports a single chat row as JSON or Markdown.
    *
    * @param id - Chat identifier to export.
    * @param e - Mouse event from the export button.
+   * @param format - Target export format.
    * @returns A promise that resolves once the export download has been triggered.
    */
-  const handleExport = async (id: string, e: React.MouseEvent) => {
+  const handleExport = async (
+    id: string,
+    e: React.MouseEvent,
+    format: "json" | "markdown" = "json",
+  ) => {
     e.preventDefault();
     e.stopPropagation();
-    await exportChatById(id);
+    await exportChatById(id, format);
   };
 
   /**
@@ -293,11 +318,28 @@ export function ChatSidebar() {
    */
   const handleExportCurrentChat = async () => {
     if (!currentChatId) return;
-    await exportChatById(currentChatId);
+    await exportChatById(currentChatId, "json");
+  };
+
+  /**
+   * Exports the currently active chat as a readable Markdown transcript.
+   *
+   * @returns A promise that resolves once the export download has been triggered.
+   */
+  const handleExportCurrentChatMarkdown = async () => {
+    if (!currentChatId) return;
+    await exportChatById(currentChatId, "markdown");
   };
 
   const sortedChats = useMemo(() => {
-    const filtered = chats.filter((c) => c.name.toLowerCase().includes(search.toLowerCase()));
+    const trimmedSearch = search.trim();
+    const trimmedDebounced = debouncedSearch.trim();
+    // Apply instant client-side title narrowing only before the debounced FTS5
+    // server query fires; once server results arrive, keep full-text body matches intact.
+    const filtered =
+      trimmedSearch.length > 0 && trimmedDebounced !== trimmedSearch
+        ? chats.filter((c) => c.name.toLowerCase().includes(trimmedSearch.toLowerCase()))
+        : chats;
     if (sortBy === "name") {
       return filtered.slice().sort((a, b) => a.name.localeCompare(b.name));
     }
@@ -307,7 +349,7 @@ export function ChatSidebar() {
       if (bDate !== aDate) return bDate - aDate;
       return b.id.localeCompare(a.id);
     });
-  }, [chats, search, sortBy]);
+  }, [chats, debouncedSearch, search, sortBy]);
 
   return (
     <div className="w-72 border-r border-[var(--color-border)] bg-[var(--color-bg)] flex flex-col h-full shrink-0 z-30">
@@ -339,9 +381,21 @@ export function ChatSidebar() {
             type="button"
             onClick={handleExportCurrentChat}
             disabled={!currentChatId}
-            className="flex items-center justify-center gap-2 bg-[var(--color-surface-elevated)] text-[var(--color-text-primary)] border border-[var(--color-border)] rounded-xl px-3 py-2 text-sm shadow-sm transition-all hover:bg-[var(--color-border)] disabled:opacity-40 disabled:cursor-not-allowed">
-            <Download size={16} />
+            title="Export active chat as re-importable JSON"
+            className="flex items-center justify-center gap-1.5 bg-[var(--color-surface-elevated)] text-[var(--color-text-primary)] border border-[var(--color-border)] rounded-xl px-2.5 py-2 text-sm shadow-sm transition-all hover:bg-[var(--color-border)] disabled:opacity-40 disabled:cursor-not-allowed">
+            <Download size={15} />
             <span>Export Chat</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label="Export Markdown"
+            onClick={handleExportCurrentChatMarkdown}
+            disabled={!currentChatId}
+            title="Export active chat as Markdown (.md)"
+            className="flex items-center justify-center gap-1 bg-[var(--color-surface-elevated)] text-[var(--color-text-primary)] border border-[var(--color-border)] rounded-xl px-2.5 py-2 text-xs font-mono shadow-sm transition-all hover:bg-[var(--color-border)] disabled:opacity-40 disabled:cursor-not-allowed">
+            <FileText size={14} />
+            <span>MD</span>
           </button>
 
           <label
@@ -395,7 +449,7 @@ export function ChatSidebar() {
           />
           <input
             type="text"
-            placeholder="Search activity..."
+            placeholder="Search chats & messages..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-xl pl-10 pr-3 py-2 text-sm focus:outline-none focus:border-[var(--color-accent)] transition-all shadow-inner"
@@ -537,11 +591,19 @@ export function ChatSidebar() {
                     </button>
                     <button
                       type="button"
-                      aria-label="Export"
-                      onClick={(e) => handleExport(c.id, e)}
+                      aria-label="Export JSON"
+                      onClick={(e) => handleExport(c.id, e, "json")}
                       className="p-1.5 hover:bg-[var(--color-surface)] rounded-lg text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]"
-                      title="Export">
+                      title="Export JSON">
                       <Download size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Export Markdown"
+                      onClick={(e) => handleExport(c.id, e, "markdown")}
+                      className="p-1.5 hover:bg-[var(--color-surface)] rounded-lg text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]"
+                      title="Export Markdown">
+                      <FileText size={14} />
                     </button>
                     <button
                       type="button"

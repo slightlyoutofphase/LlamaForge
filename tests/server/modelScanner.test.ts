@@ -8,7 +8,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import * as ggufReaderModule from "../../src/server/ggufReader";
-import { populateMetadata, scanModels } from "../../src/server/modelScanner";
+import { populateMetadata, scanLoraAdapters, scanModels } from "../../src/server/modelScanner";
 import { initDb } from "../../src/server/persistence/db";
 import { setCachedGgufMetadata } from "../../src/server/persistence/chatRepo";
 
@@ -539,6 +539,56 @@ describe("modelScanner", () => {
       expect(entries).toHaveLength(1);
       expect(entries[0]?.primaryPath).toContain("huge-00001-of-99999.gguf");
     } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("excludes LoRA adapter GGUFs from primary models and surfaces them via scanLoraAdapters", async () => {
+    const originalImpl = parseSpy.getMockImplementation();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "llamaforge-lora-scan-"));
+    try {
+      const modelDir = path.join(root, "Google", "Gemma4-26B");
+      const loraDir = path.join(root, "MuXodious", "SOMPOA-LoRA");
+      await fs.mkdir(modelDir, { recursive: true });
+      await fs.mkdir(loraDir, { recursive: true });
+      const baseModelPath = path.join(modelDir, "gemma-4-26B_q4_0-it.gguf");
+      const loraPath = path.join(loraDir, "gemma-4-26B-A4B-it-SOMPOA-heresy-LoRA-F32.gguf");
+      await Bun.write(baseModelPath, "base-model-bytes");
+      await Bun.write(loraPath, "lora-adapter-bytes");
+
+      parseSpy.mockImplementation(async (filePath: string) => {
+        if (filePath.includes("SOMPOA-heresy-LoRA")) {
+          return {
+            ...baseMockMetadata,
+            architecture: "gemma4",
+            name: "SOMPOA Heresy LoRA",
+            blockCount: undefined,
+            contextLength: undefined,
+            isLoraAdapter: true,
+            baseModelName: "Gemma 4 26B A4B",
+          };
+        }
+        return {
+          ...baseMockMetadata,
+          architecture: "gemma4",
+          name: "Gemma 4 26B QAT",
+        };
+      });
+
+      const models = await scanModels(root);
+      expect(models).toHaveLength(1);
+      expect(models[0]?.primaryPath).toBe(path.resolve(baseModelPath));
+
+      const loras = await scanLoraAdapters(root);
+      expect(loras).toHaveLength(1);
+      expect(loras[0]).toMatchObject({
+        path: path.resolve(loraPath),
+        name: "SOMPOA Heresy LoRA",
+        architecture: "gemma4",
+        baseModelName: "Gemma 4 26B A4B",
+      });
+    } finally {
+      if (originalImpl) parseSpy.mockImplementation(originalImpl);
       await fs.rm(root, { recursive: true, force: true });
     }
   });

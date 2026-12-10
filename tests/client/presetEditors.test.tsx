@@ -92,6 +92,7 @@ describe("Preset Editors Integration", () => {
     queryClient.setQueryData(queryKeys.presetsInference(), [mockInferencePreset]);
     queryClient.setQueryData(queryKeys.presetsLoad(), [mockLoadPreset]);
     queryClient.setQueryData(queryKeys.presetsSystem(), [mockSystemPreset]);
+    queryClient.setQueryData(queryKeys.loras(), []);
     queryClient.setQueryData(queryKeys.tools(), {
       tools: [
         {
@@ -1091,6 +1092,353 @@ describe("Preset Editors Integration", () => {
       expect(confirmSpy).not.toHaveBeenCalled();
     } finally {
       confirmSpy.mockRestore();
+    }
+  });
+
+  it("LoadPresetEditor: configures GPU layers auto/all/manual, --fit, and MoE offloading controls", async () => {
+    let savedConfig: Record<string, unknown> | null = null;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = asFetch(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/presets/load/") && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as { config?: Record<string, unknown> };
+        savedConfig = body.config ?? null;
+        return new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    useAppStore.setState({
+      models: [
+        {
+          publisher: "google",
+          modelName: "gemma-4-26B-A4B",
+          primaryPath: "/models/test.gguf",
+          metadata: ggufDisplayMetadata({
+            name: "Gemma 4 26B-A4B",
+            architecture: "gemma4",
+            blockCount: 30,
+            expertCount: 128,
+            expertUsedCount: 8,
+          }),
+        },
+      ],
+    });
+    useUiStore.setState({ activePresetId: "test-load-id" });
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LoadPresetEditor />
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByText("Test Load (Default)")).toBeDefined();
+
+      // Switch GPU layers to Auto, then toggle --fit off to see the inline warning.
+      fireEvent.click(screen.getByRole("button", { name: "Auto" }));
+      expect(screen.getByText(/Delegates layer and MoE expert placement/i)).toBeDefined();
+
+      const fitSelect = screen.getByLabelText(/Memory Auto-Fit/i) as HTMLSelectElement;
+      fireEvent.change(fitSelect, { target: { value: "off" } });
+      expect(fitSelect.value).toBe("off");
+      expect(screen.getByText(/Memory Auto-Fit \(`--fit`\) is off/i)).toBeDefined();
+
+      // Switch to All (-1), then configure MoE Offloading.
+      fireEvent.click(screen.getByRole("button", { name: "All" }));
+      expect((screen.getByLabelText(/GPU Layers/i) as HTMLInputElement).value).toBe("-1");
+
+      fireEvent.click(screen.getByRole("button", { name: "MoE Offloading" }));
+      expect(
+        screen.getByText(/MoE model detected: 128 experts, 8 active\/token across 30 layers/i),
+      ).toBeDefined();
+
+      const moeMode = screen.getByLabelText(/MoE Expert Placement/i) as HTMLSelectElement;
+      fireEvent.change(moeMode, { target: { value: "n-cpu-moe" } });
+      const nCpuMoeInput = screen.getByLabelText(/CPU MoE Layers/i) as HTMLInputElement;
+      expect(nCpuMoeInput.value).toBe("26");
+      fireEvent.change(nCpuMoeInput, { target: { value: "24" } });
+      fireEvent.blur(nCpuMoeInput);
+
+      const cacheShareSlider = screen.getByLabelText(/Cache Miss CPU Share/i) as HTMLInputElement;
+      expect(cacheShareSlider.disabled).toBe(true);
+
+      const cacheMibInput = screen.getByLabelText(/MoE GPU Cache MiB/i) as HTMLInputElement;
+      fireEvent.change(cacheMibInput, { target: { value: "2048" } });
+      fireEvent.blur(cacheMibInput);
+      expect(cacheShareSlider.disabled).toBe(false);
+      fireEvent.change(cacheShareSlider, { target: { value: "0.9" } });
+
+      fireEvent.click(screen.getByRole("button", { name: /Save Changes/i }));
+      expect(await screen.findByText("Saved.")).toBeDefined();
+      await waitFor(() => {
+        expect(savedConfig?.["gpuLayers"]).toBe(-1);
+        expect(savedConfig?.["fit"]).toBe("off");
+        expect(savedConfig?.["cpuMoe"]).toBe(false);
+        expect(savedConfig?.["nCpuMoe"]).toBe(24);
+        expect(savedConfig?.["moeCacheMib"]).toBe(2048);
+        expect(savedConfig?.["moeCacheCpuShare"]).toBe(0.9);
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("LoadPresetEditor: attaches detected and custom LoRA adapters with scales and warns on architecture mismatch", async () => {
+    let savedConfig: Record<string, unknown> | null = null;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = asFetch(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/presets/load/") && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as { config?: Record<string, unknown> };
+        savedConfig = body.config ?? null;
+        return new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    queryClient.setQueryData(queryKeys.loras(), [
+      {
+        path: "D:\\Models\\gemma-4-sompoa-lora.gguf",
+        name: "SOMPOA Heresy LoRA",
+        architecture: "gemma4",
+        fileSizeBytes: 48 * 1024 * 1024,
+        baseModelName: "Gemma 4 26B A4B",
+      },
+      {
+        path: "D:\\Models\\llama-rp-lora.gguf",
+        name: "Llama RP LoRA",
+        architecture: "llama",
+        fileSizeBytes: 32 * 1024 * 1024,
+      },
+    ]);
+    useAppStore.setState({
+      models: [
+        {
+          publisher: "google",
+          modelName: "gemma-4-26B-A4B",
+          primaryPath: "/models/test.gguf",
+          metadata: ggufDisplayMetadata({
+            name: "Gemma 4 26B-A4B",
+            architecture: "gemma4",
+          }),
+        },
+      ],
+    });
+    useUiStore.setState({ activePresetId: "test-load-id" });
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LoadPresetEditor />
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByText("Test Load (Default)")).toBeDefined();
+      fireEvent.click(screen.getByRole("button", { name: "LoRA Adapters" }));
+
+      const detectedSelect = screen.getByLabelText(
+        "Add detected LoRA adapter",
+      ) as HTMLSelectElement;
+      fireEvent.change(detectedSelect, {
+        target: { value: "D:\\Models\\gemma-4-sompoa-lora.gguf" },
+      });
+      expect((screen.getByLabelText("LoRA adapter 1 path") as HTMLInputElement).value).toBe(
+        "D:\\Models\\gemma-4-sompoa-lora.gguf",
+      );
+
+      const scaleInput = screen.getByLabelText("LoRA adapter 1 scale") as HTMLInputElement;
+      fireEvent.change(scaleInput, { target: { value: "0.8" } });
+      fireEvent.blur(scaleInput);
+
+      // Adding a mismatched-architecture LoRA displays a warning, and removing clears it.
+      fireEvent.change(detectedSelect, { target: { value: "D:\\Models\\llama-rp-lora.gguf" } });
+      expect(
+        screen.getByText(/Adapter architecture \(llama\) differs from this model \(gemma4\)/i),
+      ).toBeDefined();
+      fireEvent.click(screen.getByRole("button", { name: "Remove LoRA adapter 2" }));
+      expect(screen.queryByLabelText("LoRA adapter 2 path")).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: /Save Changes/i }));
+      expect(await screen.findByText("Saved.")).toBeDefined();
+      await waitFor(() => {
+        expect(savedConfig?.["loraAdapters"]).toEqual([
+          { path: "D:\\Models\\gemma-4-sompoa-lora.gguf", scale: 0.8, enabled: true },
+        ]);
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("LoadPresetEditor: toggles loadMmproj, sets cacheRamMib, previews CLI args, and triggers Save & Reload", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalLoadModel = useAppStore.getState().loadModel;
+    let reloadedReq: Record<string, unknown> | null = null;
+    globalThis.fetch = asFetch(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/presets/load/") && init?.method === "PUT") {
+        return new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const activeModel = {
+      publisher: "google",
+      modelName: "gemma-4-26B-A4B",
+      primaryPath: "/models/test.gguf",
+      mmProjPath: "/models/mmproj-BF16.gguf",
+      metadata: ggufDisplayMetadata({
+        name: "Gemma 4 26B-A4B",
+        architecture: "gemma4",
+        hasVisionEncoder: true,
+      }),
+    };
+    useAppStore.setState({
+      models: [activeModel],
+      loadedModel: activeModel,
+      loadedConfig: { ...mockLoadPreset.config, presetId: "test-load-id" } as any,
+      serverStatus: "running",
+      messages: [],
+      currentChatMediaSummary: null,
+      loadModel: (async (req: unknown) => {
+        reloadedReq = req as Record<string, unknown>;
+        return true;
+      }) as typeof originalLoadModel,
+    });
+    useUiStore.setState({ activePresetId: "test-load-id" });
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LoadPresetEditor />
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByText("Test Load (Default)")).toBeDefined();
+      const mmprojToggle = screen.getByLabelText(
+        /Load Vision\/Audio Projector/i,
+      ) as HTMLInputElement;
+      expect(mmprojToggle.checked).toBe(true);
+      fireEvent.click(mmprojToggle);
+      expect(mmprojToggle.checked).toBe(false);
+
+      fireEvent.click(screen.getByRole("button", { name: "Memory & KV Cache" }));
+      const cacheRamInput = screen.getByLabelText(/RAM Prompt Cache MiB/i) as HTMLInputElement;
+      fireEvent.change(cacheRamInput, { target: { value: "1024" } });
+      fireEvent.blur(cacheRamInput);
+
+      fireEvent.click(screen.getByRole("button", { name: "Effective CLI Command" }));
+      const cliPreview = screen.getByTestId("effective-cli-preview").textContent ?? "";
+      expect(cliPreview).toContain("--cache-ram 1024");
+      expect(cliPreview).not.toContain("--mmproj");
+
+      const reloadBtn = screen.getByRole("button", { name: /Save & Reload/i });
+      fireEvent.click(reloadBtn);
+      await waitFor(() => {
+        expect(reloadedReq?.["loadMmproj"]).toBe(false);
+        expect(reloadedReq?.["cacheRamMib"]).toBe(1024);
+        expect(reloadedReq?.["mmProjPath"]).toBeUndefined();
+      });
+    } finally {
+      useAppStore.setState({ loadModel: originalLoadModel });
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("LoadPresetEditor: exposes --fit-target, --n-cpu-ffn, and Disk KV Slot Cache controls", async () => {
+    useUiStore.setState({ activePresetId: "test-load-id" });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LoadPresetEditor />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText("Test Load (Default)")).toBeDefined();
+
+    const fitTargetInput = screen.getByLabelText(/Auto-Fit VRAM Margin MiB/i) as HTMLInputElement;
+    fireEvent.change(fitTargetInput, { target: { value: "384" } });
+    fireEvent.blur(fitTargetInput);
+
+    const nCpuFfnInput = screen.getByLabelText(/Dense CPU FFN Layers/i) as HTMLInputElement;
+    fireEvent.change(nCpuFfnInput, { target: { value: "6" } });
+    fireEvent.blur(nCpuFfnInput);
+
+    fireEvent.click(screen.getByRole("button", { name: "Memory & KV Cache" }));
+    const slotCacheToggle = screen.getByLabelText(/Disk KV Slot Cache/i) as HTMLInputElement;
+    expect(slotCacheToggle.checked).toBe(false);
+    fireEvent.click(slotCacheToggle);
+    expect(slotCacheToggle.checked).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Effective CLI Command" }));
+    const preview = screen.getByTestId("effective-cli-preview").textContent ?? "";
+    expect(preview).toContain("--fit-target 384");
+    expect(preview).toContain("--n-cpu-ffn 6");
+  });
+
+  it("InferencePresetEditor: edits Top-N-Sigma, custom sampler order, and Thinking Token Budget", async () => {
+    useUiStore.setState({ activePresetId: "test-inf-id" });
+    let savedBody: Record<string, unknown> | null = null;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = asFetch(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/presets/inference/") && init?.method === "PUT") {
+        savedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify([mockInferencePreset]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <InferencePresetEditor />
+        </QueryClientProvider>,
+      );
+
+      const topNSigmaInput = screen.getByLabelText(/Top-N-Sigma/i) as HTMLInputElement;
+      fireEvent.change(topNSigmaInput, { target: { value: "1.25" } });
+      fireEvent.blur(topNSigmaInput);
+
+      fireEvent.click(screen.getByRole("button", { name: "Move stage min_p up" }));
+
+      const budgetInput = screen.getByLabelText(/Thinking Token Budget/i) as HTMLInputElement;
+      fireEvent.change(budgetInput, { target: { value: "1024" } });
+      fireEvent.blur(budgetInput);
+
+      const wrapUpInput = (await screen.findByLabelText(
+        /Budget Wrap-Up Message/i,
+      )) as HTMLInputElement;
+      fireEvent.change(wrapUpInput, { target: { value: "Answer now." } });
+
+      fireEvent.click(screen.getByRole("button", { name: /Save Changes/i }));
+      await waitFor(() => {
+        expect(savedBody).not.toBeNull();
+      });
+      const body = savedBody as Record<string, unknown> | null;
+      if (!body) throw new Error("expected saved inference payload");
+      expect(body["topNSigma"]).toBe(1.25);
+      expect(body["reasoningBudget"]).toBe(1024);
+      expect(body["reasoningBudgetMessage"]).toBe("Answer now.");
+      expect(Array.isArray(body["samplers"])).toBe(true);
+      const savedSamplers = body["samplers"] as string[];
+      expect(savedSamplers.indexOf("min_p")).toBeLessThan(savedSamplers.indexOf("top_p"));
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 });

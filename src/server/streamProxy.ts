@@ -57,6 +57,7 @@ import {
   type PromptTool,
   withSystemPrompt,
 } from "./promptPayload";
+import { ensureSlotRestoredForChat, saveSlotCacheForChat } from "./slotCache";
 import { cancelPendingApprovals } from "./tools";
 import { broadcast } from "./wsHub";
 
@@ -192,6 +193,10 @@ export interface ProxyCompletionParams {
   isContinue?: boolean;
   /** Whether this request should regenerate the current assistant message. */
   isRegenerate?: boolean;
+  /** Existing assistant message ID being regenerated in place into a new swipe slot. */
+  swipeMessageId?: string | undefined;
+  /** Prior active swipe index for rolling back an empty swipe slot if regeneration aborts/fails. */
+  previousSwipeIndex?: number | undefined;
   /** Whether this request is triggered from an internal tool call recursion. */
   isToolRecurse?: boolean;
   /** The current depth of internal tool-call recursion for this request chain. */
@@ -221,6 +226,8 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
     attachments = [],
     isContinue = false,
     isRegenerate = false,
+    swipeMessageId,
+    previousSwipeIndex,
     isToolRecurse = false,
     toolRecursionDepth = 0,
     inferencePresetId: requestedInferencePresetId,
@@ -258,8 +265,11 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
   }
 
   const lastMessage = chat.messages?.[chat.messages.length - 1];
+  const isSwipeReuse = Boolean(isRegenerate && swipeMessageId);
   let reuseAssistantRow = false;
-  if (isContinue) {
+  if (isSwipeReuse) {
+    reuseAssistantRow = true;
+  } else if (isContinue) {
     if (!lastMessage) {
       throw new Error("Cannot continue because there is no last message.");
     }
@@ -275,7 +285,11 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
     }
   }
 
-  const assistantMessageId = reuseAssistantRow && lastMessage ? lastMessage.id : Bun.randomUUIDv7();
+  const assistantMessageId = isSwipeReuse
+    ? (swipeMessageId as string)
+    : reuseAssistantRow && lastMessage
+      ? lastMessage.id
+      : Bun.randomUUIDv7();
   const userMessageId = Bun.randomUUIDv7();
   const abortController = new AbortController();
   const generationId = Bun.randomUUIDv7();
@@ -382,10 +396,13 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
     const thinkingTagOverride = getActiveThinkingTagOverride();
     const thinkingConfig = detectThinkingConfig(modelMeta?.architecture, thinkingTagOverride);
 
+    const historyForPrompt = isSwipeReuse
+      ? (chat.messages || []).filter((message) => message.id !== swipeMessageId)
+      : chat.messages || [];
     const rawMessages = withSystemPrompt(
       chatId,
       sysPreset?.content || "",
-      chat.messages || [],
+      historyForPrompt,
       Date.now(),
     );
 
@@ -452,13 +469,14 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
       broadcast({ type: "message", chatId, message: assistantPlaceholder });
     }
 
-    const reusedRaw = reuseAssistantRow ? lastMessage?.rawContent || "" : "";
+    const seedFromExistingAssistant = reuseAssistantRow && !isSwipeReuse;
+    const reusedRaw = seedFromExistingAssistant ? lastMessage?.rawContent || "" : "";
     const streamState: AssistantStreamState = {
       fullRawContent: reusedRaw,
-      prevContent: reuseAssistantRow ? lastMessage?.content || "" : "",
-      prevThinking: reuseAssistantRow ? lastMessage?.thinkingContent || "" : "",
+      prevContent: seedFromExistingAssistant ? lastMessage?.content || "" : "",
+      prevThinking: seedFromExistingAssistant ? lastMessage?.thinkingContent || "" : "",
       usedNativeReasoning: Boolean(
-        reuseAssistantRow &&
+        seedFromExistingAssistant &&
         inferNativeReasoningReuse(
           lastMessage?.thinkingContent,
           reusedRaw,
@@ -475,6 +493,7 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
       generationId,
       ctxSize,
       reuseAssistantRow,
+      ...(previousSwipeIndex !== undefined ? { previousSwipeIndex } : {}),
       thinkingConfig,
       streamState,
     });
@@ -519,6 +538,20 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
 
       const { endpoint, promptTokensCount, requestBody } = prepared;
       finalizer.setPromptTokensCount(promptTokensCount);
+
+      if (!isToolRecurse) {
+        await ensureSlotRestoredForChat({
+          chatId,
+          port: serverPort,
+          serverConfig: server.config ?? null,
+          abortSignal: abortController.signal,
+        });
+        if (abortController.signal.aborted) {
+          finalizer.finalizePreStreamAbort(takeAbortReason(generationId), promptTokensCount);
+          activeGenerations.delete(generationId);
+          return;
+        }
+      }
 
       const settings = await loadSettings();
       const timeoutSeconds = settings.requestTimeoutSeconds ?? 60;
@@ -806,6 +839,18 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
                 timings,
                 autonameEnabled: Boolean(settings.autonameEnabled),
               });
+              if (stopReason !== "tool_calls") {
+                const totalSlotTokens = Math.max(
+                  contextOccupancyTokens(timings),
+                  promptTokensCount + (timings.predicted_n || 0),
+                );
+                void saveSlotCacheForChat({
+                  chatId,
+                  port: serverPort,
+                  serverConfig: server.config ?? null,
+                  totalTokens: totalSlotTokens,
+                });
+              }
               shouldStop = true;
               break;
             }

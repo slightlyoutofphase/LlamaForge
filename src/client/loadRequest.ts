@@ -50,6 +50,9 @@ export function planModelLoad(
     modelPath: model.primaryPath,
     presetId: preset.id,
   };
+  if (preset.config.loadMmproj === false) {
+    delete request.mmProjPath;
+  }
   if (preset.thinkingTagOverride) {
     request.thinkingTagOverride = preset.thinkingTagOverride;
   }
@@ -75,8 +78,9 @@ export function planModelLoad(
     request.chatTemplateContent = preset.chatTemplateOverride;
   }
 
-  const hasVision = model.metadata?.hasVisionEncoder === true;
-  const hasAudio = model.metadata?.hasAudioEncoder === true;
+  const projectorEnabled = preset.config.loadMmproj !== false;
+  const hasVision = projectorEnabled && model.metadata?.hasVisionEncoder === true;
+  const hasAudio = projectorEnabled && model.metadata?.hasAudioEncoder === true;
   const visionMsgs = messages.filter((message) =>
     message.attachments?.some(
       (attachment) =>

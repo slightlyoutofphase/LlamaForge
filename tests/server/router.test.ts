@@ -1607,10 +1607,16 @@ describe("router", () => {
       config: null,
     });
     const proxyCompletionSpy = spyOn(streamProxyModule, "proxyCompletion").mockImplementation(
-      async () => {
+      async (params) => {
         const remaining = await import("../../src/server/persistence/chatRepo").then((repo) =>
           repo.getChat(chat.id),
         );
+        if (params.swipeMessageId) {
+          expect(remaining?.messages?.map((message) => message.id)).toEqual([userId, assistantId]);
+          expect(remaining?.messages?.[1]?.swipes).toHaveLength(2);
+          expect(remaining?.messages?.[1]?.activeSwipeIndex).toBe(1);
+          return params.swipeMessageId;
+        }
         expect(remaining?.messages?.map((message) => message.id)).toEqual([userId]);
         return "a-new";
       },
@@ -1625,8 +1631,29 @@ describe("router", () => {
       expect(res?.status).toBe(200);
       expect(proxyCompletionSpy).toHaveBeenCalledTimes(1);
       expect(proxyCompletionSpy.mock.calls[0]?.[0]).toEqual(
+        expect.objectContaining({
+          chatId: chat.id,
+          isRegenerate: true,
+          swipeMessageId: assistantId,
+          previousSwipeIndex: 0,
+        }),
+      );
+
+      // Passing discardSwipes: true deletes trailing assistant rows cleanly (used after editing a user turn).
+      const discardRes = await router.fetch(
+        new Request(`http://localhost/api/chats/${chat.id}/regenerate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ discardSwipes: true }),
+        }),
+        noUpgradeServer,
+      );
+      expect(discardRes?.status).toBe(200);
+      expect(proxyCompletionSpy).toHaveBeenCalledTimes(2);
+      expect(proxyCompletionSpy.mock.calls[1]?.[0]).toEqual(
         expect.objectContaining({ chatId: chat.id, isRegenerate: true }),
       );
+      expect(proxyCompletionSpy.mock.calls[1]?.[0]?.swipeMessageId).toBeUndefined();
     } finally {
       statusSpy.mockRestore();
       proxyCompletionSpy.mockRestore();
@@ -2114,6 +2141,118 @@ describe("router", () => {
       expect((await getChat(chat.id))?.name).toBe("Bun Workspaces Guide");
     } finally {
       globalThis.fetch = originalFetch;
+      statusSpy.mockRestore();
+    }
+  });
+
+  it("supports single-message delete, swipe switching, and assistant prefill routes", async () => {
+    const { appendAssistantSwipeSlot } = await import("../../src/server/persistence/chatRepo");
+    const streamProxyModule = await import("../../src/server/streamProxy.ts");
+    const router = createRouter();
+    const chat = await createChat("Route Feature Test");
+    const u1 = Bun.randomUUIDv7();
+    const a1 = Bun.randomUUIDv7();
+    const u2 = Bun.randomUUIDv7();
+    await addMessage({
+      id: u1,
+      chatId: chat.id,
+      role: "user",
+      content: "First",
+      rawContent: "First",
+      position: 0,
+      createdAt: 1,
+    });
+    await addMessage({
+      id: a1,
+      chatId: chat.id,
+      role: "assistant",
+      content: "Reply A",
+      rawContent: "Reply A",
+      position: 1,
+      createdAt: 2,
+    });
+    await addMessage({
+      id: u2,
+      chatId: chat.id,
+      role: "user",
+      content: "Second",
+      rawContent: "Second",
+      position: 2,
+      createdAt: 3,
+    });
+
+    // Single-message delete preserves later messages.
+    const singleDelRes = await router.fetch(
+      new Request(`http://localhost/api/chats/${chat.id}/messages/${u1}?mode=single`, {
+        method: "DELETE",
+      }),
+      noUpgradeServer,
+    );
+    expect(singleDelRes?.status).toBe(200);
+    expect((await getChat(chat.id))?.messages?.map((m) => m.id)).toEqual([a1, u2]);
+
+    // Swipe switch route switches between variants and validates bounds.
+    appendAssistantSwipeSlot(chat.id, a1);
+    const swipeBackRes = await router.fetch(
+      new Request(`http://localhost/api/chats/${chat.id}/messages/${a1}/swipe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ delta: -1 }),
+      }),
+      noUpgradeServer,
+    );
+    expect(swipeBackRes?.status).toBe(200);
+    const swipedMsg = (await swipeBackRes?.json()) as { content: string; activeSwipeIndex: number };
+    expect(swipedMsg.content).toBe("Reply A");
+    expect(swipedMsg.activeSwipeIndex).toBe(0);
+
+    const outOfRangeRes = await router.fetch(
+      new Request(`http://localhost/api/chats/${chat.id}/messages/${a1}/swipe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ index: 99 }),
+      }),
+      noUpgradeServer,
+    );
+    expect(outOfRangeRes?.status).toBe(400);
+
+    // Prefill without generate works even when model server is idle.
+    const prefillNoGenRes = await router.fetch(
+      new Request(`http://localhost/api/chats/${chat.id}/prefill`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Certainly, here is", generate: false }),
+      }),
+      noUpgradeServer,
+    );
+    expect(prefillNoGenRes?.status).toBe(200);
+    const inserted = (await getChat(chat.id))?.messages?.at(-1);
+    expect(inserted?.role).toBe("assistant");
+    expect(inserted?.content).toBe("Certainly, here is");
+
+    // Prefill with generate invokes proxyCompletion({ isContinue: true }) when running.
+    const statusSpy = spyOn(llamaServerModule, "getServerStatus").mockReturnValue({
+      status: "running",
+      port: 8080,
+      config: null,
+    });
+    const proxySpy = spyOn(streamProxyModule, "proxyCompletion").mockResolvedValue("prefill-cont");
+    try {
+      const prefillGenRes = await router.fetch(
+        new Request(`http://localhost/api/chats/${chat.id}/prefill`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: "Sure!", generate: true }),
+        }),
+        noUpgradeServer,
+      );
+      expect(prefillGenRes?.status).toBe(200);
+      expect(proxySpy).toHaveBeenCalledTimes(1);
+      expect(proxySpy.mock.calls[0]?.[0]).toEqual(
+        expect.objectContaining({ chatId: chat.id, isContinue: true }),
+      );
+    } finally {
+      proxySpy.mockRestore();
       statusSpy.mockRestore();
     }
   });

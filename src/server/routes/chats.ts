@@ -5,26 +5,32 @@
  */
 
 import { getChatContextUsage } from "../contextUsage";
-import { waitForChatGenerationsToSettle } from "../generationRegistry";
+import { getActiveGenerations, waitForChatGenerationsToSettle } from "../generationRegistry";
 import { logError } from "../logger";
 import {
+  addMessage,
+  appendAssistantSwipeSlot,
   createBranch,
   createChat,
   deleteChat,
   deleteMessageAndSubsequent,
   deleteMessagesAfter,
+  deleteSingleMessage,
   exportChat,
   getChat,
   getChats,
   getLastMessageId,
   importChat,
   openChatJsonExport,
+  rollbackAssistantSwipeSlot,
+  switchMessageSwipe,
   updateChat,
   updateMessage,
 } from "../persistence/chatRepo";
 import { getPromptCacheStats } from "../promptCache";
 import { abortGeneration, proxyCompletion } from "../streamProxy";
 import { cancelPendingApprovals, resolveToolApproval } from "../tools";
+import { broadcast } from "../wsHub";
 import {
   badRequest,
   getStringField,
@@ -212,6 +218,19 @@ async function handleChatAction(
     if (!chatForRegen) return jsonResponse({ error: "Chat not found" }, 404);
     const msgs = chatForRegen.messages || [];
 
+    let discardSwipes = false;
+    try {
+      const rawBody = (await req.text()).trim();
+      if (rawBody.length > 0) {
+        const parsed = JSON.parse(rawBody) as { discardSwipes?: unknown };
+        if (parsed && typeof parsed === "object" && parsed.discardSwipes === true) {
+          discardSwipes = true;
+        }
+      }
+    } catch {
+      return badRequest("Invalid JSON body for regenerate.");
+    }
+
     let lastUserIdx = msgs.length - 1;
     while (lastUserIdx >= 0 && msgs[lastUserIdx]?.role !== "user") {
       lastUserIdx -= 1;
@@ -222,6 +241,40 @@ async function handleChatAction(
 
     try {
       const lastMsg = msgs[msgs.length - 1];
+      const canSwipeInPlace =
+        !discardSwipes &&
+        msgs.length === lastUserIdx + 2 &&
+        lastMsg?.role === "assistant" &&
+        !lastMsg.toolCallsJson;
+
+      if (canSwipeInPlace && lastMsg) {
+        const swipePrep = appendAssistantSwipeSlot(id, lastMsg.id);
+        if (swipePrep) {
+          broadcast({ type: "message", chatId: id, message: swipePrep.message });
+          try {
+            const messageId = await proxyCompletion({
+              chatId: id,
+              content: "",
+              attachments: [],
+              isRegenerate: true,
+              swipeMessageId: lastMsg.id,
+              previousSwipeIndex: swipePrep.previousSwipeIndex,
+            });
+            return jsonResponse({
+              messageId,
+              swipes: swipePrep.message.swipes,
+              activeSwipeIndex: swipePrep.message.activeSwipeIndex,
+            });
+          } catch (proxyErr: unknown) {
+            const restored = rollbackAssistantSwipeSlot(lastMsg.id, swipePrep.previousSwipeIndex);
+            if (restored) {
+              broadcast({ type: "message", chatId: id, message: restored });
+            }
+            throw proxyErr;
+          }
+        }
+      }
+
       if (lastMsg && (lastMsg.role === "assistant" || lastMsg.role === "tool")) {
         const positionToKeep = msgs[lastUserIdx]?.position ?? 0;
         await deleteMessagesAfter(id, positionToKeep);
@@ -236,6 +289,58 @@ async function handleChatAction(
       return jsonResponse({ messageId });
     } catch (err: unknown) {
       return routeErrorResponse(err, "Failed to regenerate.");
+    }
+  }
+
+  if (action === "prefill") {
+    const body = await readJsonObject(req);
+    if (body instanceof Response) return body;
+    const content = getStringField(body, "content");
+    if (!content || content.length === 0) {
+      return badRequest("Assistant prefill requires a non-empty content string.");
+    }
+    if (content.length > MAX_MESSAGE_CONTENT_LENGTH) {
+      return badRequest(`Chat messages cannot exceed ${MAX_MESSAGE_CONTENT_LENGTH} characters.`);
+    }
+    const generate = body["generate"] !== false;
+    const requestedInferencePresetId = getStringField(body, "inferencePresetId");
+
+    if (generate) {
+      const unavailable = modelServerUnavailableResponse();
+      if (unavailable) return unavailable;
+    }
+
+    const existingChat = await getChat(id);
+    if (!existingChat) return jsonResponse({ error: "Chat not found" }, 404);
+
+    const prefillMessage = {
+      id: Bun.randomUUIDv7(),
+      chatId: id,
+      role: "assistant" as const,
+      content,
+      rawContent: content,
+      position: 0,
+      createdAt: Date.now(),
+    };
+    await addMessage(prefillMessage);
+    broadcast({ type: "message", chatId: id, message: { ...prefillMessage, attachments: [] } });
+
+    if (!generate) {
+      return jsonResponse({ messageId: prefillMessage.id });
+    }
+
+    try {
+      const messageId = await proxyCompletion({
+        chatId: id,
+        content: "",
+        attachments: [],
+        isContinue: true,
+        inferencePresetId: requestedInferencePresetId,
+      });
+      return jsonResponse({ messageId });
+    } catch (err: unknown) {
+      await deleteSingleMessage(id, prefillMessage.id).catch(() => {});
+      return routeErrorResponse(err, "Failed to prefill assistant response.");
     }
   }
 
@@ -561,10 +666,51 @@ export async function handleChatRoutes(req: Request, url: URL): Promise<Response
       return jsonResponse({ success: true });
     }
     if (req.method === "DELETE") {
-      const deleted = await deleteMessageAndSubsequent(id, msgId);
+      const mode = url.searchParams.get("mode");
+      const deleted =
+        mode === "single"
+          ? await deleteSingleMessage(id, msgId)
+          : await deleteMessageAndSubsequent(id, msgId);
       if (!deleted) return jsonResponse({ error: "Message not found" }, 404);
       return jsonResponse({ success: true });
     }
+  }
+
+  if (
+    req.method === "POST" &&
+    parts.length === 7 &&
+    parts[4] === "messages" &&
+    parts[6] === "swipe"
+  ) {
+    const msgId = parts[5] as string;
+    for (const session of getActiveGenerations().values()) {
+      if (session.chatId === id) {
+        return jsonResponse(
+          { error: "Wait for generation to finish before switching swipes." },
+          409,
+        );
+      }
+    }
+    const body = await readJsonObject(req);
+    if (body instanceof Response) return body;
+    const rawIndex = body["index"];
+    const rawDelta = body["delta"];
+    const hasIndex = typeof rawIndex === "number" && Number.isInteger(rawIndex);
+    const hasDelta = typeof rawDelta === "number" && Number.isInteger(rawDelta);
+    if (!hasIndex && !hasDelta) {
+      return badRequest("Swipe switch requires an integer index or delta.");
+    }
+    const outcome = switchMessageSwipe(id, msgId, {
+      ...(hasIndex ? { index: rawIndex } : {}),
+      ...(hasDelta ? { delta: rawDelta } : {}),
+    });
+    if (outcome === "not_found") {
+      return jsonResponse({ error: "Message not found" }, 404);
+    }
+    if (outcome === "out_of_range") {
+      return badRequest("Requested swipe index is out of range.");
+    }
+    return jsonResponse(outcome);
   }
 
   if (req.method === "POST" && parts.length === 6 && parts[4] === "tool-approvals") {

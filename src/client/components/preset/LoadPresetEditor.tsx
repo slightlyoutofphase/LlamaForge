@@ -6,7 +6,17 @@
 
 import { markdown } from "@codemirror/lang-markdown";
 import CodeMirror from "@uiw/react-codemirror";
-import { ChevronDown, ChevronRight, Plus, Save, Zap } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Plus,
+  RefreshCw,
+  Save,
+  Trash2,
+  Zap,
+} from "lucide-react";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -14,6 +24,7 @@ import {
   createDefaultLoadConfig,
   DEFAULT_VIDEO_FPS,
   isSpecializedDraftSpecType,
+  resolveSpecDraftModelPath,
 } from "../../../shared/defaults";
 import {
   applyImageTokenBatchFloor,
@@ -22,6 +33,12 @@ import {
   IMAGE_MAX_TOKEN_OPTIONS,
   minUbatchForImageTokens,
 } from "../../../shared/imageTokens";
+import {
+  buildLlamaServerArgs,
+  formatLlamaServerCommand,
+  needsPostBootLoraScaleApply,
+  resolveEnabledLoraAdapters,
+} from "../../../shared/llamaArgs";
 import { LOAD_PRESET_BOUNDS } from "../../../shared/presetBounds";
 import {
   allocateUniqueName,
@@ -29,10 +46,15 @@ import {
   presetMenuLabels,
 } from "../../../shared/presetNames";
 import { copyLoadPresetSettings, presetAppliesToModel } from "../../../shared/presetScope";
-import { analyzeLoadPresetChatTemplate } from "../../../shared/templateCapabilities";
+import {
+  analyzeLoadPresetChatTemplate,
+  modelPathsMatch,
+} from "../../../shared/templateCapabilities";
 import { detectThinkingConfig } from "../../../shared/thinkingTags";
 import type {
   LoadPreset,
+  LoraAdapterConfig,
+  MemoryFitMode,
   ModelEntry,
   ModelLoadConfig,
   SpecializedDraftSpecType,
@@ -40,6 +62,7 @@ import type {
 import {
   useCreateLoadPreset,
   useDeleteLoadPreset,
+  useDiscoveredLoras,
   useLoadPresets,
   useUpdateLoadPreset,
 } from "../../queries";
@@ -51,6 +74,7 @@ import {
   parseTensorSplit,
   PresetSaveStatus,
 } from "../DraftInputs";
+import { planModelLoad } from "../../loadRequest";
 import { useAppStore } from "../../store";
 import { useUiStore } from "../../uiStore";
 import { useResolvedTheme } from "../../useResolvedTheme";
@@ -268,7 +292,12 @@ export function LoadPresetEditor() {
   const activePresetId = useUiStore((s) => s.activePresetId);
   const models = useAppStore((s) => s.models);
   const loadedModel = useAppStore((s) => s.loadedModel);
+  const loadedConfig = useAppStore((s) => s.loadedConfig);
+  const serverStatus = useAppStore((s) => s.serverStatus);
+  const isGenerating = useAppStore((s) => s.isGenerating);
+  const isWaitingForToolApproval = useAppStore((s) => s.isWaitingForToolApproval);
   const { data: presets } = useLoadPresets();
+  const { data: discoveredLoras = [] } = useDiscoveredLoras();
   const createMut = useCreateLoadPreset();
   const updateMut = useUpdateLoadPreset();
   const deleteMut = useDeleteLoadPreset();
@@ -294,6 +323,12 @@ export function LoadPresetEditor() {
 
   const [showOptimization, setShowOptimization] = useState(false);
   const [fieldValid, setFieldValid] = useState(true);
+  const [isReloading, setIsReloading] = useState(false);
+  const [copiedCli, setCopiedCli] = useState(false);
+  const [lastManualGpuLayers, setLastManualGpuLayers] = useState<{
+    presetId: string;
+    value: number;
+  } | null>(null);
 
   const normalizeSpecModeForModels = useCallback(
     (preset: LoadPreset): LoadPreset => {
@@ -488,18 +523,18 @@ export function LoadPresetEditor() {
   };
 
   /**
-   * Persists the currently edited load preset.
+   * Validates and normalizes the current load-preset draft before persisting.
    *
-   * @returns No return value.
+   * @returns Normalized preset ready for persistence, or `null` when validation fails.
    */
-  const handleSave = () => {
-    if (!localState.id || isMutating) return;
+  const preparePresetForSave = (): LoadPreset | null => {
+    if (!localState.id) return null;
     if (!fieldValid) {
       reportSaveError(
         new Error("Fix the highlighted field before saving."),
         "Fix the highlighted field before saving.",
       );
-      return;
+      return null;
     }
     const specNMin = localState.config?.specDraftNMin ?? 0;
     const specNMax = localState.config?.specDraftNMax ?? 8;
@@ -508,28 +543,153 @@ export function LoadPresetEditor() {
         new Error("Min draft tokens cannot exceed max draft tokens."),
         "Min draft tokens cannot exceed max draft tokens.",
       );
-      return;
+      return null;
     }
     const validated = validateAndAllocateName(localState.name, localState.id);
     if (!validated.ok) {
       reportSaveError(new Error(validated.error), validated.error);
-      return;
+      return null;
+    }
+    const rawLoras = localState.config?.loraAdapters;
+    let cleanedLoras: LoraAdapterConfig[] | undefined = rawLoras;
+    if (Array.isArray(rawLoras)) {
+      cleanedLoras = [];
+      for (const adapter of rawLoras) {
+        const trimmedPath = adapter.path.trim();
+        if (!trimmedPath) {
+          reportSaveError(
+            new Error(
+              "LoRA adapter path cannot be empty. Remove unused adapter rows before saving.",
+            ),
+            "LoRA adapter path cannot be empty. Remove unused adapter rows before saving.",
+          );
+          return null;
+        }
+        if (trimmedPath.includes(",")) {
+          reportSaveError(
+            new Error(
+              'LoRA adapter path cannot contain commas (",") because llama-server separates adapters by comma.',
+            ),
+            'LoRA adapter path cannot contain commas (",") because llama-server separates adapters by comma.',
+          );
+          return null;
+        }
+        if (cleanedLoras.some((existing) => modelPathsMatch(existing.path, trimmedPath))) {
+          reportSaveError(
+            new Error("Duplicate LoRA adapter paths are not allowed."),
+            "Duplicate LoRA adapter paths are not allowed.",
+          );
+          return null;
+        }
+        cleanedLoras.push({
+          path: trimmedPath,
+          scale: Number.isFinite(adapter.scale) ? adapter.scale : 1,
+          enabled: adapter.enabled ?? true,
+        });
+      }
     }
     const preserveThinking = templateCapabilities?.hasPreserveThinking
       ? (localState.preserveThinking ?? templateCapabilities.preserveThinkingDefault ?? false)
       : false;
-    const next = { ...localState, name: validated.name, preserveThinking };
+    const baseConfig =
+      localState.config?.cpuMoe && (localState.config.nCpuMoe ?? 0) > 0
+        ? { ...localState.config, nCpuMoe: 0 }
+        : localState.config;
+    const normalizedConfig =
+      baseConfig && cleanedLoras !== undefined
+        ? { ...baseConfig, loraAdapters: cleanedLoras }
+        : baseConfig;
+    return {
+      ...(localState as LoadPreset),
+      name: validated.name,
+      preserveThinking,
+      ...(normalizedConfig ? { config: normalizedConfig } : {}),
+    };
+  };
+
+  const buildLoadSavePayload = (next: LoadPreset) => {
+    const rawConfig = next.config as unknown as Record<string, unknown>;
+    return {
+      ...next,
+      chatTemplateOverride: next.chatTemplateOverride ?? null,
+      config: {
+        ...rawConfig,
+        fitTargetMib: next.config.fitTargetMib ?? null,
+        cacheRamMib: next.config.cacheRamMib ?? null,
+        mainGpu: next.config.mainGpu ?? null,
+      } as unknown as ModelLoadConfig,
+    };
+  };
+
+  /**
+   * Persists the currently edited load preset.
+   *
+   * @returns No return value.
+   */
+  const handleSave = () => {
+    if (!localState.id || isMutating || isReloading) return;
+    const next = preparePresetForSave();
+    if (!next) return;
     recordPendingSave(next);
     updateMut.mutate(
       {
-        id: localState.id,
-        updates: { ...next, chatTemplateOverride: next.chatTemplateOverride ?? null },
+        id: next.id,
+        updates: buildLoadSavePayload(next),
       },
       {
         onSuccess: () => reportSaveSuccess("Saved."),
         onError: (error: unknown) => reportSaveError(error, "Save failed."),
       },
     );
+  };
+
+  /**
+   * Saves the preset and immediately reloads the currently active model with the new flags.
+   *
+   * @returns A promise resolving once save and reload finish.
+   */
+  const handleSaveAndReload = async () => {
+    if (
+      !localState.id ||
+      !loadedModel ||
+      isReadonly ||
+      isMutating ||
+      isReloading ||
+      isGenerating ||
+      isWaitingForToolApproval
+    ) {
+      return;
+    }
+    const next = preparePresetForSave();
+    if (!next) return;
+    setIsReloading(true);
+    try {
+      recordPendingSave(next);
+      await updateMut.mutateAsync({
+        id: next.id,
+        updates: buildLoadSavePayload(next),
+      });
+      const { messages, currentChatMediaSummary, loadModel } = useAppStore.getState();
+      const plan = planModelLoad(loadedModel, next, messages, currentChatMediaSummary);
+      if (plan.kind === "guard") {
+        reportSaveError(
+          new Error(
+            "Saved, but the active chat contains vision/audio attachments incompatible with this preset. Start a new chat before reloading.",
+          ),
+          "Saved, but the active chat contains vision/audio attachments incompatible with this preset. Start a new chat before reloading.",
+        );
+        return;
+      }
+      reportSaveSuccess("Saved. Reloading model...");
+      const ok = await loadModel(plan.request);
+      if (ok) {
+        reportSaveSuccess("Saved and reloaded.");
+      }
+    } catch (error: unknown) {
+      reportSaveError(error, "Save & Reload failed.");
+    } finally {
+      setIsReloading(false);
+    }
   };
 
   /**
@@ -694,36 +854,193 @@ export function LoadPresetEditor() {
         )}
 
         <Accordion title="Core Limits" defaultOpen>
+          {(() => {
+            const rawGpuLayers = config.gpuLayers ?? "auto";
+            const gpuLayersMode: "auto" | "all" | "manual" =
+              rawGpuLayers === "auto"
+                ? "auto"
+                : rawGpuLayers === "all" || rawGpuLayers < 0
+                  ? "all"
+                  : "manual";
+            const activePresetIdKey = localState.id ?? "";
+            const rememberedManualGpuLayers =
+              lastManualGpuLayers?.presetId === activePresetIdKey ? lastManualGpuLayers.value : 0;
+            const numericGpuLayers =
+              typeof rawGpuLayers === "number"
+                ? rawGpuLayers
+                : rawGpuLayers === "all"
+                  ? -1
+                  : rememberedManualGpuLayers;
+            const gpuLayersBadge =
+              gpuLayersMode === "auto"
+                ? "auto"
+                : gpuLayersMode === "all"
+                  ? "all"
+                  : String(numericGpuLayers);
+            const modelBlockCount = matchingModel?.metadata?.blockCount;
+            const hasManualMoeOverride = Boolean(config.cpuMoe) || (config.nCpuMoe ?? 0) > 0;
+            const selectGpuLayersMode = (mode: "auto" | "all" | "manual") => {
+              if (typeof rawGpuLayers === "number" && rawGpuLayers >= 0) {
+                setLastManualGpuLayers({ presetId: activePresetIdKey, value: rawGpuLayers });
+              }
+              if (mode === "auto") {
+                updateConfigField("gpuLayers", "auto");
+              } else if (mode === "all") {
+                updateConfigField("gpuLayers", -1);
+              } else {
+                const nextManual =
+                  typeof rawGpuLayers === "number" && rawGpuLayers >= 0
+                    ? rawGpuLayers
+                    : rememberedManualGpuLayers;
+                updateConfigField("gpuLayers", nextManual);
+              }
+            };
+            return (
+              <div className="space-y-2">
+                <label htmlFor="gpuLayers" className="text-xs font-medium flex justify-between">
+                  <span>GPU Layers (--n-gpu-layers)</span>
+                  <span className="text-[var(--color-text-muted)] font-mono">{gpuLayersBadge}</span>
+                </label>
+                <fieldset
+                  aria-label="Offload mode"
+                  className="grid grid-cols-3 gap-1 text-xs border-0 p-0 m-0 min-w-0">
+                  {(
+                    [
+                      ["auto", "Auto"],
+                      ["all", "All"],
+                      ["manual", "Manual"],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      id={gpuLayersMode === "auto" && mode === "auto" ? "gpuLayers" : undefined}
+                      type="button"
+                      aria-pressed={gpuLayersMode === mode}
+                      disabled={isReadonly}
+                      onClick={() => selectGpuLayersMode(mode)}
+                      className={`px-2 py-1 rounded border font-medium transition-colors disabled:opacity-50 ${
+                        gpuLayersMode === mode
+                          ? "bg-[var(--color-accent)] text-white border-[var(--color-accent)]"
+                          : "bg-[var(--color-bg)] border-[var(--color-border)] text-[var(--color-text-secondary)] hover:border-[var(--color-accent)]"
+                      }`}>
+                      {label}
+                    </button>
+                  ))}
+                </fieldset>
+                {gpuLayersMode === "auto" ? (
+                  <p className="text-[11px] text-[var(--color-text-muted)]">
+                    Delegates layer and MoE expert placement to llama-server&apos;s `--fit` solver.
+                  </p>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <input
+                      aria-label="Offload layers slider"
+                      type="range"
+                      min={LOAD_PRESET_BOUNDS.gpuLayers.min}
+                      max={Math.max(128, modelBlockCount ?? 0, numericGpuLayers)}
+                      step="1"
+                      value={numericGpuLayers}
+                      onChange={(e) => {
+                        const parsed = parseInt(e.target.value, 10);
+                        if (parsed >= 0) {
+                          setLastManualGpuLayers({ presetId: activePresetIdKey, value: parsed });
+                        }
+                        updateConfigField("gpuLayers", parsed);
+                      }}
+                      disabled={isReadonly}
+                      className="flex-1"
+                    />
+                    <NumberDraftInput
+                      id="gpuLayers"
+                      integer
+                      min={LOAD_PRESET_BOUNDS.gpuLayers.min}
+                      max={LOAD_PRESET_BOUNDS.gpuLayers.max}
+                      value={numericGpuLayers}
+                      onCommit={(value) => {
+                        const next = value ?? -1;
+                        if (next >= 0) {
+                          setLastManualGpuLayers({ presetId: activePresetIdKey, value: next });
+                        }
+                        updateConfigField("gpuLayers", next);
+                      }}
+                      disabled={isReadonly}
+                      className="w-20 bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-2 py-1 outline-none font-mono text-xs text-right"
+                    />
+                  </div>
+                )}
+                {gpuLayersMode === "auto" && config.fit === "off" && (
+                  <p className="text-[11px] text-amber-400">
+                    Memory Auto-Fit (`--fit`) is off. Enable `--fit on` so llama-server can compute
+                    automatic layer and MoE placement.
+                  </p>
+                )}
+                {gpuLayersMode === "auto" && hasManualMoeOverride && (
+                  <p className="text-[11px] text-amber-400">
+                    Manual MoE overrides (`--cpu-moe` / `--n-cpu-moe`) disable llama-server&apos;s
+                    `--fit` solver. Switch GPU Layers to All (`-1`) so attention and shared dense
+                    layers stay on GPU.
+                  </p>
+                )}
+              </div>
+            );
+          })()}
           <div className="space-y-1">
-            <label htmlFor="gpuLayers" className="text-xs font-medium flex justify-between">
-              <span>GPU Layers (-1 = all)</span>
-              <span className="text-[var(--color-text-muted)] font-mono">
-                {(config.gpuLayers ?? -1) < 0 ? "all" : config.gpuLayers}
-              </span>
+            <label htmlFor="memoryFit" className="text-xs font-medium flex justify-between">
+              <span>Memory Auto-Fit (--fit)</span>
             </label>
-            <div className="flex items-center gap-2">
-              <input
-                aria-label="Offload layers slider"
-                type="range"
-                min={LOAD_PRESET_BOUNDS.gpuLayers.min}
-                max={Math.max(128, config.gpuLayers ?? 0)}
-                step="1"
-                value={config.gpuLayers ?? -1}
-                onChange={(e) => updateConfigField("gpuLayers", parseInt(e.target.value, 10))}
-                disabled={isReadonly}
-                className="flex-1"
-              />
-              <NumberDraftInput
-                id="gpuLayers"
-                integer
-                min={LOAD_PRESET_BOUNDS.gpuLayers.min}
-                max={LOAD_PRESET_BOUNDS.gpuLayers.max}
-                value={config.gpuLayers ?? -1}
-                onCommit={(value) => updateConfigField("gpuLayers", value ?? -1)}
-                disabled={isReadonly}
-                className="w-20 bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-2 py-1 outline-none font-mono text-xs text-right"
-              />
-            </div>
+            <select
+              id="memoryFit"
+              value={config.fit ?? "on"}
+              onChange={(e) => updateConfigField("fit", e.target.value as MemoryFitMode)}
+              disabled={isReadonly}
+              className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-2 py-1 outline-none font-mono text-sm">
+              <option value="on">on (default)</option>
+              <option value="off">off</option>
+            </select>
+            <p className="text-[11px] text-[var(--color-text-muted)]">
+              When on, llama-server adjusts unset offload parameters to fit free VRAM. Turn off to
+              enforce exact manual GPU layers and MoE overrides without auto-fitting.
+            </p>
+          </div>
+          <div className="space-y-1">
+            <label htmlFor="fitTargetMib" className="text-xs font-medium flex justify-between">
+              <span>Auto-Fit VRAM Margin MiB (--fit-target)</span>
+            </label>
+            <NumberDraftInput
+              id="fitTargetMib"
+              integer
+              allowEmpty
+              min={LOAD_PRESET_BOUNDS.fitTargetMib.min}
+              max={LOAD_PRESET_BOUNDS.fitTargetMib.max}
+              value={config.fitTargetMib}
+              onCommit={(value) => updateConfigField("fitTargetMib", value)}
+              disabled={isReadonly || config.fit === "off"}
+              placeholder="Default (1024)"
+              className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-2 py-1 outline-none font-mono text-sm disabled:opacity-50"
+            />
+            <p className="text-[11px] text-[var(--color-text-muted)]">
+              Free VRAM safety margin per GPU for `--fit` (default 1024 MiB). Lowering to 300–512
+              MiB on 6–8 GiB GPUs lets `--n-gpu-layers auto` keep more layers in VRAM.
+            </p>
+          </div>
+          <div className="space-y-1">
+            <label htmlFor="nCpuFfn" className="text-xs font-medium flex justify-between">
+              <span>Dense CPU FFN Layers (--n-cpu-ffn, 0 = off)</span>
+            </label>
+            <NumberDraftInput
+              id="nCpuFfn"
+              integer
+              min={LOAD_PRESET_BOUNDS.nCpuFfn.min}
+              max={LOAD_PRESET_BOUNDS.nCpuFfn.max}
+              value={config.nCpuFfn ?? 0}
+              onCommit={(value) => updateConfigField("nCpuFfn", value ?? 0)}
+              disabled={isReadonly}
+              className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-2 py-1 outline-none font-mono text-sm"
+            />
+            <p className="text-[11px] text-[var(--color-text-muted)]">
+              Keeps dense FFN weights of the first N layers in RAM while keeping attention and KV
+              cache on GPU (for dense models; use `--n-cpu-moe` for MoE models).
+            </p>
           </div>
           <div className="space-y-1">
             <label htmlFor="ctxSize" className="text-xs font-medium flex justify-between">
@@ -752,6 +1069,28 @@ export function LoadPresetEditor() {
               disabled={isReadonly}
               className="mt-1"
             />
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <label htmlFor="loadMmproj" className="text-xs font-medium">
+                <span>Load Vision/Audio Projector (--mmproj)</span>
+              </label>
+              <input
+                id="loadMmproj"
+                type="checkbox"
+                checked={config.loadMmproj !== false}
+                onChange={(e) => updateConfigField("loadMmproj", e.target.checked)}
+                disabled={isReadonly}
+                className="accent-[var(--color-accent)]"
+              />
+            </div>
+            <p className="text-[11px] text-[var(--color-text-muted)]">
+              {matchingModel?.mmProjPath
+                ? config.loadMmproj === false
+                  ? `Skipping ${fileNameFromPath(matchingModel.mmProjPath)} to save VRAM (text-only mode).`
+                  : `Companion found: ${fileNameFromPath(matchingModel.mmProjPath)}. Uncheck for text-only chats to reclaim VRAM.`
+                : "Uncheck to skip loading any paired multimodal projector and save VRAM for text-only chats."}
+            </p>
           </div>
           <div className="space-y-1">
             <label htmlFor="imageMaxTokens" className="text-xs font-medium flex justify-between">
@@ -874,6 +1213,154 @@ export function LoadPresetEditor() {
               className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-2 py-1 outline-none font-mono text-sm"
             />
           </div>
+        </Accordion>
+
+        <Accordion title="MoE Offloading">
+          {(() => {
+            const expertCount = matchingModel?.metadata?.expertCount;
+            const expertUsedCount = matchingModel?.metadata?.expertUsedCount;
+            const blockCount = matchingModel?.metadata?.blockCount;
+            const moeOffloadMode: "default" | "cpu-moe" | "n-cpu-moe" = config.cpuMoe
+              ? "cpu-moe"
+              : (config.nCpuMoe ?? 0) > 0
+                ? "n-cpu-moe"
+                : "default";
+            const moeCacheMib = config.moeCacheMib ?? 0;
+            const moeCacheCpuShare = config.moeCacheCpuShare ?? 0;
+            const hasManualMoeOverride = moeOffloadMode !== "default";
+            const isCpuOnlyLayers = typeof config.gpuLayers === "number" && config.gpuLayers === 0;
+            return (
+              <div className="space-y-2 text-xs">
+                {expertCount && expertCount > 1 && (
+                  <p className="text-[11px] text-[var(--color-accent)] bg-[var(--color-accent)]/10 border border-[var(--color-accent)]/20 rounded px-2 py-1.5">
+                    MoE model detected: {expertCount} experts
+                    {expertUsedCount ? `, ${expertUsedCount} active/token` : ""}
+                    {blockCount ? ` across ${blockCount} layers` : ""}.
+                  </p>
+                )}
+                <label htmlFor="moeOffloadMode" className="block font-medium">
+                  MoE Expert Placement
+                </label>
+                <select
+                  id="moeOffloadMode"
+                  value={moeOffloadMode}
+                  onChange={(e) => {
+                    const nextMode = e.target.value as "default" | "cpu-moe" | "n-cpu-moe";
+                    setLocalState((prev) => {
+                      if (!prev?.config) return prev;
+                      if (nextMode === "cpu-moe") {
+                        return {
+                          ...prev,
+                          config: { ...prev.config, cpuMoe: true, nCpuMoe: 0 },
+                        };
+                      }
+                      if (nextMode === "n-cpu-moe") {
+                        const existing = prev.config.nCpuMoe ?? 0;
+                        const defaultLayers =
+                          existing > 0
+                            ? existing
+                            : blockCount && blockCount > 4
+                              ? blockCount - 4
+                              : 1;
+                        return {
+                          ...prev,
+                          config: { ...prev.config, cpuMoe: false, nCpuMoe: defaultLayers },
+                        };
+                      }
+                      return {
+                        ...prev,
+                        config: { ...prev.config, cpuMoe: false, nCpuMoe: 0 },
+                      };
+                    });
+                  }}
+                  disabled={isReadonly}
+                  className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded">
+                  <option value="default">Default (follow GPU Layers / --fit)</option>
+                  <option value="cpu-moe">All experts on CPU (--cpu-moe)</option>
+                  <option value="n-cpu-moe">
+                    First N layers&apos; experts on CPU (--n-cpu-moe)
+                  </option>
+                </select>
+
+                {moeOffloadMode === "n-cpu-moe" && (
+                  <div className="space-y-1 pt-1">
+                    <label htmlFor="nCpuMoe" className="block font-medium">
+                      CPU MoE Layers (--n-cpu-moe)
+                    </label>
+                    <NumberDraftInput
+                      id="nCpuMoe"
+                      integer
+                      min={1}
+                      max={LOAD_PRESET_BOUNDS.nCpuMoe.max}
+                      value={config.nCpuMoe ?? 1}
+                      onCommit={(value) => updateConfigField("nCpuMoe", Math.max(1, value ?? 1))}
+                      disabled={isReadonly}
+                      className="w-full bg-[var(--color-bg)] px-2 py-1 border border-[var(--color-border)] rounded font-mono"
+                    />
+                    <p className="text-[11px] text-[var(--color-text-muted)]">
+                      Keeps routed experts for the first N layers in RAM while offloading later
+                      layers&apos; experts (and all attention/dense layers) to GPU.
+                      {blockCount ? ` Model has ${blockCount} layers.` : ""}
+                    </p>
+                  </div>
+                )}
+
+                {hasManualMoeOverride && isCpuOnlyLayers && (
+                  <p className="text-[11px] text-amber-400">
+                    GPU Layers is 0 (CPU-only). Set GPU Layers to All (`-1`) so attention,
+                    embeddings, and shared dense layers stay on GPU while experts remain in RAM.
+                  </p>
+                )}
+
+                <div className="space-y-1 pt-2 border-t border-[var(--color-border)]">
+                  <label htmlFor="moeCacheMib" className="block font-medium">
+                    MoE GPU Cache MiB (--moe-cache-mib, 0 = disabled)
+                  </label>
+                  <NumberDraftInput
+                    id="moeCacheMib"
+                    integer
+                    min={LOAD_PRESET_BOUNDS.moeCacheMib.min}
+                    max={LOAD_PRESET_BOUNDS.moeCacheMib.max}
+                    value={moeCacheMib}
+                    onCommit={(value) => updateConfigField("moeCacheMib", value ?? 0)}
+                    disabled={isReadonly}
+                    className="w-full bg-[var(--color-bg)] px-2 py-1 border border-[var(--color-border)] rounded font-mono"
+                  />
+                  <p className="text-[11px] text-[var(--color-text-muted)]">
+                    Allocates VRAM to cache frequently accessed CPU-offloaded MoE experts.
+                  </p>
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="moeCacheCpuShare"
+                    className="text-xs font-medium flex justify-between">
+                    <span>Cache Miss CPU Share (--moe-cache-cpu-share)</span>
+                    <span className="text-[var(--color-text-muted)] font-mono">
+                      {moeCacheCpuShare.toFixed(2)}
+                    </span>
+                  </label>
+                  <input
+                    id="moeCacheCpuShare"
+                    type="range"
+                    min={LOAD_PRESET_BOUNDS.moeCacheCpuShare.min}
+                    max={LOAD_PRESET_BOUNDS.moeCacheCpuShare.max}
+                    step="0.05"
+                    value={moeCacheCpuShare}
+                    onChange={(e) =>
+                      updateConfigField("moeCacheCpuShare", parseFloat(e.target.value))
+                    }
+                    disabled={isReadonly || moeCacheMib <= 0}
+                    className="w-full"
+                  />
+                  <p className="text-[11px] text-[var(--color-text-muted)]">
+                    Share of MoE cache misses computed on CPU instead of uploading to VRAM
+                    (0.00–1.00). Higher values (e.g. 0.85–0.95) help on slower PCIe links.
+                  </p>
+                </div>
+              </div>
+            );
+          })()}
         </Accordion>
 
         <Accordion title="Batching">
@@ -999,6 +1486,43 @@ export function LoadPresetEditor() {
               disabled={isReadonly}
               className="w-full bg-[var(--color-bg)] px-2 py-1 border border-[var(--color-border)] rounded"
             />
+
+            <label htmlFor="cacheRamMib" className="block font-medium mt-2">
+              RAM Prompt Cache MiB (--cache-ram)
+            </label>
+            <NumberDraftInput
+              id="cacheRamMib"
+              integer
+              allowEmpty
+              min={LOAD_PRESET_BOUNDS.cacheRamMib.min}
+              max={LOAD_PRESET_BOUNDS.cacheRamMib.max}
+              value={config.cacheRamMib}
+              onCommit={(value) => updateConfigField("cacheRamMib", value)}
+              disabled={isReadonly}
+              placeholder="Default (8192)"
+              className="w-full bg-[var(--color-bg)] px-2 py-1 border border-[var(--color-border)] rounded font-mono"
+            />
+            <p className="text-[11px] text-[var(--color-text-muted)]">
+              Max system RAM for prompt checkpoints (-1 = unlimited, 0 = disabled, blank = default
+              8192 MiB). Lowering this prevents pagefile swapping when running large MoE models.
+            </p>
+
+            <label className="flex items-center gap-2 mt-2">
+              <input
+                id="slotCacheEnabled"
+                type="checkbox"
+                checked={config.slotCacheEnabled === true}
+                onChange={(e) => updateConfigField("slotCacheEnabled", e.target.checked)}
+                disabled={isReadonly}
+                className="accent-[var(--color-accent)]"
+              />
+              <span className="font-medium">Disk KV Slot Cache (--slot-save-path)</span>
+            </label>
+            <p className="text-[11px] text-[var(--color-text-muted)]">
+              Off by default (matches llama-server). When enabled, saves slot 0 KV state to disk per
+              chat so switching chats or reloading the same model reuses pre-evaluated prompt
+              context instead of re-prefilling.
+            </p>
 
             <label htmlFor="contextCheckpoints" className="block font-medium mt-2">
               Context Checkpoints
@@ -1325,6 +1849,242 @@ export function LoadPresetEditor() {
           </div>
         </Accordion>
 
+        <Accordion title="LoRA Adapters">
+          {(() => {
+            const adapters = config.loraAdapters ?? [];
+            const modelArch = matchingModel?.metadata?.architecture?.toLowerCase();
+            const availableDetected = discoveredLoras
+              .filter(
+                (candidate) =>
+                  !adapters.some((existing) => modelPathsMatch(existing.path, candidate.path)),
+              )
+              .slice()
+              .sort((a, b) => {
+                const aMatch =
+                  Boolean(modelArch) &&
+                  modelArch !== "unknown" &&
+                  a.architecture.toLowerCase() === modelArch;
+                const bMatch =
+                  Boolean(modelArch) &&
+                  modelArch !== "unknown" &&
+                  b.architecture.toLowerCase() === modelArch;
+                if (aMatch !== bMatch) return aMatch ? -1 : 1;
+                return a.name.localeCompare(b.name);
+              });
+            const updateAdapters = (nextAdapters: LoraAdapterConfig[]) => {
+              updateConfigField("loraAdapters", nextAdapters);
+            };
+            const formatSizeMib = (bytes: number): string => {
+              if (!Number.isFinite(bytes) || bytes <= 0) return "";
+              return ` (${(bytes / (1024 * 1024)).toFixed(0)} MiB)`;
+            };
+            return (
+              <div className="space-y-3 text-xs">
+                <div className="space-y-1.5">
+                  <label htmlFor="detectedLoraSelect" className="block font-medium">
+                    Detected LoRA Adapters
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <select
+                      id="detectedLoraSelect"
+                      aria-label="Add detected LoRA adapter"
+                      value=""
+                      onChange={(e) => {
+                        const selectedPath = e.target.value;
+                        if (!selectedPath) return;
+                        if (adapters.some((a) => modelPathsMatch(a.path, selectedPath))) return;
+                        updateAdapters([
+                          ...adapters,
+                          { path: selectedPath, scale: 1, enabled: true },
+                        ]);
+                      }}
+                      disabled={isReadonly || availableDetected.length === 0}
+                      className="flex-1 min-w-0 bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded disabled:opacity-50">
+                      <option value="">
+                        {availableDetected.length > 0
+                          ? "Select a scanned LoRA to add…"
+                          : discoveredLoras.length > 0
+                            ? "All scanned LoRAs already added"
+                            : "No LoRA GGUFs found in models folder"}
+                      </option>
+                      {availableDetected.map((lora) => {
+                        const isArchMatch =
+                          Boolean(modelArch) &&
+                          modelArch !== "unknown" &&
+                          lora.architecture.toLowerCase() === modelArch;
+                        return (
+                          <option key={lora.path} value={lora.path}>
+                            {lora.name} [{lora.architecture}
+                            {isArchMatch ? " ✓" : ""}]{formatSizeMib(lora.fileSizeBytes)}
+                          </option>
+                        );
+                      })}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={isReadonly}
+                      onClick={() =>
+                        updateAdapters([...adapters, { path: "", scale: 1, enabled: true }])
+                      }
+                      className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--color-border)] bg-[var(--color-surface-elevated)] hover:border-[var(--color-accent)] disabled:opacity-50"
+                      title="Add a LoRA adapter by file path">
+                      <Plus size={12} /> Custom
+                    </button>
+                  </div>
+                </div>
+
+                {adapters.length === 0 ? (
+                  <p className="text-[11px] text-[var(--color-text-muted)]">
+                    No LoRA adapters attached. Place LoRA `.gguf` files anywhere in your models
+                    folder (they are kept out of the primary model list) or click Custom to enter a
+                    path.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {adapters.map((adapter, idx) => {
+                      const trimmedPath = adapter.path.trim();
+                      const discovered = trimmedPath
+                        ? discoveredLoras.find((item) => modelPathsMatch(item.path, trimmedPath))
+                        : undefined;
+                      const isDuplicate =
+                        trimmedPath.length > 0 &&
+                        adapters.some(
+                          (other, otherIdx) =>
+                            otherIdx !== idx && modelPathsMatch(other.path, trimmedPath),
+                        );
+                      const hasComma = trimmedPath.includes(",");
+                      const archMismatch =
+                        discovered &&
+                        modelArch &&
+                        modelArch !== "unknown" &&
+                        discovered.architecture !== "unknown" &&
+                        discovered.architecture.toLowerCase() !== modelArch;
+                      const isEnabled = adapter.enabled !== false;
+                      const displayLabel =
+                        discovered?.name ||
+                        (trimmedPath ? fileNameFromPath(trimmedPath) : `Adapter ${idx + 1}`);
+                      const sliderScale = Math.min(2, Math.max(-2, adapter.scale));
+                      const patchRow = (patch: Partial<LoraAdapterConfig>) => {
+                        updateAdapters(
+                          adapters.map((row, rowIdx) =>
+                            rowIdx === idx ? { ...row, ...patch } : row,
+                          ),
+                        );
+                      };
+                      return (
+                        <div
+                          key={`${adapter.path || "custom"}-${idx}`}
+                          className="p-2 rounded border border-[var(--color-border)] bg-[var(--color-surface-elevated)] space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="flex items-center gap-2 min-w-0">
+                              <input
+                                type="checkbox"
+                                aria-label={`Enable LoRA adapter ${idx + 1}`}
+                                checked={isEnabled}
+                                onChange={(e) => patchRow({ enabled: e.target.checked })}
+                                disabled={isReadonly}
+                                className="accent-[var(--color-accent)] shrink-0"
+                              />
+                              <span
+                                className={`font-medium truncate ${!isEnabled ? "opacity-50 line-through" : ""}`}
+                                title={displayLabel}>
+                                {displayLabel}
+                              </span>
+                            </label>
+                            <button
+                              type="button"
+                              aria-label={`Remove LoRA adapter ${idx + 1}`}
+                              disabled={isReadonly}
+                              onClick={() =>
+                                updateAdapters(adapters.filter((_, rowIdx) => rowIdx !== idx))
+                              }
+                              className="p-1 rounded text-[var(--color-text-muted)] hover:text-red-400 disabled:opacity-50"
+                              title="Remove adapter">
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+
+                          <input
+                            type="text"
+                            aria-label={`LoRA adapter ${idx + 1} path`}
+                            value={adapter.path}
+                            onChange={(e) => patchRow({ path: e.target.value })}
+                            disabled={isReadonly}
+                            placeholder="Absolute path to a LoRA .gguf file"
+                            className="w-full font-mono bg-[var(--color-bg)] border border-[var(--color-border)] px-2 py-1 rounded disabled:opacity-50 text-xs"
+                          />
+
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <label htmlFor={`loraScale-${idx}`} className="font-medium">
+                                LoRA adapter {idx + 1} scale
+                              </label>
+                              <span className="text-[var(--color-text-muted)] font-mono">
+                                {adapter.scale.toFixed(2)}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <input
+                                aria-label={`LoRA adapter ${idx + 1} scale slider`}
+                                type="range"
+                                min="-2"
+                                max="2"
+                                step="0.05"
+                                value={sliderScale}
+                                onChange={(e) => patchRow({ scale: parseFloat(e.target.value) })}
+                                disabled={isReadonly || !isEnabled}
+                                className="flex-1"
+                              />
+                              <NumberDraftInput
+                                id={`loraScale-${idx}`}
+                                min={LOAD_PRESET_BOUNDS.loraScale.min}
+                                max={LOAD_PRESET_BOUNDS.loraScale.max}
+                                value={adapter.scale}
+                                onCommit={(value) => patchRow({ scale: value ?? 1 })}
+                                disabled={isReadonly || !isEnabled}
+                                className="w-20 bg-[var(--color-bg)] border border-[var(--color-border)] rounded px-2 py-0.5 outline-none font-mono text-xs text-right"
+                              />
+                            </div>
+                          </div>
+
+                          {!trimmedPath && (
+                            <p className="text-[11px] text-amber-400">
+                              Enter a local `.gguf` adapter path or remove this row.
+                            </p>
+                          )}
+                          {hasComma && (
+                            <p className="text-[11px] text-red-400">
+                              Adapter paths cannot contain commas (`,`) because llama-server uses
+                              commas to separate multiple `--lora` paths.
+                            </p>
+                          )}
+                          {isDuplicate && (
+                            <p className="text-[11px] text-red-400">
+                              Duplicate adapter path—remove one of the duplicates.
+                            </p>
+                          )}
+                          {archMismatch && (
+                            <p className="text-[11px] text-amber-400">
+                              Adapter architecture ({discovered.architecture}) differs from this
+                              model ({modelArch}).
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <p className="text-[11px] text-[var(--color-text-muted)]">
+                  Loaded with `--lora` (exact custom scales are applied via `/lora-adapters` after
+                  boot so Windows drive paths work cleanly). For non-QAT LoRAs stacked on a QAT
+                  base, scales around `0.70–0.90` are a good starting point.
+                </p>
+              </div>
+            );
+          })()}
+        </Accordion>
+
         <Accordion title="Advanced (NUMA, Tensor Split)">
           <div className="space-y-2 text-xs">
             <label htmlFor="numa" className="block font-medium">
@@ -1567,17 +2327,109 @@ export function LoadPresetEditor() {
             </div>
           </div>
         </Accordion>
+
+        <Accordion title="Effective CLI Command">
+          {(() => {
+            const previewConfig: ModelLoadConfig = {
+              ...createDefaultLoadConfig(config.modelPath || ""),
+              ...config,
+              modelPath: config.modelPath || matchingModel?.primaryPath || "<model.gguf>",
+            };
+            if (previewConfig.loadMmproj === false) {
+              delete previewConfig.mmProjPath;
+            } else if (!previewConfig.mmProjPath && matchingModel?.mmProjPath) {
+              previewConfig.mmProjPath = matchingModel.mmProjPath;
+            }
+            const resolvedPreviewDraft = resolveSpecDraftModelPath(
+              previewConfig.specType,
+              previewConfig.specDraftModelPath,
+              matchingModel?.draftModelPath,
+              matchingModel?.draftSpecType,
+            );
+            if (resolvedPreviewDraft) {
+              previewConfig.specDraftModelPath = resolvedPreviewDraft;
+            } else if (previewConfig.specType === "off") {
+              delete previewConfig.specDraftModelPath;
+            }
+            const previewArgs = buildLlamaServerArgs(previewConfig, {
+              port: 8080,
+              architecture: matchingModel?.metadata?.architecture,
+            });
+            const previewCmd = formatLlamaServerCommand(previewArgs);
+            const enabledPreviewLoras = resolveEnabledLoraAdapters(previewConfig);
+            const hasCustomLoraScales = needsPostBootLoraScaleApply(enabledPreviewLoras);
+            return (
+              <div className="space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-[var(--color-text-muted)]">
+                    Exact flags passed to `llama-server` (port, `--media-path`, and optional
+                    `--slot-save-path` set at spawn).
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Copy CLI command"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(previewCmd).then(() => {
+                        setCopiedCli(true);
+                        window.setTimeout(() => setCopiedCli(false), 1500);
+                      });
+                    }}
+                    className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--color-border)] bg-[var(--color-surface-elevated)] hover:border-[var(--color-accent)]">
+                    {copiedCli ? <Check size={12} /> : <Copy size={12} />}
+                    {copiedCli ? "Copied" : "Copy"}
+                  </button>
+                </div>
+                <pre
+                  data-testid="effective-cli-preview"
+                  className="p-2 rounded bg-[var(--color-surface-elevated)] border border-[var(--color-border)] font-mono text-[11px] whitespace-pre-wrap break-all select-all text-[var(--color-text-secondary)]">
+                  {previewCmd}
+                </pre>
+                {hasCustomLoraScales && (
+                  <p className="text-[11px] text-[var(--color-text-muted)]">
+                    Post-boot `POST /lora-adapters` scales:{" "}
+                    {enabledPreviewLoras
+                      .map((a) => `${fileNameFromPath(a.path)}=${a.scale}`)
+                      .join(", ")}
+                  </p>
+                )}
+              </div>
+            );
+          })()}
+        </Accordion>
       </div>
 
       <div className="p-4 border-t border-[var(--color-border)] bg-[var(--color-surface-elevated)] flex flex-col gap-2">
         <PresetSaveStatus message={saveMessage} error={saveError} />
-        <button
-          type="button"
-          onClick={handleSave}
-          disabled={isReadonly || isMutating}
-          className="flex-1 flex items-center justify-center gap-2 bg-[var(--color-accent)] text-white p-2 rounded-lg hover:shadow-md active:scale-95 active:shadow-none transition-all disabled:opacity-50">
-          <Save size={16} /> Save Changes
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleSave}
+            disabled={isReadonly || isMutating || isReloading}
+            className="flex-1 flex items-center justify-center gap-2 bg-[var(--color-accent)] text-white p-2 rounded-lg hover:shadow-md active:scale-95 active:shadow-none transition-all disabled:opacity-50">
+            <Save size={16} /> Save Changes
+          </button>
+          {serverStatus === "running" &&
+            loadedModel &&
+            (loadedConfig?.presetId === localState.id ||
+              (Boolean(config.modelPath) &&
+                modelPathsMatch(loadedModel.primaryPath, config.modelPath))) && (
+              <button
+                type="button"
+                onClick={() => void handleSaveAndReload()}
+                disabled={
+                  isReadonly ||
+                  isMutating ||
+                  isReloading ||
+                  isGenerating ||
+                  isWaitingForToolApproval
+                }
+                title="Save preset changes and reload the active model immediately"
+                className="shrink-0 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-[var(--color-accent)] text-[var(--color-accent)] hover:bg-[var(--color-accent)]/10 transition-colors font-medium text-xs disabled:opacity-50">
+                <RefreshCw size={14} className={isReloading ? "animate-spin" : ""} />
+                {isReloading ? "Reloading…" : "Save & Reload"}
+              </button>
+            )}
+        </div>
       </div>
     </div>
   );

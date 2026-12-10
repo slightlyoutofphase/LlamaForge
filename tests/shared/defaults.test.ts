@@ -34,20 +34,35 @@ describe("shared defaults", () => {
     expect(seededLoadContextSize(Number.NaN)).toBe(4096);
   });
 
-  it("builds a complete load config matching the load-preset editor", () => {
+  it("builds a complete load config matching llama-server and editor defaults", () => {
     const config = createDefaultLoadConfig("/models/demo.gguf");
     expect(config.modelPath).toBe("/models/demo.gguf");
     expect(config.contextSize).toBe(4096);
-    expect(config.gpuLayers).toBe(0);
+    expect(config.gpuLayers).toBe("auto");
+    expect(config.fit).toBe("on");
+    expect(config.fitTargetMib).toBeUndefined();
+    expect(config.nCpuFfn).toBe(0);
+    expect(config.cpuMoe).toBe(false);
+    expect(config.nCpuMoe).toBe(0);
+    expect(config.moeCacheMib).toBe(0);
+    expect(config.moeCacheCpuShare).toBe(0);
     expect(config.threads).toBe(3);
     expect(config.threadsBatch).toBe(-1);
+    expect(config.mlock).toBe(true);
+    expect(config.noMmap).toBe(false);
     expect(config.flashAttn).toBe("auto");
     expect(config.kvUnified).toBe(true);
     expect(config.contBatching).toBe(true);
+    expect(config.cacheRamMib).toBeUndefined();
+    expect(config.slotCacheEnabled).toBe(false);
     expect(config.imageMaxTokens).toBe(560);
     expect(config.imageMinTokens).toBe(70);
     expect(config.videoFps).toBe(4);
+    expect(config.specType).toBe("off");
+    expect(config.specDraftNMax).toBe(8);
     expect(config.specDraftNMin).toBe(0);
+    expect(config.specDraftPMin).toBe(0.75);
+    expect(config.loraAdapters).toEqual([]);
     expect(config.batchSize).toBe(2048);
     expect(config.microBatchSize).toBe(512);
   });
@@ -59,13 +74,17 @@ describe("shared defaults", () => {
     expect(clampVideoFps(1.5)).toBe(1.5);
   });
 
-  it("builds inference sampling matching the inference-preset editor", () => {
+  it("builds inference sampling matching llama-server and editor defaults", () => {
     const sampling = createDefaultInferenceSampling();
     expect(sampling.temperature).toBe(0.8);
     expect(sampling.topK).toBe(40);
     expect(sampling.topP).toBe(0.95);
     expect(sampling.minP).toBe(0.05);
     expect(sampling.repeatPenalty).toBe(1.1);
+    expect(sampling.topNSigma).toBe(-1.0);
+    expect(sampling.samplers).toBeUndefined();
+    expect(sampling.reasoningBudget).toBe(-1);
+    expect(sampling.reasoningBudgetMessage).toBeUndefined();
     expect(sampling.contextOverflowPolicy).toBe("TruncateMiddle");
     expect(sampling.thinkingEnabled).toBe(true);
     expect(sampling.maxTokens).toBe(-1);

@@ -145,6 +145,11 @@ export function copyLoadPresetSettings(target: LoadPreset, source: LoadPreset): 
   config.modelPath = target.config.modelPath;
   config.mmProjPath = target.config.mmProjPath;
   config.specDraftModelPath = target.config.specDraftModelPath;
+  if (target.config.loraAdapters !== undefined) {
+    config.loraAdapters = structuredClone(target.config.loraAdapters);
+  } else {
+    delete config.loraAdapters;
+  }
   if (target.config.presetId !== undefined) {
     config.presetId = target.config.presetId;
   } else {

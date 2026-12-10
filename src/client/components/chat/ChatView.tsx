@@ -5,11 +5,13 @@
  */
 
 import { resolveInferencePreset } from "@shared/inferencePresetResolve.js";
+import { resolveEnabledLoraAdapters } from "@shared/llamaArgs.js";
+import { INFERENCE_PRESET_BOUNDS, LOAD_PRESET_BOUNDS } from "@shared/presetBounds.js";
 import { modelOptionLabel, presetMenuLabels } from "@shared/presetNames.js";
 import { inferencePresetsForModel } from "@shared/presetScope.js";
-import { chatTemplateSupportsToolCalling } from "@shared/templateCapabilities.js";
+import { chatTemplateSupportsToolCalling, modelPathsMatch } from "@shared/templateCapabilities.js";
 import { parseToolCallsJson } from "@shared/toolCalls.js";
-import type { ChatMessage } from "@shared/types.js";
+import type { ChatMessage, RuntimeLoraAdapter } from "@shared/types.js";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import {
@@ -18,26 +20,33 @@ import {
   ChevronUp,
   Cpu,
   FileText,
+  Layers,
   MessageSquare,
   RefreshCw,
   Settings2,
+  SlidersHorizontal,
   Terminal,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { prefillAssistantMessage, switchMessageSwipe } from "../../api";
 import { request, responseErrorMessage } from "../../http";
 import { logError } from "../../logger";
 import {
+  useActiveLoraAdapters,
   useBranchChat,
   useContinueChat,
   useInferencePresets,
   useRegenerateChat,
   useSettings,
   useSystemPresets,
+  useUpdateActiveLoraAdapters,
   useUpdateChat,
+  useUpdateInferencePreset,
   useUpdateMessage,
 } from "../../queries";
 import { acceptInboundGeneration, useAppStore } from "../../store";
 import { useUiStore } from "../../uiStore";
+import { NumberDraftInput } from "../DraftInputs";
 import { InputBar } from "./InputBar";
 import { MessageBubble } from "./MessageBubble";
 
@@ -312,17 +321,70 @@ export function ChatView() {
   const pinnedScrollChatIdRef = useRef<string | null>(null);
   const loadingOlderLockRef = useRef(false);
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+  const [isSwitchingSwipe, setIsSwitchingSwipe] = useState(false);
   const [isAutoScroll, setIsAutoScroll] = useState(true);
   const [showInfSwitch, setShowInfSwitch] = useState(false);
   const [showSysSwitch, setShowSysSwitch] = useState(false);
+  const [showLoraPopover, setShowLoraPopover] = useState(false);
+  const [showQuickTune, setShowQuickTune] = useState(false);
+  const [quickTuneDraft, setQuickTuneDraft] = useState<{
+    temperature: number;
+    minP: number;
+    topNSigma: number;
+    thinkingEnabled: boolean;
+    reasoningBudget: number;
+  }>({
+    temperature: 0.8,
+    minP: 0.05,
+    topNSigma: -1,
+    thinkingEnabled: true,
+    reasoningBudget: -1,
+  });
+  const [quickTuneStatus, setQuickTuneStatus] = useState<string | null>(null);
+  const [quickTuneError, setQuickTuneError] = useState<string | null>(null);
+  const [loraDraftScales, setLoraDraftScales] = useState<Record<number, number>>({});
+  const [loraSaveStatus, setLoraSaveStatus] = useState<string | null>(null);
+  const [loraSaveError, setLoraSaveError] = useState<string | null>(null);
   const headerMenuRef = useRef<HTMLDivElement>(null);
   const pendingPrompt = useMemo(() => getPendingPromptMessage(messages), [messages]);
+  const configuredLoras = useMemo(
+    () => (loadedConfig ? resolveEnabledLoraAdapters(loadedConfig) : []),
+    [loadedConfig],
+  );
+  const hasRunningLoras = serverStatus === "running" && configuredLoras.length > 0;
+  const { data: runtimeLoras } = useActiveLoraAdapters(hasRunningLoras);
+  const updateActiveLorasMut = useUpdateActiveLoraAdapters();
+  const liveLoraAdapters: RuntimeLoraAdapter[] = useMemo(() => {
+    if (runtimeLoras && runtimeLoras.length > 0) return runtimeLoras;
+    return configuredLoras.map((adapter, id) => ({
+      id,
+      path: adapter.path,
+      scale: adapter.scale,
+    }));
+  }, [configuredLoras, runtimeLoras]);
 
-  // Close preset dropdowns on outside click or Escape key.
   useEffect(() => {
-    if (!showInfSwitch && !showSysSwitch) return;
+    if (!showLoraPopover) return;
+    const nextDrafts: Record<number, number> = {};
+    for (const adapter of liveLoraAdapters) {
+      nextDrafts[adapter.id] = adapter.scale;
+    }
+    setLoraDraftScales(nextDrafts);
+    setLoraSaveStatus(null);
+    setLoraSaveError(null);
+  }, [liveLoraAdapters, showLoraPopover]);
+
+  useEffect(() => {
+    if (!hasRunningLoras && showLoraPopover) {
+      setShowLoraPopover(false);
+    }
+  }, [hasRunningLoras, showLoraPopover]);
+
+  // Close preset, quick-tune, and live-LoRA dropdowns on outside click or Escape key.
+  useEffect(() => {
+    if (!showInfSwitch && !showSysSwitch && !showLoraPopover && !showQuickTune) return;
     /**
-     * Closes preset menus when the user clicks outside the chat header.
+     * Closes header popovers when the user clicks outside the chat header.
      *
      * @param e - Mouse event raised on the document.
      * @returns No return value.
@@ -331,10 +393,12 @@ export function ChatView() {
       if (headerMenuRef.current && !headerMenuRef.current.contains(e.target as Node)) {
         setShowInfSwitch(false);
         setShowSysSwitch(false);
+        setShowLoraPopover(false);
+        setShowQuickTune(false);
       }
     };
     /**
-     * Closes preset menus when the user presses Escape.
+     * Closes header popovers when the user presses Escape.
      *
      * @param e - Keyboard event raised on the document.
      * @returns No return value.
@@ -343,6 +407,8 @@ export function ChatView() {
       if (e.key === "Escape") {
         setShowInfSwitch(false);
         setShowSysSwitch(false);
+        setShowLoraPopover(false);
+        setShowQuickTune(false);
       }
     };
     document.addEventListener("mousedown", handleClickOutside);
@@ -351,7 +417,7 @@ export function ChatView() {
       document.removeEventListener("mousedown", handleClickOutside);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [showInfSwitch, showSysSwitch]);
+  }, [showInfSwitch, showSysSwitch, showLoraPopover, showQuickTune]);
 
   const { data: infPresets } = useInferencePresets();
   const { data: settings } = useSettings();
@@ -359,6 +425,7 @@ export function ChatView() {
 
   const { mutateAsync: branchChatAsync } = useBranchChat();
   const { mutate: persistChatUpdates } = useUpdateChat();
+  const updateInfPresetMut = useUpdateInferencePreset();
   const { mutateAsync: updateMessageAsync } = useUpdateMessage();
   const { mutateAsync: regenerateChatAsync } = useRegenerateChat();
   const { mutateAsync: continueChatAsync } = useContinueChat();
@@ -408,6 +475,19 @@ export function ChatView() {
   const activeInfLabel = activeInfPreset
     ? (infLabels.get(activeInfPreset.id) ?? activeInfPreset.name)
     : "Standard";
+
+  useEffect(() => {
+    if (!showQuickTune || !activeInfPreset) return;
+    setQuickTuneDraft({
+      temperature: activeInfPreset.temperature ?? 0.8,
+      minP: activeInfPreset.minP ?? 0.05,
+      topNSigma: activeInfPreset.topNSigma ?? -1,
+      thinkingEnabled: activeInfPreset.thinkingEnabled ?? true,
+      reasoningBudget: activeInfPreset.reasoningBudget ?? -1,
+    });
+    setQuickTuneStatus(null);
+    setQuickTuneError(null);
+  }, [activeInfPreset, showQuickTune]);
   const activeSysPreset = useMemo(
     () => sysPresets?.find((p) => p.id === currentChatMetadata?.systemPresetId),
     [currentChatMetadata?.systemPresetId, sysPresets],
@@ -689,6 +769,8 @@ export function ChatView() {
             });
             const res = await request(`/api/chats/${targetChatId}/regenerate`, {
               method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ discardSwipes: true }),
             });
             if (!res.ok) {
               throw new Error(await responseErrorMessage(res, "Regeneration failed"));
@@ -804,17 +886,29 @@ export function ChatView() {
           }
         } else {
           const kept = messagesKeptForInPlaceRegenerate(messages, id);
+          const trailingMessages = messages.slice(kept.length);
+          const canSwipeInPlace =
+            trailingMessages.length === 1 &&
+            trailingMessages[0]?.role === "assistant" &&
+            !trailingMessages[0].toolCallsJson;
           acceptInboundGeneration();
-          useAppStore.setState({
-            messages: kept,
-            totalMessages: totalMessagesAfterDrop(
-              useAppStore.getState().totalMessages,
-              messages.length,
-              kept.length,
-            ),
-            isGenerating: true,
-            generationStats: null,
-          });
+          if (canSwipeInPlace) {
+            useAppStore.setState({
+              isGenerating: true,
+              generationStats: null,
+            });
+          } else {
+            useAppStore.setState({
+              messages: kept,
+              totalMessages: totalMessagesAfterDrop(
+                useAppStore.getState().totalMessages,
+                messages.length,
+                kept.length,
+              ),
+              isGenerating: true,
+              generationStats: null,
+            });
+          }
           await regenerateChatAsync(targetChatId);
         }
       } catch (e: unknown) {
@@ -879,6 +973,111 @@ export function ChatView() {
       }
     },
     [continueChatAsync, navigate, queryClient],
+  );
+
+  const handleDeleteSingle = useCallback(async (id: string) => {
+    const {
+      currentChatId: targetChatId,
+      messages,
+      setError,
+      loadChat,
+      stopGeneration,
+      discardPendingChatFrames,
+    } = useAppStore.getState();
+    if (!targetChatId) {
+      setError("No active chat available for deletion.");
+      return;
+    }
+    if (!id) {
+      setError("Cannot delete an invalid message.");
+      return;
+    }
+    if (!confirm("Delete only this message? Subsequent messages will remain.")) return;
+
+    stopGeneration();
+    discardPendingChatFrames(targetChatId);
+    useAppStore.setState({ isSyncingHistory: true });
+
+    try {
+      const res = await request(`/api/chats/${targetChatId}/messages/${id}?mode=single`, {
+        method: "DELETE",
+      });
+      if (useAppStore.getState().currentChatId !== targetChatId) return;
+      if (res.status === 404) {
+        await loadChat(targetChatId);
+        return;
+      }
+      if (!res.ok) {
+        const errorBody = await res.text().catch(() => "");
+        throw new Error(`Delete failed: ${res.status}${errorBody ? `: ${errorBody}` : ""}`);
+      }
+      const remaining = messages.filter((message) => message.id !== id);
+      useAppStore.setState({
+        messages: remaining,
+        totalMessages: Math.max(remaining.length, useAppStore.getState().totalMessages - 1),
+      });
+      await loadChat(targetChatId);
+    } catch (e: unknown) {
+      if (useAppStore.getState().currentChatId === targetChatId) {
+        await loadChat(targetChatId);
+        setError(e instanceof Error ? e.message : "Failed to delete message.");
+      }
+    } finally {
+      if (useAppStore.getState().currentChatId === targetChatId) {
+        useAppStore.setState({ isSyncingHistory: false });
+      }
+    }
+  }, []);
+
+  const handleSwitchSwipe = useCallback(async (messageId: string, delta: -1 | 1) => {
+    const { currentChatId: targetChatId, setError, refreshContextUsage } = useAppStore.getState();
+    if (!targetChatId) return;
+    setIsSwitchingSwipe(true);
+    try {
+      const updated = await switchMessageSwipe(targetChatId, messageId, { delta });
+      if (useAppStore.getState().currentChatId !== targetChatId) return;
+      useAppStore.setState((state) => ({
+        messages: state.messages.map((msg) => (msg.id === messageId ? updated : msg)),
+      }));
+      void refreshContextUsage(targetChatId);
+    } catch (e: unknown) {
+      logError("Swipe switch failed", e);
+      if (useAppStore.getState().currentChatId === targetChatId) {
+        setError(e instanceof Error ? e.message : "Failed to switch response swipe.");
+      }
+    } finally {
+      setIsSwitchingSwipe(false);
+    }
+  }, []);
+
+  const handlePrefill = useCallback(
+    async (content: string, generate: boolean) => {
+      const { currentChatId: targetChatId, setError, loadChat } = useAppStore.getState();
+      if (!targetChatId) {
+        const error = new Error("No active chat available for assistant prefill.");
+        setError(error.message);
+        throw error;
+      }
+      try {
+        if (generate) {
+          acceptInboundGeneration();
+          useAppStore.setState({ isGenerating: true, generationStats: null });
+        }
+        await prefillAssistantMessage(targetChatId, content, {
+          generate,
+          inferencePresetId: activeInfPresetId,
+        });
+      } catch (e: unknown) {
+        logError("Assistant prefill failed", e);
+        if (useAppStore.getState().currentChatId === targetChatId) {
+          useAppStore.setState({ isGenerating: false });
+          await loadChat(targetChatId);
+          setError(e instanceof Error ? e.message : "Failed to prefill assistant reply.");
+        }
+        throw e;
+      }
+    },
+    [activeInfPresetId],
   );
 
   const handleDelete = useCallback(async (id: string) => {
@@ -1042,13 +1241,13 @@ export function ChatView() {
           </span>
           {loadedModel && (
             <div className="flex shrink-0 gap-1">
-              {loadedModel.metadata?.hasVisionEncoder && (
+              {loadedConfig?.loadMmproj !== false && loadedModel.metadata?.hasVisionEncoder && (
                 <div
                   className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse"
                   title="Vision Capable"
                 />
               )}
-              {loadedModel.metadata?.hasAudioEncoder && (
+              {loadedConfig?.loadMmproj !== false && loadedModel.metadata?.hasAudioEncoder && (
                 <div
                   className="w-1.5 h-1.5 rounded-full bg-purple-500 animate-pulse"
                   title="Audio Capable"
@@ -1072,6 +1271,8 @@ export function ChatView() {
           onClick={() => {
             setShowInfSwitch((open) => !open);
             setShowSysSwitch(false);
+            setShowLoraPopover(false);
+            setShowQuickTune(false);
           }}>
           <Settings2 size={14} className="shrink-0" />
           <span className="min-w-0 flex-1 whitespace-normal break-words leading-snug">
@@ -1087,6 +1288,8 @@ export function ChatView() {
           onClick={() => {
             setShowSysSwitch((open) => !open);
             setShowInfSwitch(false);
+            setShowLoraPopover(false);
+            setShowQuickTune(false);
           }}>
           <FileText size={14} className="shrink-0" />
           <span className="min-w-0 flex-1 whitespace-normal break-words leading-snug">
@@ -1094,6 +1297,44 @@ export function ChatView() {
           </span>
           <ChevronDown size={14} className="shrink-0 opacity-50" />
         </button>
+
+        {activeInfPreset && (
+          <button
+            type="button"
+            aria-label="Quick tune sampling"
+            className="flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-bg)] px-3 py-1 text-left text-xs font-semibold text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-surface-elevated)] data-[active=true]:border-[var(--color-accent)] data-[active=true]:text-[var(--color-accent)]"
+            data-active={showQuickTune}
+            title="Quick-adjust Temperature, Min-P, Top-N-Sigma, and Thinking on the active preset"
+            onClick={() => {
+              setShowQuickTune((open) => !open);
+              setShowInfSwitch(false);
+              setShowSysSwitch(false);
+              setShowLoraPopover(false);
+            }}>
+            <SlidersHorizontal size={13} className="shrink-0" />
+            <span className="font-mono">T {(activeInfPreset.temperature ?? 0.8).toFixed(2)}</span>
+            <ChevronDown size={14} className="shrink-0 opacity-50" />
+          </button>
+        )}
+
+        {hasRunningLoras && (
+          <button
+            type="button"
+            aria-label="Live LoRA Scales"
+            className="flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-bg)] px-3 py-1 text-left text-xs font-semibold text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-surface-elevated)] data-[active=true]:border-[var(--color-accent)] data-[active=true]:text-[var(--color-accent)]"
+            data-active={showLoraPopover}
+            title="Adjust loaded LoRA adapter scales live without reloading"
+            onClick={() => {
+              setShowLoraPopover((open) => !open);
+              setShowInfSwitch(false);
+              setShowSysSwitch(false);
+              setShowQuickTune(false);
+            }}>
+            <Layers size={14} className="shrink-0" />
+            <span>LoRA ({liveLoraAdapters.length})</span>
+            <ChevronDown size={14} className="shrink-0 opacity-50" />
+          </button>
+        )}
 
         {showInfSwitch && (
           <div
@@ -1164,6 +1405,300 @@ export function ChatView() {
                 </button>
               </div>
             ))}
+          </div>
+        )}
+
+        {showQuickTune && activeInfPreset && (
+          <div
+            data-testid="quick-tune-menu"
+            className="absolute right-4 top-full z-50 mt-1 w-80 max-w-[calc(100%-2rem)] rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-3 shadow-xl space-y-3 text-xs">
+            <div className="flex items-center justify-between border-b border-[var(--color-border)] pb-1.5 gap-2">
+              <span
+                className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-text-muted)] truncate"
+                title={activeInfLabel}>
+                Quick Tune · {activeInfLabel}
+              </span>
+              {quickTuneStatus && (
+                <span className="text-[11px] text-[var(--color-success)] font-medium shrink-0">
+                  {quickTuneStatus}
+                </span>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="quickTuneTemp" className="font-medium flex justify-between">
+                <span>Temperature</span>
+                <span className="font-mono text-[var(--color-text-muted)]">
+                  {quickTuneDraft.temperature.toFixed(2)}
+                </span>
+              </label>
+              <input
+                id="quickTuneTemp"
+                type="range"
+                min="0"
+                max="2"
+                step="0.05"
+                value={quickTuneDraft.temperature}
+                onChange={(e) => {
+                  setQuickTuneStatus(null);
+                  setQuickTuneError(null);
+                  setQuickTuneDraft((prev) => ({
+                    ...prev,
+                    temperature: parseFloat(e.target.value),
+                  }));
+                }}
+                disabled={updateInfPresetMut.isPending}
+                className="w-full"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="quickTuneMinP" className="font-medium flex justify-between">
+                <span>Min-P</span>
+                <span className="font-mono text-[var(--color-text-muted)]">
+                  {quickTuneDraft.minP.toFixed(2)}
+                </span>
+              </label>
+              <input
+                id="quickTuneMinP"
+                type="range"
+                min="0"
+                max="1"
+                step="0.01"
+                value={quickTuneDraft.minP}
+                onChange={(e) => {
+                  setQuickTuneStatus(null);
+                  setQuickTuneError(null);
+                  setQuickTuneDraft((prev) => ({
+                    ...prev,
+                    minP: parseFloat(e.target.value),
+                  }));
+                }}
+                disabled={updateInfPresetMut.isPending}
+                className="w-full"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-1">
+                <label htmlFor="quickTuneTopNSigma" className="block font-medium">
+                  Top-N-Sigma (-1=off)
+                </label>
+                <NumberDraftInput
+                  id="quickTuneTopNSigma"
+                  min={INFERENCE_PRESET_BOUNDS.topNSigma.min}
+                  max={INFERENCE_PRESET_BOUNDS.topNSigma.max}
+                  value={quickTuneDraft.topNSigma}
+                  onCommit={(val) => {
+                    setQuickTuneStatus(null);
+                    setQuickTuneError(null);
+                    setQuickTuneDraft((prev) => ({ ...prev, topNSigma: val ?? -1 }));
+                  }}
+                  disabled={updateInfPresetMut.isPending}
+                  className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded px-2 py-1 font-mono text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="quickTuneBudget" className="block font-medium">
+                  Think Budget (-1=∞)
+                </label>
+                <NumberDraftInput
+                  id="quickTuneBudget"
+                  integer
+                  min={INFERENCE_PRESET_BOUNDS.reasoningBudget.min}
+                  max={INFERENCE_PRESET_BOUNDS.reasoningBudget.max}
+                  value={quickTuneDraft.reasoningBudget}
+                  onCommit={(val) => {
+                    setQuickTuneStatus(null);
+                    setQuickTuneError(null);
+                    setQuickTuneDraft((prev) => ({ ...prev, reasoningBudget: val ?? -1 }));
+                  }}
+                  disabled={updateInfPresetMut.isPending || !quickTuneDraft.thinkingEnabled}
+                  className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded px-2 py-1 font-mono text-xs disabled:opacity-40"
+                />
+              </div>
+            </div>
+
+            <label className="flex items-center justify-between pt-1 cursor-pointer">
+              <span className="font-medium">Thinking / CoT (`enable_thinking`)</span>
+              <input
+                id="quickTuneThinking"
+                type="checkbox"
+                checked={quickTuneDraft.thinkingEnabled}
+                onChange={(e) => {
+                  setQuickTuneStatus(null);
+                  setQuickTuneError(null);
+                  setQuickTuneDraft((prev) => ({ ...prev, thinkingEnabled: e.target.checked }));
+                }}
+                disabled={updateInfPresetMut.isPending}
+                className="accent-[var(--color-accent)]"
+              />
+            </label>
+
+            {quickTuneError && <p className="text-[11px] text-red-400">{quickTuneError}</p>}
+
+            <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[var(--color-border)]">
+              <button
+                type="button"
+                onClick={() => {
+                  setRightPanelView("inferencePreset", activeInfPreset.id);
+                  setShowQuickTune(false);
+                }}
+                className="text-[11px] text-[var(--color-text-muted)] hover:text-[var(--color-accent)]">
+                Full Editor
+              </button>
+              <button
+                type="button"
+                disabled={updateInfPresetMut.isPending}
+                onClick={async () => {
+                  setQuickTuneError(null);
+                  setQuickTuneStatus(null);
+                  try {
+                    await updateInfPresetMut.mutateAsync({
+                      id: activeInfPreset.id,
+                      updates: {
+                        temperature: quickTuneDraft.temperature,
+                        minP: quickTuneDraft.minP,
+                        topNSigma: quickTuneDraft.topNSigma,
+                        thinkingEnabled: quickTuneDraft.thinkingEnabled,
+                        reasoningBudget: quickTuneDraft.reasoningBudget,
+                      },
+                    });
+                    setQuickTuneStatus("Saved.");
+                  } catch (err: unknown) {
+                    setQuickTuneError(
+                      err instanceof Error ? err.message : "Failed to save sampling settings.",
+                    );
+                  }
+                }}
+                className="px-3 py-1 rounded bg-[var(--color-accent)] text-white font-semibold hover:opacity-90 disabled:opacity-50">
+                {updateInfPresetMut.isPending ? "Saving…" : "Apply"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {showLoraPopover && hasRunningLoras && (
+          <div
+            data-testid="live-lora-menu"
+            className="absolute right-4 top-full z-50 mt-1 w-96 max-w-[calc(100%-2rem)] rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-3 shadow-xl space-y-3 text-xs">
+            <div className="flex items-center justify-between border-b border-[var(--color-border)] pb-1.5">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-text-muted)]">
+                Live LoRA Scales (No Reload)
+              </span>
+              {loraSaveStatus && (
+                <span className="text-[11px] text-[var(--color-success)] font-medium">
+                  {loraSaveStatus}
+                </span>
+              )}
+            </div>
+            <div className="space-y-2.5 max-h-72 overflow-y-auto">
+              {liveLoraAdapters.map((adapter) => {
+                const draftScale = loraDraftScales[adapter.id] ?? adapter.scale;
+                const sliderScale = Math.min(2, Math.max(-2, draftScale));
+                const shortName =
+                  adapter.path
+                    .split(/[/\\]/)
+                    .pop()
+                    ?.replace(/\.gguf$/i, "") || adapter.path;
+                const setDraft = (nextScale: number) => {
+                  setLoraSaveStatus(null);
+                  setLoraSaveError(null);
+                  setLoraDraftScales((prev) => ({ ...prev, [adapter.id]: nextScale }));
+                };
+                return (
+                  <div
+                    key={adapter.id}
+                    className="p-2 rounded border border-[var(--color-border)] bg-[var(--color-bg)] space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor={`liveLoraScale-${adapter.id}`}
+                        className="font-medium truncate"
+                        title={adapter.path}>
+                        {shortName}
+                      </label>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setDraft(0)}
+                          className="px-1.5 py-0.5 rounded border border-[var(--color-border)] text-[10px] font-mono hover:border-[var(--color-accent)]"
+                          title="Mute adapter (scale 0)">
+                          0
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDraft(1)}
+                          className="px-1.5 py-0.5 rounded border border-[var(--color-border)] text-[10px] font-mono hover:border-[var(--color-accent)]"
+                          title="Reset adapter scale to 1.0">
+                          1.0
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        aria-label={`Live LoRA scale slider for ${shortName}`}
+                        type="range"
+                        min="-2"
+                        max="2"
+                        step="0.05"
+                        value={sliderScale}
+                        onChange={(e) => setDraft(parseFloat(e.target.value))}
+                        disabled={isGenerating || updateActiveLorasMut.isPending}
+                        className="flex-1"
+                      />
+                      <NumberDraftInput
+                        id={`liveLoraScale-${adapter.id}`}
+                        min={LOAD_PRESET_BOUNDS.loraScale.min}
+                        max={LOAD_PRESET_BOUNDS.loraScale.max}
+                        value={draftScale}
+                        onCommit={(val) => setDraft(val ?? adapter.scale)}
+                        disabled={isGenerating || updateActiveLorasMut.isPending}
+                        className="w-16 bg-[var(--color-surface)] border border-[var(--color-border)] rounded px-1.5 py-0.5 font-mono text-xs text-right"
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            {loraSaveError && <p className="text-[11px] text-red-400">{loraSaveError}</p>}
+            <div className="flex items-center justify-end gap-2 pt-1 border-t border-[var(--color-border)]">
+              <button
+                type="button"
+                disabled={isGenerating || updateActiveLorasMut.isPending}
+                onClick={async () => {
+                  setLoraSaveError(null);
+                  setLoraSaveStatus(null);
+                  const updates = liveLoraAdapters.map((adapter) => ({
+                    id: adapter.id,
+                    scale: loraDraftScales[adapter.id] ?? adapter.scale,
+                  }));
+                  try {
+                    const latest = await updateActiveLorasMut.mutateAsync(updates);
+                    useAppStore.setState((state) => {
+                      if (!state.loadedConfig?.loraAdapters) return state;
+                      return {
+                        loadedConfig: {
+                          ...state.loadedConfig,
+                          loraAdapters: state.loadedConfig.loraAdapters.map((cfg) => {
+                            const match = latest.find((item) =>
+                              modelPathsMatch(item.path, cfg.path),
+                            );
+                            return match ? { ...cfg, scale: match.scale } : cfg;
+                          }),
+                        },
+                      };
+                    });
+                    setLoraSaveStatus("Applied.");
+                  } catch (err: unknown) {
+                    setLoraSaveError(
+                      err instanceof Error ? err.message : "Failed to apply LoRA scales.",
+                    );
+                  }
+                }}
+                className="px-3 py-1 rounded bg-[var(--color-accent)] text-white font-semibold hover:opacity-90 disabled:opacity-50">
+                {updateActiveLorasMut.isPending ? "Applying…" : "Apply Scales"}
+              </button>
+            </div>
           </div>
         )}
       </div>
@@ -1246,7 +1781,10 @@ export function ChatView() {
                     onBranch={handleBranch}
                     onRegenerate={handleRegenerate}
                     onContinue={handleContinue}
+                    onDeleteSingle={handleDeleteSingle}
                     onDelete={handleDelete}
+                    onSwitchSwipe={handleSwitchSwipe}
+                    isSwitchingSwipe={isSwitchingSwipe}
                   />
                 </div>
               );
@@ -1296,6 +1834,7 @@ export function ChatView() {
             key={chatId}
             conversationId={chatId}
             onSend={handleSendMessage}
+            onPrefill={handlePrefill}
             isGenerating={isGenerating || isWaitingForToolApproval}
             isSending={isSending}
             isActive={active}

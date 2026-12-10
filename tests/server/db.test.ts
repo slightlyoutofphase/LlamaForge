@@ -57,8 +57,12 @@ describe("db configuration", () => {
     const parsed = JSON.parse(row?.config_json ?? "{}");
     expect(parsed.config?.flashAttn).toBe("auto");
     expect(parsed.config?.flashAttention).toBeUndefined();
+    expect(parsed.config?.gpuLayers).toBe("auto");
+    expect(parsed.config?.fit).toBe("on");
     expect(parsed.config?.threads).toBe(3);
     expect(parsed.config?.threadsBatch).toBe(-1);
+    expect(parsed.config?.mlock).toBe(true);
+    expect(parsed.config?.slotCacheEnabled).toBe(false);
     expect(parsed.config?.kvUnified).toBe(true);
   });
 
@@ -140,7 +144,7 @@ describe("db configuration", () => {
       ).toBe(2);
       expect(
         migrated.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version,
-      ).toBe(5);
+      ).toBe(6);
       resetDb();
       const reopened = getDb(file);
       expect(
@@ -148,7 +152,7 @@ describe("db configuration", () => {
       ).toBe(2);
       expect(
         reopened.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version,
-      ).toBe(5);
+      ).toBe(6);
     } finally {
       resetDb();
       await fs.rm(file, { force: true });
@@ -232,6 +236,69 @@ describe("db configuration", () => {
         .query<{ parent_id: string | null }, [string]>("SELECT parent_id FROM chats WHERE id = ?")
         .get("child-1");
       expect(row?.parent_id).toBeNull();
+    } finally {
+      resetDb();
+      await fs.rm(file, { force: true });
+      await fs.rm(`${file}-wal`, { force: true });
+      await fs.rm(`${file}-shm`, { force: true });
+      await initDb(":memory:");
+    }
+  });
+
+  it("migrates v5 databases to v6 with swipe columns, FTS5 backfill, and sync triggers", async () => {
+    const file = path.join(os.tmpdir(), `llamaforge-v6-${Date.now()}.db`);
+    const setup = new Database(file);
+    setup.exec(`
+      CREATE TABLE chats (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL DEFAULT 'New Chat',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        parent_id TEXT REFERENCES chats(id) ON DELETE SET NULL,
+        is_branch INTEGER NOT NULL DEFAULT 0,
+        model_path TEXT,
+        system_preset_id TEXT,
+        inference_preset_id TEXT
+      );
+      CREATE TABLE messages (
+        id TEXT PRIMARY KEY,
+        chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('system','user','assistant','tool')),
+        content TEXT NOT NULL,
+        raw_content TEXT NOT NULL,
+        thinking_content TEXT,
+        position INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        tool_call_id TEXT,
+        tool_calls_json TEXT,
+        metrics_json TEXT
+      );
+      INSERT INTO chats (id, name, created_at, updated_at) VALUES ('c1', 'Old Chat', 1, 1);
+      INSERT INTO messages (id, chat_id, role, content, raw_content, position, created_at)
+      VALUES ('m1', 'c1', 'user', 'quantum entanglement notes', 'quantum entanglement notes', 0, 1);
+      PRAGMA user_version = 5;
+    `);
+    setup.close();
+
+    try {
+      resetDb();
+      const db = getDb(file);
+      expect(
+        db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version,
+      ).toBe(6);
+      const cols = db
+        .query<{ name: string }, []>("PRAGMA table_info(messages)")
+        .all()
+        .map((c) => c.name);
+      expect(cols).toContain("swipes_json");
+      expect(cols).toContain("active_swipe_index");
+
+      const ftsHits = db
+        .query<{ chat_id: string }, [string]>(
+          "SELECT chat_id FROM messages_fts WHERE messages_fts MATCH ?",
+        )
+        .all('"entanglement"*');
+      expect(ftsHits.map((r) => r.chat_id)).toEqual(["c1"]);
     } finally {
       resetDb();
       await fs.rm(file, { force: true });

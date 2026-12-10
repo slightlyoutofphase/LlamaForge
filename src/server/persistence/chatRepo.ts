@@ -18,6 +18,7 @@ import type {
   ChatSession,
   GgufDisplayMetadata,
   MessageMetrics,
+  MessageSwipe,
 } from "../../shared/types";
 import { invalidateChatContextUsage } from "../contextUsage";
 import { logError, logWarn } from "../logger";
@@ -25,9 +26,15 @@ import { videoAudioSidecarCopyPlan } from "../videoAudio";
 import { protectChatFromCleanup } from "./cleanup";
 import { getAppDataDir, getDb, resolveAppDataPath } from "./db";
 
-type ChatMessageRow = Omit<ChatMessage, "metrics"> & {
+type ChatMessageRow = Omit<ChatMessage, "metrics" | "swipes" | "activeSwipeIndex"> & {
   metricsJson?: string | null;
+  swipesJson?: string | null;
+  activeSwipeIndex?: number | null;
 };
+
+/** SQL column list used for hydrating persisted message rows across queries. */
+const MESSAGE_SELECT_COLUMNS =
+  "id, chat_id as chatId, role, content, raw_content as rawContent, thinking_content as thinkingContent, position, created_at as createdAt, tool_call_id as toolCallId, tool_calls_json as toolCallsJson, metrics_json as metricsJson, swipes_json as swipesJson, active_swipe_index as activeSwipeIndex";
 
 /**
  * Normalizes persisted tool-call JSON before it is returned to callers or re-saved.
@@ -376,20 +383,82 @@ function parseMessageMetrics(metricsJson: string | null | undefined): MessageMet
 }
 
 /**
+ * Parses and validates persisted assistant swipe alternatives from `swipes_json`.
+ *
+ * @param swipesJson - JSON array stored in `messages.swipes_json`.
+ * @returns Validated array of {@link MessageSwipe} entries, or `undefined` when absent/empty.
+ */
+export function parseMessageSwipes(
+  swipesJson: string | null | undefined,
+): MessageSwipe[] | undefined {
+  if (!swipesJson) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(swipesJson);
+    if (!Array.isArray(parsed) || parsed.length === 0) return undefined;
+    const swipes: MessageSwipe[] = [];
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const rec = entry as Record<string, unknown>;
+      if (typeof rec["content"] !== "string") continue;
+      const rawContent = typeof rec["rawContent"] === "string" ? rec["rawContent"] : rec["content"];
+      const thinkingContent =
+        typeof rec["thinkingContent"] === "string" && rec["thinkingContent"].length > 0
+          ? rec["thinkingContent"]
+          : undefined;
+      const metrics =
+        rec["metrics"] && typeof rec["metrics"] === "object"
+          ? parseMessageMetrics(JSON.stringify(rec["metrics"]))
+          : undefined;
+      const createdAt =
+        typeof rec["createdAt"] === "number" && Number.isFinite(rec["createdAt"])
+          ? rec["createdAt"]
+          : 0;
+      swipes.push({
+        content: rec["content"],
+        rawContent,
+        ...(thinkingContent !== undefined ? { thinkingContent } : {}),
+        ...(metrics ? { metrics } : {}),
+        createdAt,
+      });
+    }
+    return swipes.length > 0 ? swipes : undefined;
+  } catch (err) {
+    logWarn("[chatRepo] Failed to parse message swipes", err);
+    return undefined;
+  }
+}
+
+/**
  * Hydrates a raw message row from SQLite into the public chat message shape.
  *
  * @param row - Raw message row returned from SQLite.
- * @returns Hydrated chat message with parsed metrics and sanitized tool-call JSON.
+ * @returns Hydrated chat message with parsed metrics, swipes, and sanitized tool-call JSON.
  */
 function hydrateChatMessage(row: ChatMessageRow): ChatMessage {
   const metrics = parseMessageMetrics(row.metricsJson);
-  const { metricsJson: _metricsJson, toolCallsJson: _toolCallsJson, ...message } = row;
+  const swipes = parseMessageSwipes(row.swipesJson);
+  const rawActiveIndex =
+    typeof row.activeSwipeIndex === "number" && Number.isInteger(row.activeSwipeIndex)
+      ? row.activeSwipeIndex
+      : 0;
+  const activeSwipeIndex =
+    swipes && swipes.length > 0
+      ? Math.max(0, Math.min(rawActiveIndex, swipes.length - 1))
+      : undefined;
+  const {
+    metricsJson: _metricsJson,
+    toolCallsJson: _toolCallsJson,
+    swipesJson: _swipesJson,
+    activeSwipeIndex: _activeSwipeIndex,
+    ...message
+  } = row;
   const toolCallsJson = normalizeToolCallsJson(row.toolCallsJson, "message hydration");
 
   return {
     ...message,
     ...(toolCallsJson ? { toolCallsJson } : {}),
     ...(metrics ? { metrics } : {}),
+    ...(swipes ? { swipes, activeSwipeIndex } : {}),
   };
 }
 
@@ -509,9 +578,30 @@ function escapeLikePattern(value: string): string {
 }
 
 /**
- * Retrieves a list of chat sessions, optionally filtered by name.
+ * Converts a user search string into a safe SQLite FTS5 `MATCH` expression.
  *
- * @param search - Optional query string to filter chats by name (case-insensitive search).
+ * Each whitespace-separated term is double-quoted with internal quotes escaped
+ * and suffixed with `*` for prefix matching so punctuation, operators (`OR`, `NOT`),
+ * and colons never trigger an FTS5 syntax error.
+ *
+ * @param rawQuery - Trimmed user search text.
+ * @returns FTS5 `MATCH` query string, or `null` when no searchable tokens exist.
+ */
+export function buildFts5MatchQuery(rawQuery: string): string | null {
+  const tokens = rawQuery
+    .trim()
+    .split(/\s+/)
+    .map((token) => token.replace(/^"+|"+$/g, ""))
+    .filter((token) => token.length > 0 && /[\p{L}\p{N}]/u.test(token));
+  if (tokens.length === 0) return null;
+  return tokens.map((token) => `"${token.replaceAll('"', '""')}"*`).join(" ");
+}
+
+/**
+ * Retrieves a list of chat sessions, optionally filtered by chat title or
+ * full-text message contents (via SQLite FTS5 with safe `LIKE` fallback).
+ *
+ * @param search - Optional query string to match against chat names and message bodies.
  * @param limit - Maximum number of chats to return.
  * @param offset - Number of chats to skip before returning results.
  * @returns A promise that resolves to an array of {@link ChatSession} basic metadata.
@@ -522,27 +612,47 @@ export async function getChats(
   offset: number = 0,
 ): Promise<ChatSession[]> {
   const db = getDb();
-  let query =
+  const baseSelect =
     "SELECT id, name, created_at as createdAt, updated_at as updatedAt, parent_id as parentId, is_branch as isBranch, model_path as modelPath, system_preset_id as systemPresetId, inference_preset_id as inferencePresetId FROM chats";
-  const params: (string | number)[] = [];
+  const trimmedSearch = search?.trim() ?? "";
 
-  if (search) {
-    query += " WHERE name LIKE ? ESCAPE '\\'";
-    params.push(`%${escapeLikePattern(search)}%`);
+  if (!trimmedSearch) {
+    const rows = db
+      .query<ChatSession, [number, number]>(
+        `${baseSelect} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+      )
+      .all(limit, offset);
+    return rows.map((r) => ({ ...r, isBranch: Boolean(r.isBranch) }) as ChatSession);
   }
 
-  query += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?";
-  params.push(limit, offset);
+  const likePattern = `%${escapeLikePattern(trimmedSearch)}%`;
+  const ftsQuery = buildFts5MatchQuery(trimmedSearch);
+  const needsSubstringCheck = trimmedSearch.length < 3 || /[^a-zA-Z0-9\s]/.test(trimmedSearch);
 
-  const stmt = db.query<ChatSession, (string | number)[]>(query);
-  const rows = stmt.all(...params);
-  return rows.map(
-    (r) =>
-      ({
-        ...r,
-        isBranch: Boolean(r.isBranch),
-      }) as ChatSession,
-  );
+  if (ftsQuery) {
+    try {
+      const query = needsSubstringCheck
+        ? `${baseSelect} WHERE name LIKE ? ESCAPE '\\' OR id IN (SELECT DISTINCT chat_id FROM messages_fts WHERE messages_fts MATCH ?) OR id IN (SELECT DISTINCT chat_id FROM messages WHERE content LIKE ? ESCAPE '\\') ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+        : `${baseSelect} WHERE name LIKE ? ESCAPE '\\' OR id IN (SELECT DISTINCT chat_id FROM messages_fts WHERE messages_fts MATCH ?) ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`;
+      const params: (string | number)[] = needsSubstringCheck
+        ? [likePattern, ftsQuery, likePattern, limit, offset]
+        : [likePattern, ftsQuery, limit, offset];
+      const rows = db.query<ChatSession, (string | number)[]>(query).all(...params);
+      return rows.map((r) => ({ ...r, isBranch: Boolean(r.isBranch) }) as ChatSession);
+    } catch (err) {
+      logWarn("[chatRepo] FTS5 search failed; falling back to LIKE search", {
+        search: trimmedSearch,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  const fallbackRows = db
+    .query<ChatSession, [string, string, number, number]>(
+      `${baseSelect} WHERE name LIKE ? ESCAPE '\\' OR id IN (SELECT DISTINCT chat_id FROM messages WHERE content LIKE ? ESCAPE '\\') ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+    )
+    .all(likePattern, likePattern, limit, offset);
+  return fallbackRows.map((r) => ({ ...r, isBranch: Boolean(r.isBranch) }) as ChatSession);
 }
 
 /**
@@ -585,7 +695,7 @@ export async function getChat(
 
     if (beforePosition !== undefined) {
       const msgStmt = db.query<ChatMessageRow, [string, number, number]>(
-        "SELECT id, chat_id as chatId, role, content, raw_content as rawContent, thinking_content as thinkingContent, position, created_at as createdAt, tool_call_id as toolCallId, tool_calls_json as toolCallsJson, metrics_json as metricsJson FROM messages WHERE chat_id = ? AND position < ? ORDER BY position DESC LIMIT ?",
+        `SELECT ${MESSAGE_SELECT_COLUMNS} FROM messages WHERE chat_id = ? AND position < ? ORDER BY position DESC LIMIT ?`,
       );
       chat.messages = msgStmt
         .all(id, beforePosition, messageLimit)
@@ -594,13 +704,13 @@ export async function getChat(
     } else {
       const offset = messageOffset ?? 0;
       const msgStmt = db.query<ChatMessageRow, [string, number, number]>(
-        "SELECT id, chat_id as chatId, role, content, raw_content as rawContent, thinking_content as thinkingContent, position, created_at as createdAt, tool_call_id as toolCallId, tool_calls_json as toolCallsJson, metrics_json as metricsJson FROM messages WHERE chat_id = ? ORDER BY position DESC LIMIT ? OFFSET ?",
+        `SELECT ${MESSAGE_SELECT_COLUMNS} FROM messages WHERE chat_id = ? ORDER BY position DESC LIMIT ? OFFSET ?`,
       );
       chat.messages = msgStmt.all(id, messageLimit, offset).reverse().map(hydrateChatMessage);
     }
   } else {
     const msgStmt = db.query<ChatMessageRow, [string]>(
-      "SELECT id, chat_id as chatId, role, content, raw_content as rawContent, thinking_content as thinkingContent, position, created_at as createdAt, tool_call_id as toolCallId, tool_calls_json as toolCallsJson, metrics_json as metricsJson FROM messages WHERE chat_id = ? ORDER BY position ASC",
+      `SELECT ${MESSAGE_SELECT_COLUMNS} FROM messages WHERE chat_id = ? ORDER BY position ASC`,
     );
     chat.messages = msgStmt.all(id).map(hydrateChatMessage);
   }
@@ -711,7 +821,7 @@ export async function getChatForPrompt(id: string): Promise<ChatSession | null> 
   } as ChatSession;
   const messages = db
     .query<ChatMessageRow, [string]>(
-      "SELECT id, chat_id as chatId, role, content, raw_content as rawContent, thinking_content as thinkingContent, position, created_at as createdAt, tool_call_id as toolCallId, tool_calls_json as toolCallsJson, metrics_json as metricsJson FROM messages WHERE chat_id = ? ORDER BY position ASC",
+      `SELECT ${MESSAGE_SELECT_COLUMNS} FROM messages WHERE chat_id = ? ORDER BY position ASC`,
     )
     .all(id)
     .map(hydrateChatMessage);
@@ -832,6 +942,12 @@ export async function deleteChat(id: string): Promise<void> {
   } catch {
     // Non-critical — stats eviction failure shouldn't block chat deletion
   }
+  try {
+    const { deleteSlotCacheForChat } = await import("../slotCache");
+    await deleteSlotCacheForChat(id);
+  } catch {
+    // Non-critical — disk slot cache cleanup failure shouldn't block chat deletion
+  }
 
   for (const row of attachRows) {
     try {
@@ -873,8 +989,8 @@ export async function addMessage(message: ChatMessage): Promise<void> {
     msg.position = position;
     db.prepare(
       `
-    INSERT INTO messages (id, chat_id, role, content, raw_content, thinking_content, position, created_at, tool_call_id, tool_calls_json, metrics_json)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO messages (id, chat_id, role, content, raw_content, thinking_content, position, created_at, tool_call_id, tool_calls_json, metrics_json, swipes_json, active_swipe_index)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `,
     ).run(
       msg.id,
@@ -888,6 +1004,8 @@ export async function addMessage(message: ChatMessage): Promise<void> {
       msg.toolCallId || null,
       normalizeToolCallsJson(msg.toolCallsJson, "message save") || null,
       msg.metrics ? JSON.stringify(msg.metrics) : null,
+      msg.swipes && msg.swipes.length > 0 ? JSON.stringify(msg.swipes) : null,
+      msg.activeSwipeIndex ?? 0,
     );
 
     db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(Date.now(), msg.chatId);
@@ -913,27 +1031,300 @@ export async function updateMessage(
   chatId?: string,
 ): Promise<boolean> {
   const db = getDb();
-  const result = chatId
-    ? db
-        .prepare(
-          "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ? WHERE id = ? AND chat_id = ?",
-        )
-        .run(content, rawContent, thinkingContent || null, id, chatId)
-    : db
-        .prepare(
-          "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ? WHERE id = ?",
-        )
-        .run(content, rawContent, thinkingContent || null, id);
-  if (result.changes === 0) return false;
-  const ownerChatId =
-    chatId ??
-    db.query<{ chat_id: string }, [string]>("SELECT chat_id FROM messages WHERE id = ?").get(id)
-      ?.chat_id;
-  if (ownerChatId) {
-    db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(Date.now(), ownerChatId);
-    invalidateChatContextUsage(ownerChatId);
-  }
+  const updatedOwner = db.transaction((): string | null => {
+    const existing = chatId
+      ? db
+          .query<
+            { chat_id: string; swipes_json: string | null; active_swipe_index: number },
+            [string, string]
+          >(
+            "SELECT chat_id, swipes_json, active_swipe_index FROM messages WHERE id = ? AND chat_id = ?",
+          )
+          .get(id, chatId)
+      : db
+          .query<
+            { chat_id: string; swipes_json: string | null; active_swipe_index: number },
+            [string]
+          >("SELECT chat_id, swipes_json, active_swipe_index FROM messages WHERE id = ?")
+          .get(id);
+    if (!existing) return null;
+
+    let nextSwipesJson = existing.swipes_json;
+    const swipes = parseMessageSwipes(existing.swipes_json);
+    if (swipes && swipes.length > 0) {
+      const idx = Math.max(0, Math.min(existing.active_swipe_index ?? 0, swipes.length - 1));
+      const currentSwipe = swipes[idx];
+      if (currentSwipe) {
+        swipes[idx] = {
+          ...currentSwipe,
+          content,
+          rawContent,
+          ...(thinkingContent ? { thinkingContent } : {}),
+        };
+        if (!thinkingContent) {
+          delete swipes[idx]?.thinkingContent;
+        }
+        nextSwipesJson = JSON.stringify(swipes);
+      }
+    }
+
+    db.prepare(
+      "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ?, swipes_json = ? WHERE id = ?",
+    ).run(content, rawContent, thinkingContent || null, nextSwipesJson, id);
+    db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(Date.now(), existing.chat_id);
+    return existing.chat_id;
+  })();
+
+  if (!updatedOwner) return false;
+  invalidateChatContextUsage(updatedOwner);
   return true;
+}
+
+/**
+ * Prepares an existing assistant message row for an in-place swipe regeneration
+ * by snapshotting the current active variant into `swipes_json`, appending a
+ * fresh empty swipe slot, and making that new slot active.
+ *
+ * @param chatId - Owning chat session identifier.
+ * @param messageId - Assistant message identifier to regenerate in place.
+ * @returns Updated hydrated message plus the previous active index for rollback, or `null` if missing.
+ */
+export function appendAssistantSwipeSlot(
+  chatId: string,
+  messageId: string,
+): { message: ChatMessage; previousSwipeIndex: number } | null {
+  const db = getDb();
+  const result = db.transaction(() => {
+    const row = db
+      .query<ChatMessageRow, [string, string]>(
+        `SELECT ${MESSAGE_SELECT_COLUMNS} FROM messages WHERE id = ? AND chat_id = ?`,
+      )
+      .get(messageId, chatId);
+    if (row?.role !== "assistant") return null;
+
+    const hydrated = hydrateChatMessage(row);
+    const existingSwipes = hydrated.swipes ? [...hydrated.swipes] : [];
+    const previousSwipeIndex =
+      existingSwipes.length > 0
+        ? Math.max(0, Math.min(hydrated.activeSwipeIndex ?? 0, existingSwipes.length - 1))
+        : 0;
+
+    const currentSnapshot: MessageSwipe = {
+      content: hydrated.content,
+      rawContent: hydrated.rawContent,
+      ...(hydrated.thinkingContent ? { thinkingContent: hydrated.thinkingContent } : {}),
+      ...(hydrated.metrics ? { metrics: hydrated.metrics } : {}),
+      createdAt: existingSwipes[previousSwipeIndex]?.createdAt ?? hydrated.createdAt,
+    };
+
+    if (existingSwipes.length === 0) {
+      existingSwipes.push(currentSnapshot);
+    } else {
+      existingSwipes[previousSwipeIndex] = currentSnapshot;
+    }
+
+    const newSwipe: MessageSwipe = {
+      content: "",
+      rawContent: "",
+      createdAt: Date.now(),
+    };
+    existingSwipes.push(newSwipe);
+    const nextIndex = existingSwipes.length - 1;
+
+    db.prepare(
+      "UPDATE messages SET content = '', raw_content = '', thinking_content = NULL, metrics_json = NULL, swipes_json = ?, active_swipe_index = ? WHERE id = ?",
+    ).run(JSON.stringify(existingSwipes), nextIndex, messageId);
+    db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(Date.now(), chatId);
+
+    const updated: ChatMessage = {
+      ...hydrated,
+      content: "",
+      rawContent: "",
+      thinkingContent: undefined,
+      metrics: undefined,
+      swipes: existingSwipes,
+      activeSwipeIndex: nextIndex,
+      attachments: [],
+    };
+    return { message: updated, previousSwipeIndex };
+  })();
+
+  if (result) {
+    invalidateChatContextUsage(chatId);
+  }
+  return result;
+}
+
+/**
+ * Synchronizes the currently active swipe entry in `messages.swipes_json` when
+ * a message row has stored swipes.
+ *
+ * @param messageId - Assistant message identifier.
+ * @param payload - Updated active text, thinking content, and optional metrics.
+ * @returns Updated `{ swipes, activeSwipeIndex }` when the message uses swipes, or `null`.
+ */
+export function syncMessageActiveSwipe(
+  messageId: string,
+  payload: {
+    content: string;
+    rawContent: string;
+    thinkingContent?: string | undefined;
+    metrics?: MessageMetrics | undefined;
+  },
+): { swipes: MessageSwipe[]; activeSwipeIndex: number } | null {
+  const db = getDb();
+  const row = db
+    .query<{ swipes_json: string | null; active_swipe_index: number }, [string]>(
+      "SELECT swipes_json, active_swipe_index FROM messages WHERE id = ?",
+    )
+    .get(messageId);
+  if (!row?.swipes_json) return null;
+
+  const swipes = parseMessageSwipes(row.swipes_json);
+  if (!swipes || swipes.length === 0) return null;
+  const idx = Math.max(0, Math.min(row.active_swipe_index ?? 0, swipes.length - 1));
+  const prev = swipes[idx];
+  swipes[idx] = {
+    content: payload.content,
+    rawContent: payload.rawContent,
+    ...(payload.thinkingContent ? { thinkingContent: payload.thinkingContent } : {}),
+    ...(payload.metrics
+      ? { metrics: payload.metrics }
+      : prev?.metrics
+        ? { metrics: prev.metrics }
+        : {}),
+    createdAt: prev?.createdAt ?? Date.now(),
+  };
+
+  db.prepare("UPDATE messages SET swipes_json = ? WHERE id = ?").run(
+    JSON.stringify(swipes),
+    messageId,
+  );
+  return { swipes, activeSwipeIndex: idx };
+}
+
+/**
+ * Rolls back a newly appended empty swipe slot when regeneration fails or is
+ * cancelled before producing any output, restoring the user's previous swipe.
+ *
+ * @param messageId - Assistant message identifier.
+ * @param previousSwipeIndex - Swipe index that was active before regeneration started.
+ * @returns The restored {@link ChatMessage}, or `null` if no rollback applied.
+ */
+export function rollbackAssistantSwipeSlot(
+  messageId: string,
+  previousSwipeIndex: number,
+): ChatMessage | null {
+  const db = getDb();
+  const restored = db.transaction(() => {
+    const row = db
+      .query<ChatMessageRow, [string]>(
+        `SELECT ${MESSAGE_SELECT_COLUMNS} FROM messages WHERE id = ?`,
+      )
+      .get(messageId);
+    if (!row) return null;
+    const swipes = parseMessageSwipes(row.swipesJson);
+    if (!swipes || swipes.length <= 1) return null;
+
+    const trimmed = swipes.slice(0, -1);
+    const restoreIdx = Math.max(0, Math.min(previousSwipeIndex, trimmed.length - 1));
+    const target = trimmed[restoreIdx];
+    if (!target) return null;
+
+    const nextSwipesJson = trimmed.length > 1 ? JSON.stringify(trimmed) : null;
+    const nextActiveIndex = trimmed.length > 1 ? restoreIdx : 0;
+
+    db.prepare(
+      "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ?, metrics_json = ?, swipes_json = ?, active_swipe_index = ? WHERE id = ?",
+    ).run(
+      target.content,
+      target.rawContent,
+      target.thinkingContent || null,
+      target.metrics ? JSON.stringify(target.metrics) : null,
+      nextSwipesJson,
+      nextActiveIndex,
+      messageId,
+    );
+    db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(Date.now(), row.chatId);
+
+    const updatedRow = db
+      .query<ChatMessageRow, [string]>(
+        `SELECT ${MESSAGE_SELECT_COLUMNS} FROM messages WHERE id = ?`,
+      )
+      .get(messageId);
+    return updatedRow ? { ...hydrateChatMessage(updatedRow), attachments: [] } : null;
+  })();
+
+  if (restored) {
+    invalidateChatContextUsage(restored.chatId);
+  }
+  return restored;
+}
+
+/**
+ * Switches an assistant message's active swipe to a new index or relative offset.
+ *
+ * @param chatId - Owning chat session identifier.
+ * @param messageId - Assistant message identifier.
+ * @param target - Explicit zero-based `index` or relative `delta` (`-1` / `+1`).
+ * @returns Updated {@link ChatMessage}, `"not_found"`, or `"out_of_range"`.
+ */
+export function switchMessageSwipe(
+  chatId: string,
+  messageId: string,
+  target: { index?: number; delta?: number },
+): ChatMessage | "not_found" | "out_of_range" {
+  const db = getDb();
+  const outcome = db.transaction((): ChatMessage | "not_found" | "out_of_range" => {
+    const row = db
+      .query<ChatMessageRow, [string, string]>(
+        `SELECT ${MESSAGE_SELECT_COLUMNS} FROM messages WHERE id = ? AND chat_id = ?`,
+      )
+      .get(messageId, chatId);
+    if (!row) return "not_found";
+
+    const swipes = parseMessageSwipes(row.swipesJson);
+    if (!swipes || swipes.length === 0) return "out_of_range";
+
+    const currentIdx = Math.max(0, Math.min(row.activeSwipeIndex ?? 0, swipes.length - 1));
+    const nextIdx =
+      target.index !== undefined
+        ? Math.trunc(target.index)
+        : target.delta !== undefined
+          ? currentIdx + Math.trunc(target.delta)
+          : currentIdx;
+
+    if (nextIdx < 0 || nextIdx >= swipes.length) {
+      return "out_of_range";
+    }
+
+    const chosen = swipes[nextIdx];
+    if (!chosen) return "out_of_range";
+
+    db.prepare(
+      "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ?, metrics_json = ?, active_swipe_index = ? WHERE id = ?",
+    ).run(
+      chosen.content,
+      chosen.rawContent,
+      chosen.thinkingContent || null,
+      chosen.metrics ? JSON.stringify(chosen.metrics) : null,
+      nextIdx,
+      messageId,
+    );
+    db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(Date.now(), chatId);
+
+    const updatedRow = db
+      .query<ChatMessageRow, [string]>(
+        `SELECT ${MESSAGE_SELECT_COLUMNS} FROM messages WHERE id = ?`,
+      )
+      .get(messageId);
+    return updatedRow ? { ...hydrateChatMessage(updatedRow), attachments: [] } : "not_found";
+  })();
+
+  if (typeof outcome !== "string") {
+    invalidateChatContextUsage(chatId);
+  }
+  return outcome;
 }
 
 /**
@@ -1055,6 +1446,47 @@ export async function deleteMessageAndSubsequent(
       .rm(resolveAppDataPath("attachments", chatId, msgId), { recursive: true, force: true })
       .catch(() => {});
   }
+  return true;
+}
+
+/**
+ * Deletes only a single message in a chat while preserving all surrounding and
+ * subsequent messages. Cleans up attachment files and sidecars for that message.
+ *
+ * @param chatId - UUID of the chat session.
+ * @param messageId - UUID of the message to delete.
+ * @returns `true` when the message existed and was deleted.
+ */
+export async function deleteSingleMessage(chatId: string, messageId: string): Promise<boolean> {
+  const db = getDb();
+  const attachRows = db.transaction(() => {
+    const existing = db
+      .query<{ id: string }, [string, string]>(
+        "SELECT id FROM messages WHERE id = ? AND chat_id = ?",
+      )
+      .get(messageId, chatId);
+    if (!existing) return null;
+
+    const attachments = db
+      .query<{ file_path: string }, [string]>(
+        "SELECT file_path FROM attachments WHERE message_id = ?",
+      )
+      .all(messageId);
+
+    db.prepare("DELETE FROM messages WHERE id = ? AND chat_id = ?").run(messageId, chatId);
+    db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(Date.now(), chatId);
+    return attachments;
+  })();
+
+  if (!attachRows) return false;
+  invalidateChatContextUsage(chatId);
+
+  for (const attach of attachRows) {
+    await deleteAttachmentAndSidecars(attach.file_path);
+  }
+  await fs
+    .rm(resolveAppDataPath("attachments", chatId, messageId), { recursive: true, force: true })
+    .catch(() => {});
   return true;
 }
 
@@ -1186,8 +1618,8 @@ export async function createBranch(chatId: string, messageId: string): Promise<s
   );
 
   const insertMsg = db.prepare(
-    `INSERT INTO messages (id, chat_id, role, content, raw_content, thinking_content, position, created_at, tool_call_id, tool_calls_json, metrics_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO messages (id, chat_id, role, content, raw_content, thinking_content, position, created_at, tool_call_id, tool_calls_json, metrics_json, swipes_json, active_swipe_index)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
 
   const insertAttachment = db.prepare(
@@ -1223,6 +1655,8 @@ export async function createBranch(chatId: string, messageId: string): Promise<s
         msg.toolCallId || null,
         normalizeToolCallsJson(msg.toolCallsJson, "branch copy") || null,
         msg.metrics ? JSON.stringify(msg.metrics) : null,
+        msg.swipes && msg.swipes.length > 0 ? JSON.stringify(msg.swipes) : null,
+        msg.activeSwipeIndex ?? 0,
       );
 
       // We read attachments from the existing array in `getChat` since it's already there!
@@ -1529,8 +1963,8 @@ export async function importChat(jsonContent: string): Promise<string> {
     "INSERT INTO chats (id, name, created_at, updated_at, model_path, system_preset_id, inference_preset_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
   );
   const insertMsg = db.prepare(
-    `INSERT INTO messages (id, chat_id, role, content, raw_content, thinking_content, position, created_at, tool_call_id, tool_calls_json, metrics_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO messages (id, chat_id, role, content, raw_content, thinking_content, position, created_at, tool_call_id, tool_calls_json, metrics_json, swipes_json, active_swipe_index)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const insertAttachment = db.prepare(
     "INSERT INTO attachments (id, message_id, mime_type, file_path, file_name, vir_budget, created_at, text_truncated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1548,6 +1982,8 @@ export async function importChat(jsonContent: string): Promise<string> {
     toolCallId: string | null;
     toolCallsJson: string | null;
     metricsJson: string | null;
+    swipesJson: string | null;
+    activeSwipeIndex: number;
   }[] = [];
   const fileWrites: {
     filePath: string;
@@ -1566,6 +2002,15 @@ export async function importChat(jsonContent: string): Promise<string> {
       const msg = parsed.messages[i];
       if (!msg) continue;
       const newMsgId = Bun.randomUUIDv7();
+      const validSwipes = Array.isArray(msg.swipes)
+        ? parseMessageSwipes(JSON.stringify(msg.swipes))
+        : undefined;
+      const validActiveIndex =
+        validSwipes &&
+        typeof msg.activeSwipeIndex === "number" &&
+        Number.isInteger(msg.activeSwipeIndex)
+          ? Math.max(0, Math.min(msg.activeSwipeIndex, validSwipes.length - 1))
+          : 0;
       preparedMessages.push({
         newMsgId,
         role: msg.role,
@@ -1577,6 +2022,8 @@ export async function importChat(jsonContent: string): Promise<string> {
         toolCallId: msg.toolCallId || null,
         toolCallsJson: normalizeToolCallsJson(msg.toolCallsJson, "chat import") || null,
         metricsJson: msg.metrics ? JSON.stringify(msg.metrics) : null,
+        swipesJson: validSwipes ? JSON.stringify(validSwipes) : null,
+        activeSwipeIndex: validActiveIndex,
       });
 
       if (Array.isArray(msg.attachments)) {
@@ -1651,6 +2098,8 @@ export async function importChat(jsonContent: string): Promise<string> {
         msg.toolCallId,
         msg.toolCallsJson,
         msg.metricsJson,
+        msg.swipesJson,
+        msg.activeSwipeIndex,
       );
     }
   });

@@ -29,7 +29,7 @@ mock.module("react-dropzone", () => ({
   },
 }));
 
-import { InputBar } from "../../src/client/components/chat/InputBar";
+import { clearAllComposerDrafts, InputBar } from "../../src/client/components/chat/InputBar";
 import { useAppStore } from "../../src/client/store";
 
 /** {@link InputBar} send callback used by these tests. */
@@ -38,6 +38,7 @@ type SendHandler = (content: string, files: File[]) => void | Promise<void>;
 describe("InputBar Component", () => {
   beforeEach(() => {
     mock.restore();
+    clearAllComposerDrafts();
     lastOnDrop = undefined;
     lastOnDropRejected = undefined;
   });
@@ -406,5 +407,119 @@ describe("InputBar Component", () => {
     });
     const removeBtn = screen.getByRole("button", { name: "Remove attachment readme.txt" });
     expect(removeBtn.className).toContain("focus:opacity-100");
+  });
+
+  it("preserves unsent text drafts per conversation and clears a draft after sending", async () => {
+    const onSend = mock();
+    const view = render(
+      <InputBar
+        conversationId="chat-1"
+        onSend={onSend}
+        isGenerating={false}
+        isActive={true}
+        onStop={mock()}
+      />,
+    );
+
+    const textarea = () =>
+      screen.getByPlaceholderText("Type your message...") as HTMLTextAreaElement;
+
+    fireEvent.change(textarea(), { target: { value: "Half-written RP prompt" } });
+    expect(textarea().value).toBe("Half-written RP prompt");
+
+    // Switching to chat-2 starts clean without leaking chat-1's draft.
+    view.rerender(
+      <InputBar
+        conversationId="chat-2"
+        onSend={onSend}
+        isGenerating={false}
+        isActive={true}
+        onStop={mock()}
+      />,
+    );
+    expect(textarea().value).toBe("");
+    fireEvent.change(textarea(), { target: { value: "Notes for chat 2" } });
+
+    // Switching back to chat-1 restores its saved draft.
+    view.rerender(
+      <InputBar
+        conversationId="chat-1"
+        onSend={onSend}
+        isGenerating={false}
+        isActive={true}
+        onStop={mock()}
+      />,
+    );
+    expect(textarea().value).toBe("Half-written RP prompt");
+
+    // Sending clears chat-1's saved draft while keeping chat-2 intact.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    });
+    expect(onSend).toHaveBeenCalledWith("Half-written RP prompt", []);
+    expect(textarea().value).toBe("");
+
+    view.rerender(
+      <InputBar
+        conversationId="chat-2"
+        onSend={onSend}
+        isGenerating={false}
+        isActive={true}
+        onStop={mock()}
+      />,
+    );
+    expect(textarea().value).toBe("Notes for chat 2");
+
+    view.rerender(
+      <InputBar
+        conversationId="chat-1"
+        onSend={onSend}
+        isGenerating={false}
+        isActive={true}
+        onStop={mock()}
+      />,
+    );
+    expect(textarea().value).toBe("");
+  });
+
+  it("supports assistant prefill mode with continue-generating toggle", async () => {
+    const onSend = mock();
+    const onPrefill = mock();
+
+    render(
+      <InputBar
+        conversationId="chat-prefill"
+        onSend={onSend}
+        onPrefill={onPrefill}
+        isGenerating={false}
+        isActive={true}
+        onStop={mock()}
+      />,
+    );
+
+    const toggleBtn = screen.getByRole("button", { name: "Prefill assistant reply" });
+    fireEvent.click(toggleBtn);
+    expect(screen.getByTestId("prefill-banner")).toBeTruthy();
+
+    const textarea = screen.getByPlaceholderText(/Start the assistant's response/i);
+    fireEvent.change(textarea, { target: { value: "Sure, let's break it down:" } });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    });
+    expect(onPrefill).toHaveBeenCalledWith("Sure, let's break it down:", true);
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("prefill-banner")).toBeNull();
+
+    // Unchecking Continue generating inserts the assistant turn without generating.
+    fireEvent.click(screen.getByRole("button", { name: "Prefill assistant reply" }));
+    fireEvent.click(screen.getByLabelText("Continue generating"));
+    fireEvent.change(screen.getByPlaceholderText(/Start the assistant's response/i), {
+      target: { value: "Silent seed" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    });
+    expect(onPrefill).toHaveBeenCalledWith("Silent seed", false);
   });
 });

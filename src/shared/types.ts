@@ -51,6 +51,59 @@ export const SPECULATIVE_DECODE_TYPES: readonly SpeculativeDecodeType[] = [
 ];
 
 /**
+ * GPU layer offload target for llama-server `--n-gpu-layers`.
+ * - `"auto"`: delegates layer and MoE placement to llama-server's `--fit` solver.
+ * - `"all"` or `-1`: offloads every layer to GPU.
+ * - Non-negative integer (`0..10000`): offloads that exact number of layers.
+ */
+export type GpuLayersValue = number | "auto" | "all";
+
+/**
+ * Automatic device-memory fitting mode passed as llama-server `--fit`.
+ */
+export type MemoryFitMode = "on" | "off";
+
+/**
+ * One LoRA adapter entry attached to a model load preset.
+ */
+export interface LoraAdapterConfig {
+  /** Absolute local filesystem path to the `.gguf` LoRA adapter file. */
+  path: string;
+  /** Scaling factor applied to the adapter (default `1.0`; `0` loads without applying; negative values invert). */
+  scale: number;
+  /** Whether this adapter is loaded when starting llama-server (defaults to `true`). */
+  enabled?: boolean | undefined;
+}
+
+/**
+ * Local GGUF LoRA adapter discovered by scanning the configured models directory.
+ */
+export interface DiscoveredLoraAdapter {
+  /** Absolute path to the LoRA `.gguf` file. */
+  path: string;
+  /** Display name extracted from GGUF metadata or filename stem. */
+  name: string;
+  /** Target model architecture from `general.architecture` (e.g. `"gemma4"`). */
+  architecture: string;
+  /** File size of the LoRA adapter in bytes. */
+  fileSizeBytes: number;
+  /** Optional base model display name from `general.base_model.0.name`. */
+  baseModelName?: string | undefined;
+}
+
+/**
+ * Runtime LoRA adapter state reported by llama-server's `/lora-adapters` endpoint.
+ */
+export interface RuntimeLoraAdapter {
+  /** Zero-based adapter index assigned by llama-server in load order. */
+  id: number;
+  /** Adapter file path reported by llama-server. */
+  path: string;
+  /** Active scaling factor currently applied by llama-server. */
+  scale: number;
+}
+
+/**
  * Configuration parameters for loading a GGUF model into llama-server.
  * Maps mostly to CLI flags for fine-tuned control over the inference engine.
  */
@@ -59,6 +112,13 @@ export interface ModelLoadConfig {
   modelPath: string;
   /** Optional path to a multimodal projection file (for vision/audio). */
   mmProjPath?: string | undefined;
+  /**
+   * Whether to load a companion multimodal projector (`--mmproj`) when available.
+   * Defaults to `true`; set to `false` to reclaim VRAM for pure text chats.
+   */
+  loadMmproj?: boolean | undefined;
+  /** Optional LoRA adapter GGUF files and scales loaded alongside the base model. */
+  loraAdapters?: LoraAdapterConfig[] | undefined;
   /** Speculative decoding mode. */
   specType?: SpeculativeDecodeType | undefined;
   /** Absolute path to the draft model GGUF file. */
@@ -73,8 +133,22 @@ export interface ModelLoadConfig {
   contextSize: number;
   /** Whether to enable context shifting (KV cache reuse). */
   contextShift: boolean;
-  /** Number of model layers to offload to the GPU. */
-  gpuLayers: number;
+  /** Number of model layers to offload to the GPU (`"auto"`, `"all"`, `-1`, or exact count). */
+  gpuLayers: GpuLayersValue;
+  /** Whether llama-server adjusts unset arguments to fit device memory (`--fit on|off`). */
+  fit?: MemoryFitMode | undefined;
+  /** Target free VRAM margin in MiB per device for `--fit` (`--fit-target N`; unset = llama-server default 1024). */
+  fitTargetMib?: number | undefined;
+  /** Keep dense FFN weights of the first N layers in CPU (`--n-cpu-ffn N`, `0` = disabled; for MoE use `--n-cpu-moe`). */
+  nCpuFfn?: number | undefined;
+  /** Keep all Mixture of Experts (MoE) routed expert weights on the CPU (`--cpu-moe`). */
+  cpuMoe?: boolean | undefined;
+  /** Keep the MoE routed expert weights of the first N layers on the CPU (`--n-cpu-moe N`). */
+  nCpuMoe?: number | undefined;
+  /** GPU cache size in MiB for CPU-offloaded MoE experts (`--moe-cache-mib N`, `0` = disabled). */
+  moeCacheMib?: number | undefined;
+  /** Share (`0..1`) of MoE cache misses computed on CPU instead of uploading to GPU (`--moe-cache-cpu-share F`). */
+  moeCacheCpuShare?: number | undefined;
   /** Number of compute threads. */
   threads: number;
   /** Physical batch size for input processing. */
@@ -109,6 +183,13 @@ export interface ModelLoadConfig {
   noKvOffload: boolean;
   /** Cache reuse. */
   cacheReuse: number;
+  /** Maximum RAM prompt-cache size in MiB (`--cache-ram N`; `-1` = unlimited, `0` = disabled, unset = llama-server default 8192). */
+  cacheRamMib?: number | undefined;
+  /**
+   * Whether to persist slot 0's KV prompt cache to disk across chat switches and reloads (`--slot-save-path`).
+   * Defaults to `false` (disabled, matching llama-server's `--slot-save-path` default).
+   */
+  slotCacheEnabled?: boolean | undefined;
   /** Max number of context checkpoints per slot (ctx-checkpoints). */
   contextCheckpoints?: number;
   /** ID of the main GPU to use. */
@@ -182,6 +263,10 @@ export interface GgufDisplayMetadata {
   sharedKvLayers?: number | undefined;
   /** Number of transformer blocks or layers. */
   blockCount: number | undefined;
+  /** Total routed expert count from `${arch}.expert_count` on MoE models, when positive. */
+  expertCount?: number | undefined;
+  /** Active experts per token from `${arch}.expert_used_count` on MoE models, when positive. */
+  expertUsedCount?: number | undefined;
   /** Size of the feed-forward network layer. */
   feedForwardLength: number | undefined;
   /** Quantization type string from GGUF metadata. */
@@ -197,6 +282,10 @@ export interface GgufDisplayMetadata {
   hasToolCalling: boolean;
   /** Whether the model is a draft/assistant model for speculative decoding. */
   isDraftModel: boolean;
+  /** Whether the GGUF file is a LoRA adapter (`general.type = adapter` / `adapter.type = lora`). */
+  isLoraAdapter?: boolean | undefined;
+  /** Optional base model name from `general.base_model.0.name` (common on adapters/finetunes). */
+  baseModelName?: string | undefined;
   /** Recommended temperature default from the model metadata. */
   defaultTemperature: number | undefined;
   /** Recommended top-k default. */
@@ -436,6 +525,10 @@ export interface WsStopFrame {
   fullThinking?: string;
   /** Optional wall-clock duration of the thinking phase in milliseconds. */
   thinkingDurationMs?: number;
+  /** Optional updated swipe variants when the assistant turn has multiple swipes. */
+  swipes?: MessageSwipe[] | undefined;
+  /** Optional zero-based active swipe index matching {@link swipes}. */
+  activeSwipeIndex?: number | undefined;
 }
 
 /**
@@ -682,6 +775,35 @@ export interface StructuredOutputConfig {
 export type ContextOverflowPolicy = "StopAtLimit" | "TruncateMiddle" | "RollingWindow";
 
 /**
+ * Sampler stage identifiers accepted by llama-server's `--samplers` / per-request `samplers` chain.
+ */
+export type SamplerName =
+  | "penalties"
+  | "dry"
+  | "top_n_sigma"
+  | "top_k"
+  | "typ_p"
+  | "top_p"
+  | "min_p"
+  | "xtc"
+  | "temperature";
+
+/**
+ * Default llama-server sampler chain execution order.
+ */
+export const DEFAULT_SAMPLER_ORDER: readonly SamplerName[] = [
+  "penalties",
+  "dry",
+  "top_n_sigma",
+  "top_k",
+  "typ_p",
+  "top_p",
+  "min_p",
+  "xtc",
+  "temperature",
+];
+
+/**
  * Database representation natively governing settings for text completion API parameter bindings natively mapping onto the target inference server.
  */
 export interface InferencePreset {
@@ -736,6 +858,10 @@ export interface InferencePreset {
   xtcProbability?: number;
   /** XTC token removal probability threshold. */
   xtcThreshold?: number;
+  /** Top-N-Sigma sampling cutoff (`-1` or `<= 0` disables; positive float keeps tokens within N std-devs of max logit). */
+  topNSigma?: number | undefined;
+  /** Optional custom ordered sampler chain passed as `samplers` to llama-server. Omit for server default order. */
+  samplers?: SamplerName[] | undefined;
   /** Random seed for deterministic generation. */
   seed: number;
   /** Maximum token generation length. */
@@ -752,6 +878,10 @@ export interface InferencePreset {
   contextOverflowPolicy?: ContextOverflowPolicy;
   /** Whether thinking tags are enabled. */
   thinkingEnabled?: boolean;
+  /** Token cap for thinking/reasoning blocks (`-1` = unrestricted, `0` = immediate end, `N > 0` = token budget). */
+  reasoningBudget?: number | undefined;
+  /** Optional wrap-up phrase injected before the end-of-thinking tag when `reasoningBudget` is exhausted. */
+  reasoningBudgetMessage?: string | undefined;
   /** Preset creation timestamp. */
   createdAt: number;
   /** Preset last update timestamp. */
@@ -821,6 +951,22 @@ export interface SystemPromptPreset {
 }
 
 /**
+ * One stored alternative response ("swipe") for an assistant message turn.
+ */
+export interface MessageSwipe {
+  /** Normalized visible assistant content for this swipe. */
+  content: string;
+  /** Raw assistant output before thinking-tag normalization. */
+  rawContent: string;
+  /** Optional extracted internal thinking trace for this swipe. */
+  thinkingContent?: string | undefined;
+  /** Optional persisted generation metrics for this swipe. */
+  metrics?: MessageMetrics | undefined;
+  /** Creation timestamp for this swipe in milliseconds since epoch. */
+  createdAt: number;
+}
+
+/**
  * A single message entry within a chat session.
  */
 export interface ChatMessage {
@@ -846,6 +992,10 @@ export interface ChatMessage {
   toolCallsJson?: string | undefined;
   /** Optional persisted response metrics for assistant messages. */
   metrics?: MessageMetrics | undefined;
+  /** Optional alternative response swipes stored for this assistant message. */
+  swipes?: MessageSwipe[] | undefined;
+  /** Zero-based index of the currently active entry in {@link swipes}. */
+  activeSwipeIndex?: number | undefined;
   /** Optional attachments included with this message. */
   attachments?: Attachment[] | undefined;
 }

@@ -94,11 +94,44 @@ export function HardwareOptimizationModal({
   const getSuggestions = (config: Partial<ModelLoadConfig>) => {
     const suggestions: string[] = [];
     if (config.gpuLayers !== undefined) {
+      if (config.gpuLayers === "auto") {
+        suggestions.push("Auto-fitting GPU layers and MoE placement (--n-gpu-layers auto).");
+      } else if (
+        config.gpuLayers === "all" ||
+        (typeof config.gpuLayers === "number" && config.gpuLayers < 0)
+      ) {
+        suggestions.push("Offloading all layers to GPU.");
+      } else if (typeof config.gpuLayers === "number" && config.gpuLayers > 0) {
+        suggestions.push(`Offloading ${config.gpuLayers} layers to GPU.`);
+      } else {
+        const hasSupportedGpu = Boolean(
+          hardwareInfo?.gpus.some(
+            (gpu) =>
+              gpu.backend === "cuda" ||
+              gpu.backend === "rocm" ||
+              gpu.backend === "metal" ||
+              gpu.backend === "vulkan",
+          ),
+        );
+        suggestions.push(
+          hasSupportedGpu
+            ? "Running on CPU (insufficient VRAM)."
+            : "Running on CPU (no supported GPU detected).",
+        );
+      }
+    }
+    if (config.cpuMoe) {
+      suggestions.push("Keeping all MoE expert weights on CPU (--cpu-moe).");
+    } else if (typeof config.nCpuMoe === "number" && config.nCpuMoe > 0) {
+      suggestions.push(`Keeping first ${config.nCpuMoe} layers' MoE experts on CPU (--n-cpu-moe).`);
+    }
+    if (typeof config.moeCacheMib === "number" && config.moeCacheMib > 0) {
       suggestions.push(
-        config.gpuLayers > 0
-          ? `Offloading ${config.gpuLayers} layers to GPU.`
-          : "Running on CPU (insufficient VRAM).",
+        `Allocating ${config.moeCacheMib} MiB GPU cache for CPU-offloaded MoE experts.`,
       );
+    }
+    if (config.fit === "off") {
+      suggestions.push("Disabling llama-server memory auto-fit (--fit off).");
     }
     if (config.contextSize) {
       suggestions.push(`Optimized context size to ${config.contextSize} based on memory.`);

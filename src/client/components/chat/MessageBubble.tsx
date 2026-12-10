@@ -4,7 +4,7 @@
  * Handles markdown rendering, tool call cards, thinking blocks, and message action toolbars.
  */
 
-import { Check, FileText, Loader2, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, FileText, Loader2, X } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
@@ -327,8 +327,14 @@ interface MessageBubbleProps {
   onRegenerate: (id: string) => void;
   /** Callback to continue a truncated assistant response. */
   onContinue: (id: string) => void;
+  /** Callback to delete only this message while keeping subsequent messages. */
+  onDeleteSingle?: ((id: string) => void) | undefined;
   /** Callback to delete this message and subsequent. */
   onDelete: (id: string) => void;
+  /** Callback to navigate assistant response swipes (`-1` for previous, `1` for next). */
+  onSwitchSwipe?: ((id: string, delta: -1 | 1) => void) | undefined;
+  /** Whether a swipe switch request is currently in flight. */
+  isSwitchingSwipe?: boolean | undefined;
 }
 
 /**
@@ -356,7 +362,10 @@ export const MessageBubble = React.memo(
     onBranch,
     onRegenerate,
     onContinue,
+    onDeleteSingle,
     onDelete,
+    onSwitchSwipe,
+    isSwitchingSwipe = false,
   }: MessageBubbleProps) {
     const approveToolCall = useAppStore((state) => state.approveToolCall);
     const isGenerating = useAppStore((state) => state.isGenerating);
@@ -661,10 +670,50 @@ export const MessageBubble = React.memo(
 
         {!isEditing && (
           <div
-            className={`mt-2 flex max-w-[85%] ${message.role === "user" ? "ml-auto justify-end" : "justify-start"}`}>
+            className={`mt-2 flex items-center gap-2 max-w-[85%] ${message.role === "user" ? "ml-auto justify-end" : "justify-start"}`}>
+            {message.role === "assistant" &&
+              message.swipes &&
+              message.swipes.length > 1 &&
+              onSwitchSwipe && (
+                <div
+                  data-testid="swipe-controls"
+                  className="inline-flex items-center gap-0.5 bg-[var(--color-bg)]/95 border border-[var(--color-border)] rounded-lg p-0.5 shadow-sm text-xs font-mono text-[var(--color-text-secondary)]">
+                  <button
+                    type="button"
+                    aria-label="Previous response"
+                    title="Previous response"
+                    disabled={
+                      isGenerating ||
+                      isSyncingHistory ||
+                      isSwitchingSwipe ||
+                      (message.activeSwipeIndex ?? 0) <= 0
+                    }
+                    onClick={() => onSwitchSwipe(message.id, -1)}
+                    className="p-1 rounded hover:bg-[var(--color-surface)] hover:text-[var(--color-text-primary)] disabled:opacity-30 disabled:pointer-events-none">
+                    <ChevronLeft size={13} />
+                  </button>
+                  <span className="px-1.5 select-none">
+                    {(message.activeSwipeIndex ?? 0) + 1} / {message.swipes.length}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Next response"
+                    title="Next response"
+                    disabled={
+                      isGenerating ||
+                      isSyncingHistory ||
+                      isSwitchingSwipe ||
+                      (message.activeSwipeIndex ?? 0) >= message.swipes.length - 1
+                    }
+                    onClick={() => onSwitchSwipe(message.id, 1)}
+                    className="p-1 rounded hover:bg-[var(--color-surface)] hover:text-[var(--color-text-primary)] disabled:opacity-30 disabled:pointer-events-none">
+                    <ChevronRight size={13} />
+                  </button>
+                </div>
+              )}
             <MessageActions
               role={message.role}
-              locked={isGenerating || isSyncingHistory}
+              locked={isGenerating || isSyncingHistory || isSwitchingSwipe}
               onCopy={handleCopy}
               onEdit={beginEditing}
               onBranch={() => onBranch(message.id)}
@@ -674,6 +723,7 @@ export const MessageBubble = React.memo(
                   : undefined
               }
               onContinue={message.role === "assistant" ? () => onContinue(message.id) : undefined}
+              onDeleteSingle={onDeleteSingle ? () => onDeleteSingle(message.id) : undefined}
               onDelete={() => onDelete(message.id)}
             />
           </div>
@@ -691,6 +741,9 @@ export const MessageBubble = React.memo(
       hasSameAttachments(prev.message.attachments, next.message.attachments) &&
       hasSameMetrics(prev.message.metrics, next.message.metrics) &&
       prev.message.toolCallsJson === next.message.toolCallsJson &&
+      prev.message.activeSwipeIndex === next.message.activeSwipeIndex &&
+      (prev.message.swipes?.length ?? 0) === (next.message.swipes?.length ?? 0) &&
+      prev.message.swipes === next.message.swipes &&
       hasSameToolResults(
         next.message.toolCallsJson,
         prev.toolResultsByCallId,
@@ -700,11 +753,14 @@ export const MessageBubble = React.memo(
       prev.isLatestAssistant === next.isLatestAssistant &&
       prev.activePendingToolCallId === next.activePendingToolCallId &&
       prev.bubbleStyle === next.bubbleStyle &&
+      prev.isSwitchingSwipe === next.isSwitchingSwipe &&
       prev.onEdit === next.onEdit &&
       prev.onBranch === next.onBranch &&
       prev.onRegenerate === next.onRegenerate &&
       prev.onContinue === next.onContinue &&
-      prev.onDelete === next.onDelete
+      prev.onDeleteSingle === next.onDeleteSingle &&
+      prev.onDelete === next.onDelete &&
+      prev.onSwitchSwipe === next.onSwitchSwipe
     );
   },
 );

@@ -25,6 +25,12 @@ export const LOAD_PRESET_BOUNDS = {
   specDraftPMin: { min: 0, max: 1 },
   contextSize: { integer: true, min: 1, max: 16_777_216 },
   gpuLayers: { integer: true, min: -1, max: 10_000 },
+  fitTargetMib: { integer: true, min: 0, max: 1_048_576 },
+  nCpuFfn: { integer: true, min: 0, max: 10_000 },
+  nCpuMoe: { integer: true, min: 0, max: 10_000 },
+  moeCacheMib: { integer: true, min: 0, max: 1_048_576 },
+  moeCacheCpuShare: { min: 0, max: 1 },
+  loraScale: { min: -10, max: 10 },
   threads: { integer: true, min: -1, max: 512 },
   threadsBatch: { integer: true, min: -1, max: 512 },
   batchSize: { integer: true, min: 1, max: 1_048_576 },
@@ -32,6 +38,7 @@ export const LOAD_PRESET_BOUNDS = {
   ropeFreqBase: { min: 0, max: 10_000_000 },
   ropeFreqScale: { min: 0, max: 1000 },
   cacheReuse: { integer: true, min: 0, max: 1_048_576 },
+  cacheRamMib: { integer: true, min: -1, max: 1_048_576 },
   contextCheckpoints: { integer: true, min: 0, max: 4096 },
   mainGpu: { integer: true, min: 0, max: 256 },
   logLevel: { integer: true, min: 0, max: 10 },
@@ -45,6 +52,7 @@ export const LOAD_PRESET_BOUNDS = {
  * Shared numeric bounds for {@link import("./types").InferencePreset} fields.
  */
 export const INFERENCE_PRESET_BOUNDS = {
+  topNSigma: { min: -1, max: 10 },
   dryBase: { min: 0, max: 100 },
   dryAllowedLength: { integer: true, min: 0, max: 4096 },
   dryPenaltyLastN: { integer: true, min: 0, max: 1_048_576 },
@@ -54,4 +62,5 @@ export const INFERENCE_PRESET_BOUNDS = {
   dynaTempExponent: { min: 0, max: 10 },
   maxTokens: { integer: true, min: -1, max: 16_777_216 },
   seed: { integer: true, min: -1, max: 2_147_483_647 },
+  reasoningBudget: { integer: true, min: -1, max: 1_048_576 },
 } as const satisfies Record<string, NumericFieldBound>;

@@ -206,6 +206,7 @@ export default function App() {
       queryClient.invalidateQueries({ queryKey: queryKeys.presetsLoad() });
       queryClient.invalidateQueries({ queryKey: queryKeys.presetsInference() });
       queryClient.invalidateQueries({ queryKey: queryKeys.presetsSystem() });
+      queryClient.invalidateQueries({ queryKey: queryKeys.loras() });
       void refreshContextUsage();
     };
     const handleChatsInvalidate = () => {

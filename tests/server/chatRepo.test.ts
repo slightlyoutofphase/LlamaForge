@@ -657,4 +657,172 @@ describe("chatRepo", () => {
     expect(await Bun.file(path.join(msgDir, "clip.extracted-audio.wav")).exists()).toBe(false);
     expect(await Bun.file(path.join(msgDir, "clip.frame-001.jpg")).exists()).toBe(false);
   });
+
+  it("searches chat titles and message bodies via FTS5, handles special characters, and syncs updates/deletes", async () => {
+    const { buildFts5MatchQuery, deleteSingleMessage } =
+      await import("../../src/server/persistence/chatRepo");
+
+    expect(buildFts5MatchQuery('gemma-4 "OR" NOT:test')).toBe('"gemma-4"* "OR"* "NOT:test"*');
+    expect(buildFts5MatchQuery("   ")).toBeNull();
+
+    const c1 = await createChat("General Notes");
+    const c2 = await createChat("Another Session");
+    await addMessage({
+      id: "m-fts-1",
+      chatId: c1.id,
+      role: "assistant",
+      content: "Configure --fit-target 384 and top_n_sigma for better RP flow.",
+      rawContent: "Configure --fit-target 384 and top_n_sigma for better RP flow.",
+      position: 0,
+      createdAt: Date.now(),
+    });
+    await addMessage({
+      id: "m-fts-2",
+      chatId: c2.id,
+      role: "user",
+      content: "Recipe for sourdough bread",
+      rawContent: "Recipe for sourdough bread",
+      position: 0,
+      createdAt: Date.now(),
+    });
+
+    // Matches message content even though chat title doesn't contain "sourdough"
+    const breadHits = await getChats("sourdough");
+    expect(breadHits.map((c) => c.id)).toEqual([c2.id]);
+
+    // Punctuation / flags / FTS5 operators do not throw
+    const flagHits = await getChats("--fit-target");
+    expect(flagHits.map((c) => c.id)).toEqual([c1.id]);
+    const opHits = await getChats('OR NOT "top_n_sigma"');
+    expect(Array.isArray(opHits)).toBe(true);
+
+    // Updating a message updates FTS5 immediately
+    await updateMessage(
+      "m-fts-2",
+      "Recipe for matcha cake",
+      "Recipe for matcha cake",
+      undefined,
+      c2.id,
+    );
+    expect((await getChats("sourdough")).map((c) => c.id)).toEqual([]);
+    expect((await getChats("matcha")).map((c) => c.id)).toEqual([c2.id]);
+
+    // Deleting a single message removes it from FTS5
+    expect(await deleteSingleMessage(c2.id, "m-fts-2")).toBe(true);
+    expect((await getChats("matcha")).map((c) => c.id)).toEqual([]);
+
+    // Deleting a chat clears its FTS5 rows via trigger
+    await deleteChat(c1.id);
+    const leftover = getDb()
+      .query<{ cnt: number }, [string]>(
+        "SELECT COUNT(*) as cnt FROM messages_fts WHERE chat_id = ?",
+      )
+      .get(c1.id);
+    expect(leftover?.cnt).toBe(0);
+  });
+
+  it("supports single-message delete, assistant swipe lifecycle, rollback, branching, and JSON export/import", async () => {
+    const {
+      appendAssistantSwipeSlot,
+      deleteSingleMessage,
+      exportChat,
+      importChat,
+      rollbackAssistantSwipeSlot,
+      switchMessageSwipe,
+      syncMessageActiveSwipe,
+    } = await import("../../src/server/persistence/chatRepo");
+
+    const chat = await createChat("Swipes & Single Delete");
+    await addMessage({
+      id: "u1",
+      chatId: chat.id,
+      role: "user",
+      content: "First question",
+      rawContent: "First question",
+      position: 0,
+      createdAt: 100,
+    });
+    await addMessage({
+      id: "a1",
+      chatId: chat.id,
+      role: "assistant",
+      content: "Draft one",
+      rawContent: "Draft one",
+      thinkingContent: "Thought one",
+      position: 1,
+      createdAt: 200,
+    });
+    await addMessage({
+      id: "u2",
+      chatId: chat.id,
+      role: "user",
+      content: "Keep me",
+      rawContent: "Keep me",
+      position: 2,
+      createdAt: 300,
+    });
+
+    // Single-message delete removes u1 only, preserving a1 and u2.
+    expect(await deleteSingleMessage(chat.id, "u1")).toBe(true);
+    expect((await getChat(chat.id))?.messages?.map((m) => m.id)).toEqual(["a1", "u2"]);
+
+    // Append swipe slot on a1, populate swipe 2, and switch back/forth.
+    const prep = appendAssistantSwipeSlot(chat.id, "a1");
+    expect(prep).not.toBeNull();
+    expect(prep?.previousSwipeIndex).toBe(0);
+    expect(prep?.message.swipes).toHaveLength(2);
+    expect(prep?.message.activeSwipeIndex).toBe(1);
+
+    getDb()
+      .prepare(
+        "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ? WHERE id = ?",
+      )
+      .run("Draft two", "Draft two", "Thought two", "a1");
+    const synced = syncMessageActiveSwipe("a1", {
+      content: "Draft two",
+      rawContent: "Draft two",
+      thinkingContent: "Thought two",
+    });
+    expect(synced?.swipes[1]?.content).toBe("Draft two");
+
+    // Switching to index 0 restores Draft one and updates activeSwipeIndex.
+    const backToOne = switchMessageSwipe(chat.id, "a1", { delta: -1 });
+    expect(typeof backToOne).not.toBe("string");
+    if (typeof backToOne !== "string") {
+      expect(backToOne.content).toBe("Draft one");
+      expect(backToOne.thinkingContent).toBe("Thought one");
+      expect(backToOne.activeSwipeIndex).toBe(0);
+    }
+
+    // Out-of-range swipe switch is rejected cleanly.
+    expect(switchMessageSwipe(chat.id, "a1", { delta: -1 })).toBe("out_of_range");
+    expect(switchMessageSwipe(chat.id, "a1", { index: 99 })).toBe("out_of_range");
+
+    // Editing active swipe keeps swipes[activeSwipeIndex] in sync.
+    await updateMessage("a1", "Draft one edited", "Draft one edited", "Thought one", chat.id);
+    const toTwo = switchMessageSwipe(chat.id, "a1", { index: 1 });
+    expect(typeof toTwo !== "string" && toTwo.content).toBe("Draft two");
+    const backEdited = switchMessageSwipe(chat.id, "a1", { index: 0 });
+    expect(typeof backEdited !== "string" && backEdited.content).toBe("Draft one edited");
+
+    // Appending a 3rd swipe and rolling it back restores the prior active swipe (index 0).
+    const prep3 = appendAssistantSwipeSlot(chat.id, "a1");
+    expect(prep3?.message.swipes).toHaveLength(3);
+    const rolledBack = rollbackAssistantSwipeSlot("a1", prep3?.previousSwipeIndex ?? 0);
+    expect(rolledBack?.swipes).toHaveLength(2);
+    expect(rolledBack?.activeSwipeIndex).toBe(0);
+    expect(rolledBack?.content).toBe("Draft one edited");
+
+    // Branching and JSON export/import both preserve swipes.
+    const branchId = await createBranch(chat.id, "a1");
+    const branched = await getChat(branchId);
+    expect(branched?.messages?.[0]?.swipes).toHaveLength(2);
+    expect(branched?.messages?.[0]?.activeSwipeIndex).toBe(0);
+
+    const exportedJson = await exportChat(chat.id, "json");
+    const reimportedId = await importChat(exportedJson);
+    const reimported = await getChat(reimportedId);
+    expect(reimported?.messages?.[0]?.swipes).toHaveLength(2);
+    expect(reimported?.messages?.[0]?.swipes?.[1]?.content).toBe("Draft two");
+  });
 });

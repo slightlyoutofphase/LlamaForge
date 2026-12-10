@@ -76,6 +76,29 @@ mock.module("@huggingface/gguf", () => {
             "general.name": "Gemma 4 12B",
             "gemma4.embedding_length_per_layer_input": 0,
             "gemma4.attention.shared_kv_layers": 0,
+            "gemma4.expert_count": 0,
+          },
+        };
+      }
+      if (filePath === "gemma4-26b-moe.gguf") {
+        return {
+          metadata: {
+            "general.architecture": "gemma4",
+            "general.name": "Gemma 4 26B-A4B",
+            "gemma4.block_count": 30,
+            "gemma4.expert_count": 128,
+            "gemma4.expert_used_count": 8,
+          },
+        };
+      }
+      if (filePath === "gemma4-sompoa-lora.gguf") {
+        return {
+          metadata: {
+            "general.architecture": "gemma4",
+            "general.type": "adapter",
+            "adapter.type": "lora",
+            "general.name": "Gemma 4 26B A4B SOMPOA LoRA",
+            "general.base_model.0.name": "Gemma 4 26B A4B",
           },
         };
       }
@@ -186,6 +209,19 @@ describe("ggufReader", () => {
     const dense = await parseGgufMetadata("gemma4-12b.gguf");
     expect(dense.perLayerInputEmbeddingLength).toBeUndefined();
     expect(dense.sharedKvLayers).toBeUndefined();
+    expect(dense.expertCount).toBeUndefined();
+    expect(dense.expertUsedCount).toBeUndefined();
+
+    const moe = await parseGgufMetadata("gemma4-26b-moe.gguf");
+    expect(moe.expertCount).toBe(128);
+    expect(moe.expertUsedCount).toBe(8);
+    expect(moe.isLoraAdapter).toBeUndefined();
+
+    const lora = await parseGgufMetadata("gemma4-sompoa-lora.gguf");
+    expect(lora.isLoraAdapter).toBe(true);
+    expect(lora.architecture).toBe("gemma4");
+    expect(lora.name).toBe("Gemma 4 26B A4B SOMPOA LoRA");
+    expect(lora.baseModelName).toBe("Gemma 4 26B A4B");
   });
 
   it("rejects remote URI schemes instead of allowing outbound HTTP requests", async () => {

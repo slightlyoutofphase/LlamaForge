@@ -6,14 +6,24 @@
  */
 
 import { buildMessageMetrics, contextOccupancyTokens } from "../../shared/generationMetrics";
-import type { LlamaTimings, ThinkingTagConfig, WsStopFrame } from "../../shared/types";
+import type {
+  ChatMessage,
+  LlamaTimings,
+  MessageSwipe,
+  ThinkingTagConfig,
+  WsStopFrame,
+} from "../../shared/types";
 import { triggerAutoname } from "../autoname";
 import { type AssistantStreamState, finalizeAssistantStreamState } from "../chatTemplateEngine";
 import { recordChatOccupancy } from "../contextUsage";
 import type { GenerationAbortReason } from "../generationRegistry";
 import { getProc, getRecentServerLogs, getServerStatus } from "../llamaServer";
 import { logError, logWarn } from "../logger";
-import { updateChat } from "../persistence/chatRepo";
+import {
+  rollbackAssistantSwipeSlot,
+  syncMessageActiveSwipe,
+  updateChat,
+} from "../persistence/chatRepo";
 import { getDb } from "../persistence/db";
 import { updatePromptCacheStats } from "../promptCache";
 import { broadcast } from "../wsHub";
@@ -124,6 +134,8 @@ export function broadcastAbortedGeneration(params: {
   promptTokens?: number | undefined;
   contextSize?: number | undefined;
   thinkingDurationMs?: number | undefined;
+  swipes?: MessageSwipe[] | undefined;
+  activeSwipeIndex?: number | undefined;
 }): void {
   if (params.reason === "timeout") {
     broadcast({
@@ -150,6 +162,8 @@ export function broadcastAbortedGeneration(params: {
     ...(params.thinkingDurationMs !== undefined
       ? { thinkingDurationMs: params.thinkingDurationMs }
       : {}),
+    ...(params.swipes !== undefined ? { swipes: params.swipes } : {}),
+    ...(params.activeSwipeIndex !== undefined ? { activeSwipeIndex: params.activeSwipeIndex } : {}),
   });
 }
 
@@ -165,8 +179,10 @@ export interface GenerationFinalizerOptions {
   generationId: string;
   /** Active context window size in tokens. */
   ctxSize: number;
-  /** Whether the assistant row already existed before this generation (`isContinue`). */
+  /** Whether the assistant row already existed before this generation (`isContinue` or swipe regen). */
   reuseAssistantRow: boolean;
+  /** Prior active swipe index when generating a new swipe slot, enabling rollback on empty cancel/failure. */
+  previousSwipeIndex?: number | undefined;
   /** Active thinking open/close delimiter config. */
   thinkingConfig: Pick<ThinkingTagConfig, "openTag" | "closeTag">;
   /** Mutable stream state tracking visible/raw/thinking text. */
@@ -183,6 +199,7 @@ export class GenerationFinalizer {
   private readonly generationId: string;
   private readonly ctxSize: number;
   private readonly reuseAssistantRow: boolean;
+  private readonly previousSwipeIndex: number | undefined;
   private readonly thinkingConfig: Pick<ThinkingTagConfig, "openTag" | "closeTag">;
   private readonly streamState: AssistantStreamState;
   private promptTokensCount = 0;
@@ -199,6 +216,7 @@ export class GenerationFinalizer {
     this.generationId = options.generationId;
     this.ctxSize = options.ctxSize;
     this.reuseAssistantRow = options.reuseAssistantRow;
+    this.previousSwipeIndex = options.previousSwipeIndex;
     this.thinkingConfig = options.thinkingConfig;
     this.streamState = options.streamState;
   }
@@ -259,16 +277,21 @@ export class GenerationFinalizer {
         this.streamState.prevThinking || null,
         this.assistantMessageId,
       );
+    syncMessageActiveSwipe(this.assistantMessageId, {
+      content: this.streamState.prevContent,
+      rawContent: this.streamState.fullRawContent,
+      thinkingContent: this.streamState.prevThinking || undefined,
+    });
   }
 
   /**
-   * Removes the placeholder assistant row when generation fails before any content is written.
+   * Removes the placeholder assistant row when generation fails before any content is written,
+   * or rolls back a freshly opened empty swipe slot to the user's previous response.
    * Reasoning traces and tool-call metadata are substantive and must not be discarded.
    *
-   * @returns No return value.
+   * @returns Restored {@link ChatMessage} when an empty swipe slot was rolled back, otherwise `null`.
    */
-  cleanupEmptyAssistantMessage(): void {
-    if (this.reuseAssistantRow) return;
+  cleanupEmptyAssistantMessage(): ChatMessage | null {
     try {
       const db = getDb();
       const row = db
@@ -281,11 +304,25 @@ export class GenerationFinalizer {
       const hasThinking = Boolean(row?.thinking_content?.trim());
       const hasToolCalls = Boolean(row?.tool_calls_json);
       if (row && !hasContent && !hasThinking && !hasToolCalls) {
-        db.prepare("DELETE FROM messages WHERE id = ?").run(this.assistantMessageId);
+        if (this.previousSwipeIndex !== undefined) {
+          const restored = rollbackAssistantSwipeSlot(
+            this.assistantMessageId,
+            this.previousSwipeIndex,
+          );
+          if (restored) {
+            broadcast({ type: "message", chatId: this.chatId, message: restored });
+            return restored;
+          }
+          return null;
+        }
+        if (!this.reuseAssistantRow) {
+          db.prepare("DELETE FROM messages WHERE id = ?").run(this.assistantMessageId);
+        }
       }
     } catch (cleanupErr) {
       logError("[streamProxy] Failed to clean up orphaned assistant message", cleanupErr);
     }
+    return null;
   }
 
   /**
@@ -452,21 +489,7 @@ export class GenerationFinalizer {
     recordChatOccupancy(this.chatId, contextOccupancyTokens(options.timings));
     updatePromptCacheStats(this.chatId, options.timings);
 
-    broadcast({
-      type: "stop",
-      chatId: this.chatId,
-      messageId: this.assistantMessageId,
-      generationId: this.generationId,
-      stopReason: options.stopReason,
-      timings: options.timings,
-      promptTokens: this.promptTokensCount,
-      contextSize: this.ctxSize,
-      fullContent: this.streamState.prevContent,
-      fullRawContent: this.streamState.fullRawContent,
-      fullThinking: this.streamState.prevThinking,
-      ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
-    });
-
+    let syncedSwipes: { swipes: MessageSwipe[]; activeSwipeIndex: number } | null = null;
     try {
       await updateChat(this.chatId, { updatedAt: Date.now() });
       getDb()
@@ -480,6 +503,12 @@ export class GenerationFinalizer {
           JSON.stringify(messageMetrics),
           this.assistantMessageId,
         );
+      syncedSwipes = syncMessageActiveSwipe(this.assistantMessageId, {
+        content: this.streamState.prevContent,
+        rawContent: this.streamState.fullRawContent,
+        thinkingContent: this.streamState.prevThinking || undefined,
+        metrics: messageMetrics,
+      });
     } catch (persistErr: unknown) {
       logStreamProxyError("final-persist", persistErr, {
         chatId: this.chatId,
@@ -487,6 +516,24 @@ export class GenerationFinalizer {
         generationId: this.generationId,
       });
     }
+
+    broadcast({
+      type: "stop",
+      chatId: this.chatId,
+      messageId: this.assistantMessageId,
+      generationId: this.generationId,
+      stopReason: options.stopReason,
+      timings: options.timings,
+      promptTokens: this.promptTokensCount,
+      contextSize: this.ctxSize,
+      fullContent: this.streamState.prevContent,
+      fullRawContent: this.streamState.fullRawContent,
+      fullThinking: this.streamState.prevThinking,
+      ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+      ...(syncedSwipes
+        ? { swipes: syncedSwipes.swipes, activeSwipeIndex: syncedSwipes.activeSwipeIndex }
+        : {}),
+    });
 
     if (options.autonameEnabled) {
       void triggerAutoname(this.chatId);
@@ -518,6 +565,7 @@ export class GenerationFinalizer {
         : undefined;
     const metrics = this.buildMetrics(EMPTY_TIMINGS, "error", thinkingDurationMs);
 
+    let syncedSwipes: { swipes: MessageSwipe[]; activeSwipeIndex: number } | null = null;
     try {
       getDb()
         .prepare(
@@ -530,6 +578,12 @@ export class GenerationFinalizer {
           JSON.stringify(metrics),
           this.assistantMessageId,
         );
+      syncedSwipes = syncMessageActiveSwipe(this.assistantMessageId, {
+        content: this.streamState.prevContent,
+        rawContent: this.streamState.fullRawContent,
+        thinkingContent: this.streamState.prevThinking || undefined,
+        metrics,
+      });
     } catch (persistErr: unknown) {
       logStreamProxyError("interrupt-flush", persistErr, {
         chatId: this.chatId,
@@ -538,7 +592,7 @@ export class GenerationFinalizer {
       });
     }
 
-    this.cleanupEmptyAssistantMessage();
+    const restoredSwipe = this.cleanupEmptyAssistantMessage();
     broadcast({
       type: "error",
       chatId: this.chatId,
@@ -555,10 +609,20 @@ export class GenerationFinalizer {
       timings: EMPTY_TIMINGS,
       promptTokens: this.promptTokensCount,
       contextSize: this.ctxSize,
-      fullContent: this.streamState.prevContent,
-      fullRawContent: this.streamState.fullRawContent,
-      fullThinking: this.streamState.prevThinking,
+      fullContent: restoredSwipe ? restoredSwipe.content : this.streamState.prevContent,
+      fullRawContent: restoredSwipe ? restoredSwipe.rawContent : this.streamState.fullRawContent,
+      fullThinking: restoredSwipe
+        ? (restoredSwipe.thinkingContent ?? "")
+        : this.streamState.prevThinking,
       ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+      ...(restoredSwipe
+        ? {
+            swipes: restoredSwipe.swipes ?? [],
+            activeSwipeIndex: restoredSwipe.activeSwipeIndex ?? 0,
+          }
+        : syncedSwipes
+          ? { swipes: syncedSwipes.swipes, activeSwipeIndex: syncedSwipes.activeSwipeIndex }
+          : {}),
     });
   }
 
@@ -591,6 +655,7 @@ export class GenerationFinalizer {
         : undefined;
     const metrics = this.buildMetrics(EMPTY_TIMINGS, stopReason, thinkingDurationMs);
 
+    let syncedSwipes: { swipes: MessageSwipe[]; activeSwipeIndex: number } | null = null;
     try {
       getDb()
         .prepare(
@@ -603,6 +668,12 @@ export class GenerationFinalizer {
           JSON.stringify(metrics),
           this.assistantMessageId,
         );
+      syncedSwipes = syncMessageActiveSwipe(this.assistantMessageId, {
+        content: this.streamState.prevContent,
+        rawContent: this.streamState.fullRawContent,
+        thinkingContent: this.streamState.prevThinking || undefined,
+        metrics,
+      });
     } catch (persistErr: unknown) {
       logStreamProxyError("abort-persist", persistErr, {
         chatId: this.chatId,
@@ -611,7 +682,7 @@ export class GenerationFinalizer {
       });
     }
 
-    this.cleanupEmptyAssistantMessage();
+    const restoredSwipe = this.cleanupEmptyAssistantMessage();
     logWarn("[streamProxy] Generation aborted by user or timeout", {
       chatId: this.chatId,
       assistantMessageId: this.assistantMessageId,
@@ -623,12 +694,22 @@ export class GenerationFinalizer {
       messageId: this.assistantMessageId,
       generationId: this.generationId,
       reason,
-      fullContent: this.streamState.prevContent,
-      fullRawContent: this.streamState.fullRawContent,
-      fullThinking: this.streamState.prevThinking,
+      fullContent: restoredSwipe ? restoredSwipe.content : this.streamState.prevContent,
+      fullRawContent: restoredSwipe ? restoredSwipe.rawContent : this.streamState.fullRawContent,
+      fullThinking: restoredSwipe
+        ? (restoredSwipe.thinkingContent ?? "")
+        : this.streamState.prevThinking,
       promptTokens: this.promptTokensCount,
       contextSize: this.ctxSize,
       thinkingDurationMs,
+      ...(restoredSwipe
+        ? {
+            swipes: restoredSwipe.swipes ?? [],
+            activeSwipeIndex: restoredSwipe.activeSwipeIndex ?? 0,
+          }
+        : syncedSwipes
+          ? { swipes: syncedSwipes.swipes, activeSwipeIndex: syncedSwipes.activeSwipeIndex }
+          : {}),
     });
   }
 
@@ -642,7 +723,7 @@ export class GenerationFinalizer {
   finalizePreStreamAbort(reason: GenerationAbortReason, promptTokens?: number): void {
     if (this.terminal) return;
     this.terminal = true;
-    this.cleanupEmptyAssistantMessage();
+    const restoredSwipe = this.cleanupEmptyAssistantMessage();
     broadcastAbortedGeneration({
       chatId: this.chatId,
       messageId: this.assistantMessageId,
@@ -650,6 +731,15 @@ export class GenerationFinalizer {
       reason,
       promptTokens: promptTokens ?? (this.promptTokensCount || undefined),
       contextSize: this.ctxSize,
+      ...(restoredSwipe
+        ? {
+            fullContent: restoredSwipe.content,
+            fullRawContent: restoredSwipe.rawContent,
+            fullThinking: restoredSwipe.thinkingContent ?? "",
+            swipes: restoredSwipe.swipes ?? [],
+            activeSwipeIndex: restoredSwipe.activeSwipeIndex ?? 0,
+          }
+        : {}),
     });
   }
 

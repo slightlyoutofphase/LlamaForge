@@ -1383,4 +1383,45 @@ describe("MessageBubble Component", () => {
     expect(within(view.container).getByText("uploading.png")).toBeTruthy();
     expect(within(view.container).getByTestId("user-message-text").textContent).toBe("Summarize");
   });
+
+  it("renders assistant swipe navigation (< 2 / 3 >) and single-message delete controls", () => {
+    const onSwitchSwipe = mock();
+    const onDeleteSingle = mock();
+    const swipedMsg: ChatMessage = {
+      id: "asst-swiped",
+      chatId: "c1",
+      role: "assistant",
+      content: "Second answer",
+      rawContent: "Second answer",
+      position: 1,
+      createdAt: 10,
+      activeSwipeIndex: 1,
+      swipes: [
+        { content: "First answer", rawContent: "First answer", createdAt: 8 },
+        { content: "Second answer", rawContent: "Second answer", createdAt: 9 },
+        { content: "Third answer", rawContent: "Third answer", createdAt: 10 },
+      ],
+    };
+
+    const view = render(
+      <MessageBubble
+        message={swipedMsg}
+        {...bubbleActions}
+        onSwitchSwipe={onSwitchSwipe}
+        onDeleteSingle={onDeleteSingle}
+      />,
+    );
+
+    const swipeControls = within(view.container).getByTestId("swipe-controls");
+    expect(swipeControls.textContent).toContain("2 / 3");
+
+    fireEvent.click(within(swipeControls).getByRole("button", { name: "Previous response" }));
+    expect(onSwitchSwipe).toHaveBeenCalledWith("asst-swiped", -1);
+
+    fireEvent.click(within(swipeControls).getByRole("button", { name: "Next response" }));
+    expect(onSwitchSwipe).toHaveBeenCalledWith("asst-swiped", 1);
+
+    fireEvent.click(within(view.container).getByTitle("Delete this message only"));
+    expect(onDeleteSingle).toHaveBeenCalledWith("asst-swiped");
+  });
 });

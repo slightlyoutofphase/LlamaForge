@@ -51,7 +51,10 @@ export function ModelLibraryPanel() {
       onAfterNewChatSwitch: () => setRightPanelView(null),
     });
 
-  const catalog = useMemo(() => models.filter((model) => !model.metadata?.isDraftModel), [models]);
+  const catalog = useMemo(
+    () => models.filter((model) => !model.metadata?.isDraftModel && !model.metadata?.isLoraAdapter),
+    [models],
+  );
   const modelCards = useMemo(
     () =>
       catalog.map((model) => {

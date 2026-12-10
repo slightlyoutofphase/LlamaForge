@@ -88,14 +88,29 @@ export function optimizeLoadConfig(
 
   // Match the KV element size used for VRAM budgeting to the KV cache quantization we emit.
   const q8Estimate = computeOffloadLayers(KV_Q8_0_BYTES_PER_ELEMENT);
-  const useQuantizedKv = blockCount > 0 && q8Estimate.gpuLayers > blockCount * 0.5;
+  const isMoe = (metadata.expertCount ?? 0) > 1;
+  const fitsAllLayers = blockCount > 0 && q8Estimate.gpuLayers >= blockCount;
+  const useAutoFitMoe = hasGpu && isMoe && !fitsAllLayers;
+  const useQuantizedKv =
+    useAutoFitMoe || (blockCount > 0 && q8Estimate.gpuLayers > blockCount * 0.5);
   const selected = useQuantizedKv ? q8Estimate : computeOffloadLayers(KV_F16_BYTES_PER_ELEMENT);
 
   const gpuLayers = selected.gpuLayers;
   const bytesPerCtxToken = selected.bytesPerCtxToken;
-  // When every transformer block fits in VRAM, use -1 ("all") so output.weight
-  // is also offloaded to GPU instead of remaining on CPU.
-  suggested.gpuLayers = blockCount > 0 && gpuLayers >= blockCount ? -1 : gpuLayers;
+  // When an MoE model exceeds VRAM, let llama-server's --fit solver keep attention,
+  // shared dense weights, and KV cache on GPU while spilling routed experts to RAM.
+  // When every transformer block fits in VRAM, use -1 ("all") so output.weight is
+  // also offloaded to GPU instead of remaining on CPU.
+  if (useAutoFitMoe) {
+    suggested.gpuLayers = "auto";
+    suggested.fit = "on";
+  } else {
+    suggested.gpuLayers = blockCount > 0 && gpuLayers >= blockCount ? -1 : gpuLayers;
+  }
+  suggested.cpuMoe = false;
+  suggested.nCpuMoe = 0;
+  suggested.moeCacheMib = 0;
+  suggested.moeCacheCpuShare = 0;
 
   const threadCount = Math.max(1, Math.min(Math.max(1, hardware.cpuThreads - 1), 8));
   suggested.threads = threadCount;
@@ -107,8 +122,11 @@ export function optimizeLoadConfig(
       0,
       hardware.totalRamBytes - metadata.fileSizeBytes - 2 * 1024 * 1024 * 1024,
     );
-    const headroom =
-      gpuLayers > 0 ? Math.max(0, totalVram - weightBytes - runtimeReserveBytes) : ramHeadroom;
+    const headroom = useAutoFitMoe
+      ? Math.max(0, (totalVram - runtimeReserveBytes) * 0.35)
+      : gpuLayers > 0
+        ? Math.max(0, totalVram - weightBytes - runtimeReserveBytes)
+        : ramHeadroom;
     let suggestedCtx = Math.floor(headroom / Math.max(1, bytesPerCtxToken));
     suggestedCtx = Math.min(suggestedCtx, contextLength);
     if (suggestedCtx >= 32768) suggested.contextSize = 32768;
@@ -120,7 +138,7 @@ export function optimizeLoadConfig(
     else suggested.contextSize = Math.min(contextLength, Math.max(512, suggestedCtx));
   }
 
-  const useGpuLoad = gpuLayers > 0;
+  const useGpuLoad = useAutoFitMoe || gpuLayers > 0;
   const batchSize = useGpuLoad ? 2048 : 512;
   const microBatchSize = useGpuLoad ? 512 : 128;
 

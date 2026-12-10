@@ -6,12 +6,21 @@
 
 import path from "node:path";
 import { resolveSpecDraftModelPath } from "../../shared/defaults";
+import { LOAD_PRESET_BOUNDS } from "../../shared/presetBounds";
 import type { LoadModelRequest, ModelLoadConfig, ThinkingTagConfig } from "../../shared/types";
 import { AutonameError, triggerAutoname } from "../autoname";
 import type { getHardwareInfo } from "../hardwareProbe";
-import { getServerStatus, LoadCancelledError, loadModel, requestUnloadModel } from "../llamaServer";
+import {
+  getActiveLoraAdapters,
+  getServerStatus,
+  LoadCancelledError,
+  loadModel,
+  requestUnloadModel,
+  setActiveLoraAdapters,
+} from "../llamaServer";
 import { logError, logWarn } from "../logger";
 import type { ModelRefreshCoordinator } from "../modelRefreshCoordinator";
+import { scanLoraAdapters } from "../modelScanner";
 import { optimizeLoadConfig } from "../optimizer";
 import { getMetadataForPath } from "../persistence/chatRepo";
 import { assertWritableLoadPresetConfig, PresetValidationError } from "../persistence/presetRepo";
@@ -68,6 +77,12 @@ export async function handleServerRoutes(
       emitBroadcast: true,
     });
     return jsonResponse(models);
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/loras") {
+    const currentSettings = await loadSettings();
+    const adapters = await scanLoraAdapters(currentSettings.modelsPath);
+    return jsonResponse(adapters);
   }
 
   if (req.method === "POST" && url.pathname === "/api/server/load") {
@@ -140,7 +155,9 @@ export async function handleServerRoutes(
       };
       const models = await deps.modelCoordinator.getModelsSnapshot(curSettings.modelsPath);
       const selectedModel = models.find((model) => model.primaryPath === modelPath);
-      if (selectedModel?.mmProjPath) {
+      if (loadConfig.loadMmproj === false) {
+        delete loadConfig.mmProjPath;
+      } else if (selectedModel?.mmProjPath) {
         loadConfig.mmProjPath = selectedModel.mmProjPath;
       }
       const resolvedDraftPath = resolveSpecDraftModelPath(
@@ -185,6 +202,61 @@ export async function handleServerRoutes(
 
   if (req.method === "GET" && url.pathname === "/api/server/status") {
     return jsonResponse(getServerStatus());
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/server/lora-adapters") {
+    try {
+      return jsonResponse(await getActiveLoraAdapters());
+    } catch (err: unknown) {
+      return routeErrorResponse(err, "Failed to query active LoRA adapters.");
+    }
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/server/lora-adapters") {
+    let rawBody: unknown;
+    try {
+      rawBody = await req.json();
+    } catch {
+      return badRequest("Invalid JSON payload for LoRA adapter update.");
+    }
+    const entries = Array.isArray(rawBody)
+      ? rawBody
+      : typeof rawBody === "object" &&
+          rawBody !== null &&
+          Array.isArray((rawBody as Record<string, unknown>)["adapters"])
+        ? ((rawBody as Record<string, unknown>)["adapters"] as unknown[])
+        : null;
+    if (!entries) {
+      return badRequest('Expected an array or { "adapters": [...] } of { id, scale } objects.');
+    }
+    const updates: Array<{ id: number; scale: number }> = [];
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return badRequest(`adapters[${i}] must be an object with numeric id and scale.`);
+      }
+      const rec = entry as Record<string, unknown>;
+      if (typeof rec["id"] !== "number" || !Number.isInteger(rec["id"]) || rec["id"] < 0) {
+        return badRequest(`adapters[${i}].id must be a non-negative integer.`);
+      }
+      if (
+        typeof rec["scale"] !== "number" ||
+        !Number.isFinite(rec["scale"]) ||
+        rec["scale"] < LOAD_PRESET_BOUNDS.loraScale.min ||
+        rec["scale"] > LOAD_PRESET_BOUNDS.loraScale.max
+      ) {
+        return badRequest(
+          `adapters[${i}].scale must be between ${LOAD_PRESET_BOUNDS.loraScale.min} and ${LOAD_PRESET_BOUNDS.loraScale.max}.`,
+        );
+      }
+      updates.push({ id: rec["id"], scale: rec["scale"] });
+    }
+    try {
+      const latest = await setActiveLoraAdapters(updates);
+      return jsonResponse(latest);
+    } catch (err: unknown) {
+      return routeErrorResponse(err, "Failed to apply LoRA adapter scales.");
+    }
   }
 
   if (req.method === "GET" && url.pathname === "/api/runtime/usage") {

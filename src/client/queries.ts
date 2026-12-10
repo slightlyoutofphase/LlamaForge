@@ -11,6 +11,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import * as api from "./api";
+import { clearComposerDraft } from "./components/chat/InputBar";
 import { queryKeys } from "./queryKeys";
 import { useAppStore } from "./store";
 
@@ -116,7 +117,10 @@ export function useDeleteChat() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: api.deleteChat,
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["chats"] }),
+    onSuccess: (_, id) => {
+      clearComposerDraft(id);
+      return qc.invalidateQueries({ queryKey: ["chats"] });
+    },
   });
 }
 
@@ -141,7 +145,7 @@ export function useBranchChat() {
  */
 export function useRegenerateChat() {
   return useMutation({
-    mutationFn: api.regenerateChat,
+    mutationFn: (id: string) => api.regenerateChat(id),
   });
 }
 
@@ -283,6 +287,49 @@ export function useDeleteLoadPreset() {
   return useMutation({
     mutationFn: api.deleteLoadPreset,
     onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.presetsLoad() }),
+  });
+}
+
+/**
+ * Hook to retrieve local GGUF LoRA adapters discovered in the configured models directory.
+ *
+ * @returns A query object containing discovered {@link import("../shared/types").DiscoveredLoraAdapter} entries.
+ */
+export function useDiscoveredLoras() {
+  return useQuery({
+    queryKey: queryKeys.loras(),
+    queryFn: ({ signal }) => api.fetchDiscoveredLoras(signal),
+    staleTime: 30_000,
+  });
+}
+
+/**
+ * Hook to read active runtime LoRA adapters from the currently running llama-server.
+ *
+ * @param enabled - Only queries when a model server with LoRAs is running.
+ * @returns Query object containing {@link import("../shared/types").RuntimeLoraAdapter} entries.
+ */
+export function useActiveLoraAdapters(enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.activeLoras(),
+    queryFn: ({ signal }) => api.fetchActiveLoraAdapters(signal),
+    enabled,
+    staleTime: 10_000,
+  });
+}
+
+/**
+ * Mutation hook to update active LoRA adapter scales live without reloading the model.
+ *
+ * @returns Mutation object for updating live LoRA scales.
+ */
+export function useUpdateActiveLoraAdapters() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: api.updateActiveLoraAdapters,
+    onSuccess: (latest) => {
+      qc.setQueryData(queryKeys.activeLoras(), latest);
+    },
   });
 }
 

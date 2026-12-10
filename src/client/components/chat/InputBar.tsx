@@ -3,7 +3,7 @@
  * Provides the main chat input bar, handling file uploads and text entry.
  */
 
-import { Loader2, Paperclip, Plus, Send, X } from "lucide-react";
+import { Bot, Loader2, Paperclip, Plus, Send, X } from "lucide-react";
 import type React from "react";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useDropzone } from "react-dropzone";
@@ -17,6 +17,115 @@ interface PendingAttachment {
 
 const MAX_COMPOSER_FILES = 5;
 const MAX_COMPOSER_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_STORED_DRAFTS = 100;
+const DRAFTS_STORAGE_KEY = "llamaforge:composer-drafts";
+
+/** Bounded in-memory LRU cache of unsent text drafts keyed by conversation id. */
+const composerDrafts = new Map<string, string>();
+let hydratedDraftsFromStorage = false;
+
+/**
+ * Hydrates unsent composer drafts from `sessionStorage` once per page session.
+ *
+ * @returns No return value.
+ */
+function ensureDraftsHydrated(): void {
+  if (hydratedDraftsFromStorage) return;
+  hydratedDraftsFromStorage = true;
+  try {
+    const raw = window.sessionStorage?.getItem(DRAFTS_STORAGE_KEY);
+    if (!raw) return;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
+    for (const [id, text] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof text === "string" && text.length > 0 && composerDrafts.size < MAX_STORED_DRAFTS) {
+        composerDrafts.set(id, text);
+      }
+    }
+  } catch {
+    // Storage may be unavailable in restricted or test environments.
+  }
+}
+
+/**
+ * Persists the current composer draft map to `sessionStorage` on a best-effort basis.
+ *
+ * @returns No return value.
+ */
+function persistDraftsToStorage(): void {
+  try {
+    const obj: Record<string, string> = {};
+    for (const [id, text] of composerDrafts.entries()) {
+      obj[id] = text;
+    }
+    window.sessionStorage?.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(obj));
+  } catch {
+    // Ignore quota or storage errors.
+  }
+}
+
+/**
+ * Reads the saved unsent text draft for a conversation.
+ *
+ * @param conversationId - Active chat id.
+ * @returns Stored draft text, or an empty string when none exists.
+ */
+function readComposerDraft(conversationId: string | undefined): string {
+  if (!conversationId) return "";
+  ensureDraftsHydrated();
+  return composerDrafts.get(conversationId) ?? "";
+}
+
+/**
+ * Stores or clears the unsent text draft for a conversation.
+ *
+ * @param conversationId - Active chat id.
+ * @param text - Current composer text.
+ * @returns No return value.
+ */
+function writeComposerDraft(conversationId: string | undefined, text: string): void {
+  if (!conversationId) return;
+  ensureDraftsHydrated();
+  composerDrafts.delete(conversationId);
+  if (text.length > 0) {
+    composerDrafts.set(conversationId, text);
+    while (composerDrafts.size > MAX_STORED_DRAFTS) {
+      const oldestKey = composerDrafts.keys().next().value;
+      if (oldestKey === undefined) break;
+      composerDrafts.delete(oldestKey);
+    }
+  }
+  persistDraftsToStorage();
+}
+
+/**
+ * Removes any saved unsent composer draft for the given chat id (e.g. after send or delete).
+ *
+ * @param conversationId - Chat id whose draft should be cleared.
+ * @returns No return value.
+ */
+export function clearComposerDraft(conversationId: string | undefined): void {
+  if (!conversationId) return;
+  ensureDraftsHydrated();
+  if (composerDrafts.delete(conversationId)) {
+    persistDraftsToStorage();
+  }
+}
+
+/**
+ * Clears all stored unsent composer drafts (primarily for test isolation).
+ *
+ * @returns No return value.
+ */
+export function clearAllComposerDrafts(): void {
+  composerDrafts.clear();
+  hydratedDraftsFromStorage = true;
+  try {
+    window.sessionStorage?.removeItem(DRAFTS_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+}
 /** Stable MIME allowlist passed to `useDropzone` so renders never churn its config object. */
 const COMPOSER_ACCEPT: Record<string, string[]> = {
   "image/*": [],
@@ -76,6 +185,8 @@ function revokePreviewUrl(previewUrl: string | null) {
 interface InputBarProps {
   /** Callback fired when the user submits a message and attachments. */
   onSend: (content: string, files: File[]) => void | Promise<void>;
+  /** Optional callback fired when the user submits an assistant prefill turn. */
+  onPrefill?: ((content: string, generate: boolean) => void | Promise<void>) | undefined;
   /** Whether the model is currently generating a response. */
   isGenerating: boolean;
   /** True while the send POST is in flight and Stop should not be offered. */
@@ -104,6 +215,7 @@ interface InputBarProps {
  */
 export const InputBar = memo(function InputBar({
   onSend,
+  onPrefill,
   isGenerating,
   isSending = false,
   isActive,
@@ -112,10 +224,17 @@ export const InputBar = memo(function InputBar({
   historyLocked = false,
 }: InputBarProps) {
   const [files, setFiles] = useState<PendingAttachment[]>([]);
-  const [inputContent, setInputContent] = useState("");
+  const [inputContent, setInputContent] = useState(() => readComposerDraft(conversationId));
+  const [prefillMode, setPrefillMode] = useState(false);
+  const [prefillGenerate, setPrefillGenerate] = useState(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const filesRef = useRef<PendingAttachment[]>([]);
   const sendingRef = useRef(false);
+  const conversationIdRef = useRef(conversationId);
+
+  useEffect(() => {
+    conversationIdRef.current = conversationId;
+  }, [conversationId]);
 
   useEffect(() => {
     filesRef.current = files;
@@ -131,7 +250,8 @@ export const InputBar = memo(function InputBar({
 
   useEffect(() => {
     if (conversationId === undefined) return;
-    setInputContent("");
+    setInputContent(readComposerDraft(conversationId));
+    setPrefillMode(false);
     const previous = filesRef.current;
     filesRef.current = [];
     for (const file of previous) {
@@ -203,9 +323,29 @@ export const InputBar = memo(function InputBar({
    */
   const handleSend = async () => {
     if (sendingRef.current || !isActive || historyLocked || isGenerating || isSending) return;
+    if (prefillMode && onPrefill) {
+      if (!inputContent.trim()) return;
+      sendingRef.current = true;
+      const sentConversationId = conversationId;
+      const sentText = inputContent;
+      try {
+        await Promise.resolve(onPrefill(sentText, prefillGenerate));
+      } catch {
+        return;
+      } finally {
+        sendingRef.current = false;
+      }
+      clearComposerDraft(sentConversationId);
+      if (conversationIdRef.current === sentConversationId) {
+        setInputContent((current) => (current === sentText ? "" : current));
+        setPrefillMode(false);
+      }
+      return;
+    }
     if (!inputContent.trim() && filesRef.current.length === 0) return;
 
     sendingRef.current = true;
+    const sentConversationId = conversationId;
     const sentText = inputContent;
     const pendingFiles = [...filesRef.current];
     const sentIds = new Set(pendingFiles.map((item) => item.id));
@@ -219,7 +359,10 @@ export const InputBar = memo(function InputBar({
       sendingRef.current = false;
     }
 
-    setInputContent((current) => (current === sentText ? "" : current));
+    clearComposerDraft(sentConversationId);
+    if (conversationIdRef.current === sentConversationId) {
+      setInputContent((current) => (current === sentText ? "" : current));
+    }
     const kept: PendingAttachment[] = [];
     for (const item of filesRef.current) {
       if (sentIds.has(item.id)) {
@@ -263,7 +406,36 @@ export const InputBar = memo(function InputBar({
         </div>
       )}
 
-      {files.length > 0 && (
+      {prefillMode && onPrefill && (
+        <div
+          data-testid="prefill-banner"
+          className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-[var(--color-border)] bg-[var(--color-accent)]/10 text-xs rounded-t-2xl">
+          <div className="flex items-center gap-1.5 text-[var(--color-accent)] font-semibold">
+            <Bot size={14} />
+            <span>Assistant Prefill</span>
+          </div>
+          <div className="flex items-center gap-3">
+            <label className="flex items-center gap-1.5 text-[var(--color-text-secondary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={prefillGenerate}
+                onChange={(e) => setPrefillGenerate(e.target.checked)}
+                className="accent-[var(--color-accent)]"
+              />
+              <span>Continue generating</span>
+            </label>
+            <button
+              type="button"
+              aria-label="Exit assistant prefill mode"
+              onClick={() => setPrefillMode(false)}
+              className="p-0.5 rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-elevated)]">
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {files.length > 0 && !prefillMode && (
         <div className="flex flex-wrap gap-2 p-3 pb-0 max-h-32 overflow-y-auto">
           {files.map(({ id, file, previewUrl }) => (
             <div
@@ -309,11 +481,28 @@ export const InputBar = memo(function InputBar({
           type="button"
           aria-label="Attach files"
           onClick={open}
-          disabled={composerLocked || isGenerating || isSending}
-          className="p-2 text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-elevated)] rounded-xl transition-all mr-2 shrink-0 mb-1 disabled:opacity-50 disabled:cursor-not-allowed"
+          disabled={composerLocked || isGenerating || isSending || prefillMode}
+          className="p-2 text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-elevated)] rounded-xl transition-all mr-1 shrink-0 mb-1 disabled:opacity-50 disabled:cursor-not-allowed"
           title="Attach files (Images, Audio, Video, PDF, Text)">
           <Plus size={20} />
         </button>
+
+        {onPrefill && (
+          <button
+            type="button"
+            aria-label="Prefill assistant reply"
+            aria-pressed={prefillMode}
+            onClick={() => setPrefillMode((prev) => !prev)}
+            disabled={composerLocked || isGenerating || isSending}
+            className={`p-2 rounded-xl transition-all mr-2 shrink-0 mb-1 disabled:opacity-50 disabled:cursor-not-allowed ${
+              prefillMode
+                ? "bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                : "text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-elevated)]"
+            }`}
+            title="Prefill assistant reply: seed the opening words of the model's response">
+            <Bot size={18} />
+          </button>
+        )}
 
         <label htmlFor="chatInput" className="sr-only">
           Chat input
@@ -322,14 +511,20 @@ export const InputBar = memo(function InputBar({
           id="chatInput"
           ref={textareaRef}
           value={inputContent}
-          onChange={(e) => setInputContent(e.target.value)}
+          onChange={(e) => {
+            const next = e.target.value;
+            setInputContent(next);
+            writeComposerDraft(conversationId, next);
+          }}
           onKeyDown={handleKeyDown}
           placeholder={
             historyLocked
               ? "Updating chat history..."
-              : isActive
-                ? "Type your message..."
-                : "Allocate a model to begin..."
+              : !isActive
+                ? "Allocate a model to begin..."
+                : prefillMode
+                  ? "Start the assistant's response (e.g. 'Sure, here is...')..."
+                  : "Type your message..."
           }
           disabled={composerLocked}
           className="flex-1 bg-transparent border-none focus:outline-none resize-none py-3 px-1 min-h-[44px] max-h-[200px] text-[var(--color-text-primary)] placeholder-[var(--color-text-muted)] w-full disabled:opacity-50 disabled:cursor-not-allowed"

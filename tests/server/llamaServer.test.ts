@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import * as ggufReader from "../../src/server/ggufReader";
 import {
+  applyLoadedLoraScales,
   buildArgs,
   clearBootLogs,
   consumeLogs,
@@ -25,6 +26,7 @@ import {
 } from "../../src/server/llamaServer";
 import { getAppDataDir } from "../../src/server/persistence/db";
 import { GEMMA4_FOLLOWUP_THOUGHT_MARKER } from "../../src/shared/gemma4ChatTemplate";
+import { formatLlamaServerCommand } from "../../src/shared/llamaArgs";
 import type { ModelLoadConfig } from "../../src/shared/types";
 
 const baseConfig: ModelLoadConfig = {
@@ -68,6 +70,15 @@ describe("llamaServer", () => {
     expect(args[args.indexOf("--n-gpu-layers") + 1]).toBe("33");
     const allLayers = buildArgs({ ...config, gpuLayers: -1 }, 12345);
     expect(allLayers[allLayers.indexOf("--n-gpu-layers") + 1]).toBe("all");
+    const explicitAllLayers = buildArgs({ ...config, gpuLayers: "all" }, 12345);
+    expect(explicitAllLayers[explicitAllLayers.indexOf("--n-gpu-layers") + 1]).toBe("all");
+    const autoLayers = buildArgs({ ...config, gpuLayers: "auto" }, 12345);
+    expect(autoLayers[autoLayers.indexOf("--n-gpu-layers") + 1]).toBe("auto");
+    expect(args).not.toContain("--fit");
+    expect(args).not.toContain("--cpu-moe");
+    expect(args).not.toContain("--n-cpu-moe");
+    expect(args).not.toContain("--moe-cache-mib");
+    expect(args).not.toContain("--moe-cache-cpu-share");
 
     expect(args).toContain("--load-mode");
     expect(args[args.indexOf("--load-mode") + 1]).toBe("mmap+mlock");
@@ -192,6 +203,186 @@ describe("llamaServer", () => {
       expect(args[args.indexOf("--spec-type") + 1]).toBe(testCase.specType);
       expect(args[args.indexOf("--spec-draft-model") + 1]).toBe(testCase.draftPath);
     }
+  });
+
+  it("emits --fit and MoE offloading flags cleanly without redundant cache share", () => {
+    const cpuMoeArgs = buildArgs(
+      {
+        ...baseConfig,
+        gpuLayers: -1,
+        fit: "off",
+        cpuMoe: true,
+        nCpuMoe: 12,
+        moeCacheMib: 2048,
+        moeCacheCpuShare: 0.9,
+      },
+      8080,
+    );
+    expect(cpuMoeArgs[cpuMoeArgs.indexOf("--fit") + 1]).toBe("off");
+    expect(cpuMoeArgs).toContain("--cpu-moe");
+    expect(cpuMoeArgs).not.toContain("--n-cpu-moe");
+    expect(cpuMoeArgs[cpuMoeArgs.indexOf("--moe-cache-mib") + 1]).toBe("2048");
+    expect(cpuMoeArgs[cpuMoeArgs.indexOf("--moe-cache-cpu-share") + 1]).toBe("0.9");
+
+    const partialMoeArgs = buildArgs(
+      {
+        ...baseConfig,
+        gpuLayers: -1,
+        fit: "on",
+        cpuMoe: false,
+        nCpuMoe: 24,
+        moeCacheMib: 0,
+        moeCacheCpuShare: 0.9,
+      },
+      8080,
+    );
+    expect(partialMoeArgs[partialMoeArgs.indexOf("--fit") + 1]).toBe("on");
+    expect(partialMoeArgs).not.toContain("--cpu-moe");
+    expect(partialMoeArgs[partialMoeArgs.indexOf("--n-cpu-moe") + 1]).toBe("24");
+    expect(partialMoeArgs).not.toContain("--moe-cache-mib");
+    expect(partialMoeArgs).not.toContain("--moe-cache-cpu-share");
+  });
+
+  it("emits --lora with comma-separated paths and uses --lora-init-without-apply for custom scales", () => {
+    const unitScaleArgs = buildArgs(
+      {
+        ...baseConfig,
+        loraAdapters: [
+          { path: "D:\\Models\\sompoa.gguf", scale: 1, enabled: true },
+          { path: "D:\\Models\\disabled.gguf", scale: 0.5, enabled: false },
+        ],
+      },
+      8080,
+    );
+    expect(unitScaleArgs[unitScaleArgs.indexOf("--lora") + 1]).toBe("D:\\Models\\sompoa.gguf");
+    expect(unitScaleArgs).not.toContain("--lora-scaled");
+    expect(unitScaleArgs).not.toContain("--lora-init-without-apply");
+
+    const customScaleArgs = buildArgs(
+      {
+        ...baseConfig,
+        loraAdapters: [
+          { path: "D:\\Models\\sompoa.gguf", scale: 0.8, enabled: true },
+          { path: "D:\\Models\\gutenberg.gguf", scale: 0.4, enabled: true },
+        ],
+      },
+      8080,
+    );
+    expect(customScaleArgs[customScaleArgs.indexOf("--lora") + 1]).toBe(
+      "D:\\Models\\sompoa.gguf,D:\\Models\\gutenberg.gguf",
+    );
+    expect(customScaleArgs).toContain("--lora-init-without-apply");
+    expect(customScaleArgs).not.toContain("--lora-scaled");
+  });
+
+  it("applyLoadedLoraScales reads loaded adapter IDs and posts exact configured scales", async () => {
+    const originalFetch = globalThis.fetch;
+    let postedBody: unknown = null;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/lora-adapters") && (!init?.method || init.method === "GET")) {
+        return new Response(
+          JSON.stringify([
+            { id: 0, path: "d:/models/sompoa.gguf", scale: 0 },
+            { id: 1, path: "d:/models/gutenberg.gguf", scale: 0 },
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/lora-adapters") && init?.method === "POST") {
+        postedBody = JSON.parse(String(init.body));
+        return new Response("{}", { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      await applyLoadedLoraScales(18080, [
+        { path: "D:\\Models\\sompoa.gguf", scale: 0.75, enabled: true },
+        { path: "D:\\Models\\gutenberg.gguf", scale: 0.35, enabled: true },
+      ]);
+      expect(postedBody).toEqual([
+        { id: 0, scale: 0.75 },
+        { id: 1, scale: 0.35 },
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handles loadMmproj false, cacheRamMib, and CLI command formatting", () => {
+    const withProjector = buildArgs(
+      {
+        ...baseConfig,
+        mmProjPath: "D:\\My Models\\mmproj.gguf",
+        loadMmproj: true,
+        cacheRamMib: 1024,
+      },
+      8080,
+    );
+    expect(withProjector[withProjector.indexOf("--mmproj") + 1]).toBe("D:\\My Models\\mmproj.gguf");
+    expect(withProjector[withProjector.indexOf("--cache-ram") + 1]).toBe("1024");
+
+    const withoutProjector = buildArgs(
+      {
+        ...baseConfig,
+        mmProjPath: "D:\\My Models\\mmproj.gguf",
+        loadMmproj: false,
+        cacheRamMib: 0,
+      },
+      8080,
+    );
+    expect(withoutProjector).not.toContain("--mmproj");
+    expect(withoutProjector[withoutProjector.indexOf("--cache-ram") + 1]).toBe("0");
+
+    const unlimitedCache = buildArgs({ ...baseConfig, cacheRamMib: -1 }, 8080);
+    expect(unlimitedCache[unlimitedCache.indexOf("--cache-ram") + 1]).toBe("-1");
+    expect(buildArgs(baseConfig, 8080)).not.toContain("--cache-ram");
+
+    const formatted = formatLlamaServerCommand(withProjector);
+    expect(formatted).toContain('"D:\\My Models\\mmproj.gguf"');
+    expect(formatted).toContain("--cache-ram 1024");
+  });
+
+  it("emits --fit-target, --n-cpu-ffn, and --slot-save-path according to load config", () => {
+    const tuned = buildArgs(
+      {
+        ...baseConfig,
+        gpuLayers: "auto",
+        fit: "on",
+        fitTargetMib: 384,
+        nCpuFfn: 8,
+        slotCacheEnabled: true,
+      },
+      8080,
+    );
+    expect(tuned[tuned.indexOf("--fit-target") + 1]).toBe("384");
+    expect(tuned[tuned.indexOf("--n-cpu-ffn") + 1]).toBe("8");
+    expect(tuned[tuned.indexOf("--slot-save-path") + 1]).toBe(
+      path.join(getAppDataDir(), "slot-cache"),
+    );
+
+    const fitOffAndNoSlot = buildArgs(
+      {
+        ...baseConfig,
+        fit: "off",
+        fitTargetMib: 384,
+        nCpuFfn: 0,
+        slotCacheEnabled: false,
+      },
+      8080,
+    );
+    expect(fitOffAndNoSlot).not.toContain("--fit-target");
+    expect(fitOffAndNoSlot).not.toContain("--n-cpu-ffn");
+    expect(fitOffAndNoSlot).not.toContain("--slot-save-path");
+
+    // Omitting slotCacheEnabled or gpuLayers must match llama-server defaults (disabled / auto).
+    expect(buildArgs(baseConfig, 8080)).not.toContain("--slot-save-path");
+    const omittedGpuLayers = buildArgs(
+      { ...baseConfig, gpuLayers: undefined as unknown as ModelLoadConfig["gpuLayers"] },
+      8080,
+    );
+    expect(omittedGpuLayers[omittedGpuLayers.indexOf("--n-gpu-layers") + 1]).toBe("auto");
   });
 
   it("omits speculative decoding flags when mode is off", () => {

@@ -316,4 +316,34 @@ describe("planModelLoad", () => {
       expect(bothGuard.reason).toBe("both");
     }
   });
+
+  it("strips mmProjPath and guards vision/audio chats when loadMmproj is false", () => {
+    const multimodalModel = model({
+      mmProjPath: "D:/models/mmproj.gguf",
+      metadata: ggufDisplayMetadata({ hasVisionEncoder: true, hasAudioEncoder: true }),
+    });
+    const textOnlyPreset = preset({
+      config: {
+        ...createDefaultLoadConfig(modelPath),
+        mmProjPath: "D:/models/mmproj.gguf",
+        loadMmproj: false,
+      },
+    });
+
+    const textPlan = planModelLoad(multimodalModel, textOnlyPreset, [textMessage("m1")]);
+    expect(textPlan.kind).toBe("load");
+    if (textPlan.kind === "load") {
+      expect(textPlan.request.loadMmproj).toBe(false);
+      expect(textPlan.request.mmProjPath).toBeUndefined();
+    }
+
+    const mediaPlan = planModelLoad(multimodalModel, textOnlyPreset, [
+      messageWith("m2", "image/png"),
+    ]);
+    expect(mediaPlan.kind).toBe("guard");
+    if (mediaPlan.kind === "guard") {
+      expect(mediaPlan.reason).toBe("vision");
+      expect(mediaPlan.request.mmProjPath).toBeUndefined();
+    }
+  });
 });

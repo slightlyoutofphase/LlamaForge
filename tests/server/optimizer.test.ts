@@ -201,4 +201,45 @@ describe("optimizer", () => {
     const config2 = optimizeLoadConfig(cpuOnlyHighRam, mockMeta);
     expect(config2.mlock).toBe(false);
   });
+
+  it("suggests gpuLayers auto with --fit on when an MoE model exceeds VRAM", () => {
+    const midGpu: HardwareInfo = {
+      cpuThreads: 8,
+      totalRamBytes: 24 * 1024 * 1024 * 1024,
+      gpus: [
+        {
+          name: "NVIDIA GTX 1660 Ti",
+          vramBytes: 6 * 1024 * 1024 * 1024,
+          backend: "cuda",
+        },
+      ],
+    };
+    const moeMeta: GgufDisplayMetadata = ggufDisplayMetadata({
+      architecture: "gemma4",
+      name: "Gemma 4 26B-A4B",
+      fileSizeBytes: 13.5 * 1024 * 1024 * 1024,
+      blockCount: 30,
+      expertCount: 128,
+      expertUsedCount: 8,
+      contextLength: 262144,
+      embeddingLength: 2816,
+      attentionHeadCount: 16,
+      attentionHeadCountKv: 8,
+    });
+
+    const config = optimizeLoadConfig(midGpu, moeMeta);
+    expect(config.gpuLayers).toBe("auto");
+    expect(config.fit).toBe("on");
+    expect(config.cpuMoe).toBe(false);
+    expect(config.nCpuMoe).toBe(0);
+    expect(config.kvCacheTypeK).toBe("q8_0");
+    expect(config.kvCacheTypeV).toBe("q8_0");
+    expect(config.flashAttn).toBe("on");
+    expect(config.batchSize).toBe(2048);
+    expect(config.mlock).toBe(false);
+
+    // When the same MoE model fits completely in a 24 GiB GPU, offload all layers directly.
+    const fullVramConfig = optimizeLoadConfig(mockHardware, moeMeta);
+    expect(fullVramConfig.gpuLayers).toBe(-1);
+  });
 });

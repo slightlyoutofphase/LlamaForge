@@ -3,7 +3,7 @@
  * Provides the MessageActions component for rendering interactive buttons below chat messages.
  */
 
-import { ArrowRight, Copy, Edit2, GitBranch, RefreshCw, Trash2 } from "lucide-react";
+import { ArrowRight, Copy, Edit2, GitBranch, MinusCircle, RefreshCw, Trash2 } from "lucide-react";
 import type React from "react";
 
 /**
@@ -22,6 +22,8 @@ interface MessageActionsProps {
   onContinue?: (() => void) | undefined;
   /** Triggered when the user clicks the copy contents button. */
   onCopy?: (() => void) | undefined;
+  /** Triggered when the user clicks single-message delete (keeps subsequent turns). */
+  onDeleteSingle?: (() => void) | undefined;
   /** Triggered when the user clicks the delete button. */
   onDelete?: () => void;
   /**
@@ -44,6 +46,7 @@ export function MessageActions({
   onRegenerate,
   onContinue,
   onCopy,
+  onDeleteSingle,
   onDelete,
   locked = false,
 }: MessageActionsProps) {
@@ -83,6 +86,14 @@ export function MessageActions({
         />
       )}
 
+      {onDeleteSingle && (
+        <ActionBtn
+          icon={<MinusCircle size={14} className="text-amber-400" />}
+          onClick={onDeleteSingle}
+          title="Delete this message only"
+          disabled={locked}
+        />
+      )}
       <ActionBtn
         icon={<Trash2 size={14} className="text-red-400" />}
         onClick={onDelete}

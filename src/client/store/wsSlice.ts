@@ -64,6 +64,7 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
         void queryClient.invalidateQueries({ queryKey: queryKeys.presetsInference() });
         void queryClient.invalidateQueries({ queryKey: queryKeys.presetsSystem() });
         void queryClient.invalidateQueries({ queryKey: queryKeys.tools() });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.loras() });
         void queryClient.invalidateQueries({ queryKey: queryKeys.settings() });
         void queryClient.invalidateQueries({ queryKey: ["chats"] });
       }
@@ -334,6 +335,15 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
                   if (frame.fullRawContent !== undefined) nextMsg.rawContent = frame.fullRawContent;
                   if (frame.fullThinking !== undefined)
                     nextMsg.thinkingContent = frame.fullThinking;
+                  if (frame.swipes !== undefined) {
+                    if (frame.swipes.length > 0) {
+                      nextMsg.swipes = frame.swipes;
+                      nextMsg.activeSwipeIndex = frame.activeSwipeIndex ?? 0;
+                    } else {
+                      delete nextMsg.swipes;
+                      delete nextMsg.activeSwipeIndex;
+                    }
+                  }
                   nextMsg.metrics = messageMetrics;
                   nextMessages[targetIndex] = nextMsg;
                 }
@@ -476,10 +486,13 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
                   (message) =>
                     message.id.startsWith("temp-") && message.role === frame.message.role,
                 );
-                const alreadyPresent = state.messages.some(
+                const existingIndex = reconciled.findIndex(
                   (message) => message.id === frame.message.id,
                 );
-                if (!alreadyPresent) {
+                const alreadyPresent = existingIndex >= 0;
+                if (alreadyPresent) {
+                  reconciled[existingIndex] = frame.message;
+                } else {
                   reconciled.push(frame.message);
                 }
                 return {

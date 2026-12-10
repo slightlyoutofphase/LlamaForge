@@ -9,7 +9,7 @@ import {
   seededLoadContextSize,
 } from "../../shared/defaults";
 import { applyImageTokenBatchFloor } from "../../shared/imageTokens";
-import { LOAD_PRESET_BOUNDS } from "../../shared/presetBounds";
+import { INFERENCE_PRESET_BOUNDS, LOAD_PRESET_BOUNDS } from "../../shared/presetBounds";
 import {
   allocateUniqueName,
   assignUniquePresetNames,
@@ -20,11 +20,16 @@ import {
 import { analyzeTemplateCapabilities, modelPathsMatch } from "../../shared/templateCapabilities";
 import { detectThinkingConfig } from "../../shared/thinkingTags";
 import {
+  DEFAULT_SAMPLER_ORDER,
   SPECULATIVE_DECODE_TYPES,
+  type GpuLayersValue,
   type InferencePreset,
   type LoadPreset,
   type LoadPresetUpdate,
+  type LoraAdapterConfig,
+  type MemoryFitMode,
   type ModelLoadConfig,
+  type SamplerName,
   type SystemPromptPreset,
 } from "../../shared/types";
 import { logInfo, logWarn } from "../logger";
@@ -46,6 +51,8 @@ export class PresetValidationError extends Error {
 const LOAD_CONFIG_KEYS = new Set([
   "modelPath",
   "mmProjPath",
+  "loadMmproj",
+  "loraAdapters",
   "specType",
   "specDraftModelPath",
   "specDraftNMax",
@@ -54,6 +61,13 @@ const LOAD_CONFIG_KEYS = new Set([
   "contextSize",
   "contextShift",
   "gpuLayers",
+  "fit",
+  "fitTargetMib",
+  "nCpuFfn",
+  "cpuMoe",
+  "nCpuMoe",
+  "moeCacheMib",
+  "moeCacheCpuShare",
   "threads",
   "batchSize",
   "microBatchSize",
@@ -71,6 +85,8 @@ const LOAD_CONFIG_KEYS = new Set([
   "swaFull",
   "noKvOffload",
   "cacheReuse",
+  "cacheRamMib",
+  "slotCacheEnabled",
   "contextCheckpoints",
   "mainGpu",
   "tensorSplit",
@@ -97,8 +113,11 @@ const KV_CACHE_TYPES = new Set([
 ]);
 const ROPE_SCALING_TYPES = new Set(["none", "linear", "yarn"]);
 const FLASH_ATTN_TYPES = new Set(["on", "off", "auto"]);
+const FIT_MODES = new Set(["on", "off"]);
 const SPEC_TYPES = new Set<string>(SPECULATIVE_DECODE_TYPES);
 const NUMA_TYPES = new Set(["distribute", "isolate", "numactl"]);
+const REMOTE_URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const MAX_LORA_ADAPTERS = 32;
 
 type ParsedLoadPresetPayload = {
   config: LoadPreset["config"];
@@ -258,6 +277,129 @@ function readEnumField<T extends string>(
 }
 
 /**
+ * Reads a GPU layer offload value (`"auto"`, `"all"`, or an integer layer count).
+ *
+ * @param value - Raw field value.
+ * @param strict - Whether invalid values throw instead of being dropped.
+ * @returns Normalized {@link GpuLayersValue}, or `undefined` when absent or dropped.
+ */
+function readGpuLayersField(value: unknown, strict: boolean): GpuLayersValue | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (value === "auto" || value === "all") return value;
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return readNumberField(value, "gpuLayers", {
+      ...LOAD_PRESET_BOUNDS.gpuLayers,
+      strict,
+    });
+  }
+  if (strict) {
+    throw new PresetValidationError(
+      `Load preset config field "gpuLayers" must be "auto", "all", or an integer between ${LOAD_PRESET_BOUNDS.gpuLayers.min} and ${LOAD_PRESET_BOUNDS.gpuLayers.max}.`,
+    );
+  }
+  return undefined;
+}
+
+/**
+ * Reads and validates the `loraAdapters` list on a load preset.
+ *
+ * Enforces local-only paths without commas (llama-server splits `--lora` on `,`),
+ * finite scales within {@link LOAD_PRESET_BOUNDS.loraScale}, and no duplicate paths.
+ *
+ * @param value - Raw `loraAdapters` payload value.
+ * @param strict - Whether malformed entries throw instead of being dropped.
+ * @returns Normalized adapter list, or `undefined` when absent or dropped.
+ */
+function readLoraAdapters(value: unknown, strict: boolean): LoraAdapterConfig[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) {
+    if (strict) {
+      throw new PresetValidationError('Load preset config field "loraAdapters" must be an array.');
+    }
+    return undefined;
+  }
+  if (strict && value.length > MAX_LORA_ADAPTERS) {
+    throw new PresetValidationError(
+      `Load preset config field "loraAdapters" supports at most ${MAX_LORA_ADAPTERS} adapters.`,
+    );
+  }
+
+  const normalized: LoraAdapterConfig[] = [];
+  for (let i = 0; i < Math.min(value.length, MAX_LORA_ADAPTERS); i++) {
+    const entry = value[i];
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      if (strict) {
+        throw new PresetValidationError(
+          `Load preset config field "loraAdapters[${i}]" must be an object.`,
+        );
+      }
+      continue;
+    }
+    const candidate = entry as Record<string, unknown>;
+    const rawPath = candidate["path"];
+    if (typeof rawPath !== "string" || !rawPath.trim()) {
+      if (strict) {
+        throw new PresetValidationError(
+          `Load preset config field "loraAdapters[${i}].path" must be a non-empty local path.`,
+        );
+      }
+      continue;
+    }
+    const trimmedPath = rawPath.trim();
+    if (REMOTE_URI_SCHEME_RE.test(trimmedPath)) {
+      if (strict) {
+        throw new PresetValidationError(
+          `Load preset config field "loraAdapters[${i}].path" must be a local filesystem path.`,
+        );
+      }
+      continue;
+    }
+    if (trimmedPath.includes(",")) {
+      if (strict) {
+        throw new PresetValidationError(
+          `Load preset config field "loraAdapters[${i}].path" cannot contain commas (",") because llama-server separates multiple adapters by comma.`,
+        );
+      }
+      continue;
+    }
+    if (normalized.some((existing) => modelPathsMatch(existing.path, trimmedPath))) {
+      if (strict) {
+        throw new PresetValidationError(
+          `Load preset config field "loraAdapters[${i}].path" duplicates an existing adapter path.`,
+        );
+      }
+      continue;
+    }
+
+    const rawScale = candidate["scale"];
+    const scale =
+      rawScale === undefined && !strict
+        ? 1
+        : readNumberField(rawScale, `loraAdapters[${i}].scale`, {
+            ...LOAD_PRESET_BOUNDS.loraScale,
+            strict,
+          });
+    if (scale === undefined) {
+      if (strict) {
+        throw new PresetValidationError(
+          `Load preset config field "loraAdapters[${i}].scale" must be a finite number between ${LOAD_PRESET_BOUNDS.loraScale.min} and ${LOAD_PRESET_BOUNDS.loraScale.max}.`,
+        );
+      }
+      continue;
+    }
+
+    const enabled = readBooleanField(candidate["enabled"], `loraAdapters[${i}].enabled`, strict);
+    normalized.push({
+      path: trimmedPath,
+      scale,
+      enabled: enabled ?? true,
+    });
+  }
+
+  return normalized;
+}
+
+/**
  * Reads a tensor-split array from a load-preset config.
  *
  * @param value - Raw field value.
@@ -318,6 +460,8 @@ function normalizeLoadPresetConfig(
 
   assign("modelPath", readStringField(rawConfig["modelPath"], "modelPath", strict));
   assign("mmProjPath", readStringField(rawConfig["mmProjPath"], "mmProjPath", strict));
+  assign("loadMmproj", readBooleanField(rawConfig["loadMmproj"], "loadMmproj", strict));
+  assign("loraAdapters", readLoraAdapters(rawConfig["loraAdapters"], strict));
   assign(
     "specType",
     readEnumField<NonNullable<ModelLoadConfig["specType"]>>(
@@ -366,10 +510,45 @@ function normalizeLoadPresetConfig(
     }),
   );
   assign("contextShift", readBooleanField(rawConfig["contextShift"], "contextShift", strict));
+  assign("gpuLayers", readGpuLayersField(rawConfig["gpuLayers"], strict));
+  assign("fit", readEnumField<MemoryFitMode>(rawConfig["fit"], "fit", FIT_MODES, strict));
   assign(
-    "gpuLayers",
-    readNumberField(rawConfig["gpuLayers"], "gpuLayers", {
-      ...LOAD_PRESET_BOUNDS.gpuLayers,
+    "fitTargetMib",
+    readNumberField(rawConfig["fitTargetMib"], "fitTargetMib", {
+      ...LOAD_PRESET_BOUNDS.fitTargetMib,
+      strict,
+    }),
+  );
+  assign(
+    "nCpuFfn",
+    readNumberField(rawConfig["nCpuFfn"], "nCpuFfn", {
+      ...LOAD_PRESET_BOUNDS.nCpuFfn,
+      strict,
+    }),
+  );
+  const cpuMoe = readBooleanField(rawConfig["cpuMoe"], "cpuMoe", strict);
+  const rawNCpuMoe = readNumberField(rawConfig["nCpuMoe"], "nCpuMoe", {
+    ...LOAD_PRESET_BOUNDS.nCpuMoe,
+    strict,
+  });
+  if (strict && cpuMoe === true && rawNCpuMoe !== undefined && rawNCpuMoe > 0) {
+    throw new PresetValidationError(
+      'Load preset config cannot enable both "cpuMoe" and a positive "nCpuMoe".',
+    );
+  }
+  assign("cpuMoe", cpuMoe);
+  assign("nCpuMoe", cpuMoe === true && rawNCpuMoe !== undefined && rawNCpuMoe > 0 ? 0 : rawNCpuMoe);
+  assign(
+    "moeCacheMib",
+    readNumberField(rawConfig["moeCacheMib"], "moeCacheMib", {
+      ...LOAD_PRESET_BOUNDS.moeCacheMib,
+      strict,
+    }),
+  );
+  assign(
+    "moeCacheCpuShare",
+    readNumberField(rawConfig["moeCacheCpuShare"], "moeCacheCpuShare", {
+      ...LOAD_PRESET_BOUNDS.moeCacheCpuShare,
       strict,
     }),
   );
@@ -455,6 +634,17 @@ function normalizeLoadPresetConfig(
       ...LOAD_PRESET_BOUNDS.cacheReuse,
       strict,
     }),
+  );
+  assign(
+    "cacheRamMib",
+    readNumberField(rawConfig["cacheRamMib"], "cacheRamMib", {
+      ...LOAD_PRESET_BOUNDS.cacheRamMib,
+      strict,
+    }),
+  );
+  assign(
+    "slotCacheEnabled",
+    readBooleanField(rawConfig["slotCacheEnabled"], "slotCacheEnabled", strict),
   );
   assign(
     "contextCheckpoints",
@@ -564,12 +754,29 @@ const INFERENCE_NUMERIC_FIELDS: readonly string[] = Object.entries(createDefault
   .filter((entry): entry is [string, number] => typeof entry[1] === "number")
   .map(([key]) => key);
 
+const VALID_SAMPLER_NAMES = new Set<string>(DEFAULT_SAMPLER_ORDER);
+
 /**
- * Rejects inference-preset writes that store null or non-finite sampling numbers.
+ * Validates and filters a stored sampler chain array into valid {@link SamplerName} entries.
+ *
+ * @param value - Raw sampler list value from persistence or HTTP body.
+ * @returns Sanitized non-empty sampler list, or `undefined` when empty/unset.
+ */
+function sanitizeSamplers(value: unknown): SamplerName[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const filtered = value.filter(
+    (entry): entry is SamplerName => typeof entry === "string" && VALID_SAMPLER_NAMES.has(entry),
+  );
+  return filtered.length > 0 ? filtered : undefined;
+}
+
+/**
+ * Rejects inference-preset writes that store null or non-finite sampling numbers,
+ * out-of-range top-n-sigma / reasoning budget values, or malformed sampler chains.
  *
  * @param body - Parsed JSON request body for create or update.
  * @returns No return value.
- * @throws {PresetValidationError} If a present numeric sampling field is not a finite number.
+ * @throws {PresetValidationError} If a present field fails validation.
  */
 export function assertWritableInferencePreset(body: unknown): void {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
@@ -581,6 +788,56 @@ export function assertWritableInferencePreset(body: unknown): void {
     const value = record[key];
     if (typeof value !== "number" || !Number.isFinite(value)) {
       throw new PresetValidationError(`${key} must be a finite number.`);
+    }
+  }
+  if (Object.hasOwn(record, "topNSigma") && record["topNSigma"] !== undefined) {
+    const val = record["topNSigma"];
+    if (
+      typeof val !== "number" ||
+      !Number.isFinite(val) ||
+      val < INFERENCE_PRESET_BOUNDS.topNSigma.min ||
+      val > INFERENCE_PRESET_BOUNDS.topNSigma.max
+    ) {
+      throw new PresetValidationError(
+        `topNSigma must be between ${INFERENCE_PRESET_BOUNDS.topNSigma.min} and ${INFERENCE_PRESET_BOUNDS.topNSigma.max}.`,
+      );
+    }
+  }
+  if (Object.hasOwn(record, "reasoningBudget") && record["reasoningBudget"] !== undefined) {
+    const val = record["reasoningBudget"];
+    if (
+      typeof val !== "number" ||
+      !Number.isInteger(val) ||
+      val < INFERENCE_PRESET_BOUNDS.reasoningBudget.min ||
+      val > INFERENCE_PRESET_BOUNDS.reasoningBudget.max
+    ) {
+      throw new PresetValidationError(
+        `reasoningBudget must be an integer between ${INFERENCE_PRESET_BOUNDS.reasoningBudget.min} and ${INFERENCE_PRESET_BOUNDS.reasoningBudget.max}.`,
+      );
+    }
+  }
+  if (
+    Object.hasOwn(record, "reasoningBudgetMessage") &&
+    record["reasoningBudgetMessage"] !== undefined &&
+    record["reasoningBudgetMessage"] !== null &&
+    typeof record["reasoningBudgetMessage"] !== "string"
+  ) {
+    throw new PresetValidationError("reasoningBudgetMessage must be a string.");
+  }
+  if (
+    Object.hasOwn(record, "samplers") &&
+    record["samplers"] !== undefined &&
+    record["samplers"] !== null
+  ) {
+    const rawSamplers = record["samplers"];
+    if (
+      !Array.isArray(rawSamplers) ||
+      rawSamplers.length === 0 ||
+      rawSamplers.some((entry) => typeof entry !== "string" || !VALID_SAMPLER_NAMES.has(entry))
+    ) {
+      throw new PresetValidationError(
+        `samplers must be a non-empty array of valid sampler names (${DEFAULT_SAMPLER_ORDER.join(", ")}).`,
+      );
     }
   }
 }
@@ -785,9 +1042,14 @@ function getInferencePresetsSync(): InferencePreset[] {
   return rows.map((r) => {
     const parsed = safeParse<Record<string, unknown>>(r.config_json, {});
     const { preserveThinking: _legacyPreserveThinking, ...config } = parsed;
+    const sanitizedSamplers = sanitizeSamplers(config["samplers"]);
+    const rawBudgetMsg = config["reasoningBudgetMessage"];
     return {
       ...createDefaultInferenceSampling(),
       ...config,
+      samplers: sanitizedSamplers,
+      reasoningBudgetMessage:
+        typeof rawBudgetMsg === "string" && rawBudgetMsg.length > 0 ? rawBudgetMsg : undefined,
       id: r.id,
       name: r.name,
       sourceModelPath: r.source_model_path || undefined,
@@ -1083,7 +1345,22 @@ export async function updateInferencePreset(
       ...configUpdates
     } = updates;
 
-    const newConfig = { ...currentConfig, ...configUpdates };
+    const newConfig: Record<string, unknown> = { ...currentConfig, ...configUpdates };
+    if (
+      Object.hasOwn(configUpdates, "samplers") &&
+      (configUpdates.samplers === null || configUpdates.samplers === undefined)
+    ) {
+      delete newConfig["samplers"];
+    }
+    if (
+      Object.hasOwn(configUpdates, "reasoningBudgetMessage") &&
+      (configUpdates.reasoningBudgetMessage === null ||
+        configUpdates.reasoningBudgetMessage === undefined ||
+        (typeof configUpdates.reasoningBudgetMessage === "string" &&
+          configUpdates.reasoningBudgetMessage.trim().length === 0))
+    ) {
+      delete newConfig["reasoningBudgetMessage"];
+    }
 
     const takenInferenceNames = listPresetNames("inference_presets", id);
     const newName = resolveStoredPresetName(

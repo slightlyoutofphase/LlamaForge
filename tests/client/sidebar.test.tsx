@@ -315,10 +315,10 @@ describe("ChatSidebar Component", () => {
       </QueryClientProvider>,
     );
 
-    const search = screen.getByPlaceholderText("Search activity...");
+    const search = screen.getByPlaceholderText("Search chats & messages...");
     search.focus();
     fireEvent.change(search, { target: { value: "a" } });
-    expect(document.activeElement).toBe(screen.getByPlaceholderText("Search activity..."));
+    expect(document.activeElement).toBe(screen.getByPlaceholderText("Search chats & messages..."));
   });
 
   it("filters chat history by search query", () => {
@@ -347,7 +347,7 @@ describe("ChatSidebar Component", () => {
       </QueryClientProvider>,
     );
 
-    fireEvent.change(screen.getByPlaceholderText("Search activity..."), {
+    fireEvent.change(screen.getByPlaceholderText("Search chats & messages..."), {
       target: { value: "shop" },
     });
 
@@ -1013,6 +1013,81 @@ describe("ChatSidebar Component", () => {
         isWaitingForToolApproval: false,
         notifications: [],
       });
+    }
+  });
+
+  it("keeps server FTS5 message-body search matches and supports Markdown export", async () => {
+    const exportedRequests: Array<{ url: string; body: unknown }> = [];
+    const originalFetch = globalThis.fetch;
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = mock(() => "blob:md") as typeof URL.createObjectURL;
+    URL.revokeObjectURL = mock(() => {}) as typeof URL.revokeObjectURL;
+
+    globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      exportedRequests.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null });
+      return new Response("# Untitled Session\n\n### USER\n\nhello", {
+        status: 200,
+        headers: { "Content-Type": "text/markdown" },
+      });
+    }) as unknown as typeof fetch;
+
+    mock.module("../../src/client/queries", () => ({
+      useInfiniteChats: (q?: string) => ({
+        data: {
+          pages: [
+            q === "quantum"
+              ? [{ id: "chat-fts", name: "Untitled Session", createdAt: 2000 }]
+              : [
+                  { id: "chat-fts", name: "Untitled Session", createdAt: 2000 },
+                  { id: "chat-other", name: "Cooking", createdAt: 1000 },
+                ],
+          ],
+        },
+        isLoading: false,
+        fetchNextPage: mock(),
+        hasNextPage: false,
+        isFetchingNextPage: false,
+      }),
+      useCreateChat: () => ({ mutate: mock(), isPending: false }),
+      useDeleteChat: () => ({ mutate: mock(), isPending: false }),
+      useUpdateChat: () => ({ mutate: mock(), isPending: false }),
+    }));
+    useAppStore.setState({ currentChatId: "chat-fts" });
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <ChatSidebar />
+        </QueryClientProvider>,
+      );
+
+      fireEvent.change(screen.getByPlaceholderText("Search chats & messages..."), {
+        target: { value: "quantum" },
+      });
+
+      // After the 200ms debounce, the server FTS5 match must stay visible even though its title doesn't say "quantum".
+      await waitFor(
+        () => {
+          expect(screen.getByText("Untitled Session")).toBeTruthy();
+          expect(screen.queryByText("Cooking")).toBeNull();
+        },
+        { timeout: 1000 },
+      );
+
+      // Export Markdown button posts format: "markdown"
+      const mdButtons = screen.getAllByRole("button", { name: "Export Markdown" });
+      fireEvent.click(mdButtons[0] as HTMLButtonElement);
+      await waitFor(() => {
+        expect(exportedRequests.some((r) => r.url === "/api/chats/chat-fts/export")).toBe(true);
+      });
+      expect(exportedRequests[0]?.body).toEqual({ format: "markdown" });
+    } finally {
+      globalThis.fetch = originalFetch;
+      URL.createObjectURL = originalCreateObjectURL;
+      URL.revokeObjectURL = originalRevokeObjectURL;
+      useAppStore.setState({ currentChatId: null });
     }
   });
 });

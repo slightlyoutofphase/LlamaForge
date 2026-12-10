@@ -12,6 +12,7 @@ import type {
   GgufDisplayMetadata,
   InferencePreset,
   ModelLoadConfig,
+  SamplerName,
 } from "../../shared/types";
 import { logDebug, logInfo, logVerbose } from "../logger";
 import {
@@ -85,6 +86,14 @@ export interface ChatCompletionRequestBody {
   xtc_probability: number;
   /** XTC probability threshold. */
   xtc_threshold: number;
+  /** Top-N-Sigma sampling cutoff (emitted when positive). */
+  top_n_sigma?: number | undefined;
+  /** Custom ordered sampler chain (emitted when overridden). */
+  samplers?: SamplerName[] | undefined;
+  /** Per-request reasoning/thinking token budget (`0` = immediate end, `N > 0` = token cap). */
+  reasoning_budget_tokens?: number | undefined;
+  /** Optional message injected before the end-of-thinking tag when reasoning budget runs out. */
+  reasoning_budget_message?: string | undefined;
   /** Deterministic RNG seed when explicitly configured. */
   seed?: number | undefined;
   /** Maximum predicted tokens (`-1` for unbounded). */
@@ -257,8 +266,10 @@ export async function prepareCompletionRequest(
 
   const architecture = modelMeta?.architecture;
   const lfm3 = (architecture ?? "").toLowerCase() === "lfm3";
-  const sendExtractedAudio =
-    !lfm3 && readIncludeVideoAudio() && modelMeta?.hasAudioEncoder !== false;
+  const projectorEnabled = serverConfig?.loadMmproj !== false;
+  const effectiveHasVision = projectorEnabled ? modelMeta?.hasVisionEncoder : false;
+  const effectiveHasAudio = projectorEnabled ? modelMeta?.hasAudioEncoder : false;
+  const sendExtractedAudio = !lfm3 && readIncludeVideoAudio() && effectiveHasAudio !== false;
   await attachPendingVideoSoundtracks(rawMessages, sendExtractedAudio);
   if (abortSignal.aborted) {
     return { aborted: true };
@@ -274,12 +285,8 @@ export async function prepareCompletionRequest(
   }
 
   const budgetFactors = await budgetFactorsForLoadedModel(port, serverConfig, architecture, {
-    ...(modelMeta?.hasVisionEncoder !== undefined
-      ? { hasVisionEncoder: modelMeta.hasVisionEncoder }
-      : {}),
-    ...(modelMeta?.hasAudioEncoder !== undefined
-      ? { hasAudioEncoder: modelMeta.hasAudioEncoder }
-      : {}),
+    ...(effectiveHasVision !== undefined ? { hasVisionEncoder: effectiveHasVision } : {}),
+    ...(effectiveHasAudio !== undefined ? { hasAudioEncoder: effectiveHasAudio } : {}),
     includeVideoAudio: sendExtractedAudio,
     chatTemplateKwargs: requestThinkingConfig.chat_template_kwargs,
   });
@@ -400,6 +407,31 @@ export async function prepareCompletionRequest(
     messages: apiMessages,
   };
 
+  if (
+    typeof infPreset?.topNSigma === "number" &&
+    Number.isFinite(infPreset.topNSigma) &&
+    infPreset.topNSigma > 0
+  ) {
+    requestBody.top_n_sigma = infPreset.topNSigma;
+  }
+  if (Array.isArray(infPreset?.samplers) && infPreset.samplers.length > 0) {
+    requestBody.samplers = infPreset.samplers;
+  }
+  if (
+    requestThinkingConfig.chat_template_kwargs.enable_thinking !== false &&
+    typeof infPreset?.reasoningBudget === "number" &&
+    Number.isFinite(infPreset.reasoningBudget) &&
+    Math.trunc(infPreset.reasoningBudget) >= 0
+  ) {
+    const budgetTokens = Math.trunc(infPreset.reasoningBudget);
+    requestBody.reasoning_budget_tokens = budgetTokens;
+    if (budgetTokens > 0) {
+      const budgetMsg = infPreset.reasoningBudgetMessage?.trim();
+      if (budgetMsg) {
+        requestBody.reasoning_budget_message = budgetMsg;
+      }
+    }
+  }
   if (requestTools) {
     requestBody.tools = requestTools;
   }
@@ -456,6 +488,10 @@ export async function prepareCompletionRequest(
       dry_sequence_breakers: requestBody.dry_sequence_breakers,
       xtc_probability: requestBody.xtc_probability,
       xtc_threshold: requestBody.xtc_threshold,
+      top_n_sigma: requestBody.top_n_sigma ?? null,
+      samplers: requestBody.samplers ?? null,
+      reasoning_budget_tokens: requestBody.reasoning_budget_tokens ?? null,
+      reasoning_budget_message: requestBody.reasoning_budget_message ?? null,
       seed: requestBody.seed ?? null,
       n_predict: requestBody.n_predict,
       stop: requestBody.stop,

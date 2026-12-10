@@ -8,15 +8,27 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { type Subprocess, spawn } from "bun";
-import { clampVideoFps, DEFAULT_VIDEO_FPS } from "../shared/defaults";
 import {
   ensureGemma4GenerationOpensThought,
   isGemma4EdgeModel,
   stripGemma4EmptyThoughtPrefill,
 } from "../shared/gemma4ChatTemplate";
-import { applyImageTokenBatchFloor, resolveImageMinTokens } from "../shared/imageTokens";
+import {
+  buildLlamaServerArgs,
+  needsPostBootLoraScaleApply,
+  resolveEnabledLoraAdapters,
+} from "../shared/llamaArgs";
+import { modelPathsMatch } from "../shared/templateCapabilities";
 import { isGemma4Architecture } from "../shared/thinkingTags";
-import type { LlamaServerStatus, ModelLoadConfig, ThinkingTagConfig } from "../shared/types";
+import type {
+  LlamaServerStatus,
+  LoraAdapterConfig,
+  ModelLoadConfig,
+  RuntimeLoraAdapter,
+  ThinkingTagConfig,
+} from "../shared/types";
+
+export { needsPostBootLoraScaleApply, resolveEnabledLoraAdapters };
 import { parseGgufMetadata } from "./ggufReader";
 import { logDebug, logError, logInfo, logWarn, shouldEmitLog } from "./logger";
 import {
@@ -26,6 +38,7 @@ import {
   watchModelLoadProgress,
 } from "./modelLoadProgress";
 import { resetTokenCountCache } from "./overflow";
+import { getSlotCacheDir, resetActiveSlotState } from "./slotCache";
 import { attachChildProcessToParentLifetime } from "./windowsLifetime";
 import { getAppDataDir } from "./persistence/db";
 import { findFreePort } from "./utils/network";
@@ -173,6 +186,7 @@ function resetLoadedModelState(): ModelLoadConfig | null {
   activePort = null;
   currentConfig = null;
   currentThinkingTagOverride = undefined;
+  resetActiveSlotState();
   setStatus("idle");
   return configSnapshot;
 }
@@ -400,30 +414,156 @@ export function getActiveThinkingTagOverride(): ThinkingTagConfig | undefined {
 }
 
 /**
- * Maps the load-preset GPU layer count onto llama-server's `--n-gpu-layers` value.
+ * Parses a llama-server `/lora-adapters` JSON array defensively.
  *
- * The documented non-numeric values are the strings `auto` and `all`. A negative
- * slider value means every layer, so it is sent as `all` rather than `-1`.
- *
- * @param gpuLayers - Layer count from the load preset. Negative means all layers.
- * @returns The CLI argument text.
+ * @param payload - Raw parsed JSON payload from llama-server.
+ * @returns Normalized runtime adapter entries.
  */
-function gpuLayersArgument(gpuLayers: number): string {
-  if (!Number.isFinite(gpuLayers)) return "0";
-  if (gpuLayers < 0) return "all";
-  return String(Math.trunc(gpuLayers));
+function parseRuntimeLoraAdapters(payload: unknown): RuntimeLoraAdapter[] {
+  if (!Array.isArray(payload)) return [];
+  const parsed: RuntimeLoraAdapter[] = [];
+  for (const item of payload) {
+    if (typeof item !== "object" || item === null) continue;
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec["id"] === "number" &&
+      Number.isFinite(rec["id"]) &&
+      typeof rec["path"] === "string" &&
+      typeof rec["scale"] === "number" &&
+      Number.isFinite(rec["scale"])
+    ) {
+      parsed.push({
+        id: Math.trunc(rec["id"]),
+        path: rec["path"],
+        scale: rec["scale"],
+      });
+    }
+  }
+  return parsed;
+}
+
+/**
+ * Applies configured LoRA scales to a freshly booted llama-server instance via
+ * `GET /lora-adapters` followed by `POST /lora-adapters`.
+ *
+ * @param port - Localhost port where llama-server is listening.
+ * @param adapters - Enabled LoRA adapters in spawn order.
+ * @returns No return value.
+ * @throws {Error} When llama-server fails to report or apply the configured adapters.
+ */
+export async function applyLoadedLoraScales(
+  port: number,
+  adapters: readonly LoraAdapterConfig[],
+): Promise<void> {
+  if (adapters.length === 0) return;
+
+  const baseUrl = `http://127.0.0.1:${port}/lora-adapters`;
+  const listRes = await fetch(baseUrl, { signal: AbortSignal.timeout(10_000) });
+  if (!listRes.ok) {
+    const detail = await listRes.text().catch(() => "");
+    throw new Error(
+      `Failed to query loaded LoRA adapters from llama-server (HTTP ${listRes.status})${detail ? `: ${detail}` : ""}`,
+    );
+  }
+  const loaded = parseRuntimeLoraAdapters(await listRes.json());
+  if (loaded.length === 0) {
+    throw new Error("llama-server reported no loaded LoRA adapters after --lora startup.");
+  }
+
+  const updates = loaded.map((runtimeAdapter, idx) => {
+    const matched =
+      adapters.find((cfg) => modelPathsMatch(cfg.path, runtimeAdapter.path)) ??
+      adapters[runtimeAdapter.id] ??
+      adapters[idx];
+    return {
+      id: runtimeAdapter.id,
+      scale: matched ? matched.scale : runtimeAdapter.scale,
+    };
+  });
+
+  const applyRes = await fetch(baseUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(updates),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!applyRes.ok) {
+    const detail = await applyRes.text().catch(() => "");
+    throw new Error(
+      `Failed to apply LoRA adapter scales in llama-server (HTTP ${applyRes.status})${detail ? `: ${detail}` : ""}`,
+    );
+  }
+  logInfo("Applied LoRA adapter scales", { count: updates.length, updates });
+}
+
+/**
+ * Fetches the active runtime LoRA adapter list from the currently running llama-server.
+ *
+ * @returns Loaded runtime adapters, or an empty array when no server is running.
+ */
+export async function getActiveLoraAdapters(): Promise<RuntimeLoraAdapter[]> {
+  if (currentStatus !== "running" || activePort === null) {
+    return [];
+  }
+  const res = await fetch(`http://127.0.0.1:${activePort}/lora-adapters`, {
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(
+      `Failed to read active LoRA adapters (HTTP ${res.status})${detail ? `: ${detail}` : ""}`,
+    );
+  }
+  return parseRuntimeLoraAdapters(await res.json());
+}
+
+/**
+ * Updates active LoRA adapter scales live on the running llama-server via `POST /lora-adapters`.
+ *
+ * @param updates - Array of `{ id, scale }` pairs to apply globally on the active server.
+ * @returns Updated runtime LoRA adapter state reported by llama-server.
+ * @throws {Error} When no model server is running or llama-server rejects the update.
+ */
+export async function setActiveLoraAdapters(
+  updates: ReadonlyArray<{ id: number; scale: number }>,
+): Promise<RuntimeLoraAdapter[]> {
+  if (currentStatus !== "running" || activePort === null) {
+    throw new Error("No running model server to apply LoRA scales.");
+  }
+  const payload = updates.map((entry) => ({
+    id: Math.trunc(entry.id),
+    scale: entry.scale,
+  }));
+  const res = await fetch(`http://127.0.0.1:${activePort}/lora-adapters`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(
+      `Failed to update LoRA adapter scales (HTTP ${res.status})${detail ? `: ${detail}` : ""}`,
+    );
+  }
+  const latest = await getActiveLoraAdapters();
+  if (currentConfig?.loraAdapters) {
+    currentConfig = {
+      ...currentConfig,
+      loraAdapters: currentConfig.loraAdapters.map((adapter) => {
+        const match = latest.find((item) => modelPathsMatch(item.path, adapter.path));
+        return match ? { ...adapter, scale: match.scale } : adapter;
+      }),
+    };
+  }
+  resetActiveSlotState();
+  return latest;
 }
 
 /**
  * Builds the CLI argument array for llama-server from a ModelLoadConfig.
- * Flags are emitted from documented llama-server options.
- * `--image-min-tokens` is always emitted alongside `--image-max-tokens` (default 70).
- * `--video-fps` is always emitted (default 4).
- * Gemma 4 receives an `n_ubatch >= n_tokens` floor; other architectures keep the
- * configured `--ubatch-size`. Gemma 4 also gets `--reasoning on` because this
- * process never passes `--reasoning`, and llama-server's implicit default is
- * `auto`. `--parallel 1` and `--no-webui` are hardcoded: this
- * app is a single-slot CLI wrapper and never serves llama-server's built-in Web UI.
+ * Delegates to {@link buildLlamaServerArgs} and anchors `--media-path` to
+ * `.llamaforge/attachments` so llama-server cannot read sibling files via `file://`.
  *
  * @param config - The load configuration.
  * @param port - The port to bind to.
@@ -440,129 +580,12 @@ export function buildArgs(
   architecture?: string,
 ): readonly string[] {
   const appRoot = getAppDataDir();
-  const { batchSize, microBatchSize } = applyImageTokenBatchFloor(
-    config.batchSize,
-    config.microBatchSize,
-    config.imageMaxTokens,
+  return buildLlamaServerArgs(config, {
+    port,
     architecture,
-  );
-  const args: string[] = [
-    "--model",
-    config.modelPath,
-    "--port",
-    String(port),
-    "--host",
-    "127.0.0.1",
-    "--parallel",
-    "1",
-    "--no-webui",
-    ...(isGemma4Architecture(architecture) ? (["--reasoning", "on"] as const) : []),
-    "--ctx-size",
-    String(config.contextSize),
-    ...(config.contextShift ? ["--context-shift"] : ["--no-context-shift"]),
-    "--n-gpu-layers",
-    gpuLayersArgument(config.gpuLayers),
-    "--threads",
-    String(config.threads),
-    ...(config.threadsBatch !== undefined ? ["--threads-batch", String(config.threadsBatch)] : []),
-    "--batch-size",
-    String(batchSize),
-    "--ubatch-size",
-    String(microBatchSize),
-    ...(config.ropeScaling !== "none" ? ["--rope-scaling", config.ropeScaling] : []),
-    ...(config.ropeFreqBase > 0 ? ["--rope-freq-base", String(config.ropeFreqBase)] : []),
-    ...(config.ropeFreqScale > 0 ? ["--rope-freq-scale", String(config.ropeFreqScale)] : []),
-    "--cache-type-k",
-    config.kvCacheTypeK,
-    "--cache-type-v",
-    config.kvCacheTypeV,
-  ];
-
-  if (config.contBatching) {
-    args.push("--cont-batching");
-  } else {
-    args.push("--no-cont-batching");
-  }
-
-  if (config.flashAttn) {
-    args.push("--flash-attn", config.flashAttn);
-  }
-
-  if (config.swaFull) {
-    args.push("--swa-full");
-  }
-
-  if (config.noKvOffload) {
-    args.push("--no-kv-offload");
-  } else {
-    args.push("--kv-offload");
-  }
-
-  args.push("--cache-reuse", String(config.cacheReuse ?? 0));
-  args.push("--ctx-checkpoints", String(config.contextCheckpoints ?? 32));
-
-  if (config.mmProjPath) {
-    args.push("--mmproj", config.mmProjPath);
-  }
-  if (config.mainGpu !== undefined) {
-    args.push("--main-gpu", String(config.mainGpu));
-  }
-  if (config.tensorSplit && config.tensorSplit.length > 0) {
-    args.push("--tensor-split", config.tensorSplit.join(","));
-  }
-  if (config.mlock && config.noMmap) {
-    args.push("--load-mode", "mlock");
-  } else if (config.mlock) {
-    args.push("--load-mode", "mmap+mlock");
-  } else if (config.noMmap) {
-    args.push("--load-mode", "none");
-  }
-  if (config.numa !== undefined) {
-    args.push("--numa", config.numa);
-  }
-  if (config.logLevel !== undefined) {
-    args.push("--log-verbosity", String(config.logLevel));
-  }
-  if (config.seedOverride !== undefined) {
-    args.push("--seed", String(config.seedOverride));
-  }
-
-  if (config.imageMaxTokens !== undefined) {
-    args.push(
-      "--image-min-tokens",
-      String(resolveImageMinTokens(config.imageMaxTokens, config.imageMinTokens)),
-    );
-    args.push("--image-max-tokens", String(config.imageMaxTokens));
-  }
-
-  args.push("--video-fps", String(clampVideoFps(config.videoFps ?? DEFAULT_VIDEO_FPS)));
-
-  if (config.kvUnified !== undefined) {
-    args.push(config.kvUnified ? "--kv-unified" : "--no-kv-unified");
-  }
-
-  // Speculative decoding flags
-  if (config.specType && config.specType !== "off") {
-    args.push("--spec-type", config.specType);
-    if (config.specDraftModelPath) {
-      args.push("--spec-draft-model", config.specDraftModelPath);
-    }
-    if (config.specDraftNMax !== undefined) {
-      args.push("--spec-draft-n-max", String(config.specDraftNMax));
-    }
-    if (config.specDraftNMin !== undefined) {
-      args.push("--spec-draft-n-min", String(config.specDraftNMin));
-    }
-    if (config.specDraftPMin !== undefined) {
-      args.push("--spec-draft-p-min", String(config.specDraftPMin));
-    }
-  }
-
-  // Pass --media-path anchored strictly to .llamaforge/attachments so llama-server
-  // cannot read sibling files such as llamaforge.db via file:// URLs.
-  args.push("--media-path", path.join(appRoot, "attachments"));
-
-  return args;
+    mediaPath: path.join(appRoot, "attachments"),
+    slotSavePath: config.slotCacheEnabled === true ? getSlotCacheDir() : undefined,
+  });
 }
 
 /**
@@ -783,8 +806,11 @@ export function loadModel(
         throw new LoadCancelledError();
       }
 
-      // llama-server validates that --media-path exists as a directory at startup.
+      // llama-server validates that --media-path and --slot-save-path exist as directories at startup.
       await fs.mkdir(path.join(getAppDataDir(), "attachments"), { recursive: true });
+      if (persistedConfig.slotCacheEnabled === true) {
+        await fs.mkdir(getSlotCacheDir(), { recursive: true });
+      }
       if (loadCancelRequested) {
         throw new LoadCancelledError();
       }
@@ -889,7 +915,20 @@ export function loadModel(
         throw new Error("llama-server failed to bind a free port.");
       }
 
+      const enabledLoras = resolveEnabledLoraAdapters(persistedConfig);
+      if (needsPostBootLoraScaleApply(enabledLoras)) {
+        await applyLoadedLoraScales(boundPort, enabledLoras);
+        if (loadCancelRequested || proc !== targetProc || targetProc.exitCode !== null) {
+          loadCancelRequested = false;
+          if (proc === targetProc) {
+            await stopCurrentServerProcess();
+          }
+          throw new LoadCancelledError();
+        }
+      }
+
       resetTokenCountCache();
+      resetActiveSlotState();
       setStatus("running");
       logInfo("Model server running", { port: boundPort, model: config.modelPath });
 

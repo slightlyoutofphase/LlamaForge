@@ -5,7 +5,7 @@
 
 import { json } from "@codemirror/lang-json";
 import CodeMirror from "@uiw/react-codemirror";
-import { Plus, Save } from "lucide-react";
+import { ArrowDown, ArrowUp, Plus, RotateCcw, Save } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { createDefaultInferenceSampling } from "../../../shared/defaults";
 import { INFERENCE_PRESET_BOUNDS } from "../../../shared/presetBounds";
@@ -17,7 +17,13 @@ import {
 import { copyInferencePresetSettings, presetAppliesToModel } from "../../../shared/presetScope";
 import { chatTemplateSupportsToolCalling } from "../../../shared/templateCapabilities";
 import { toStoredToolDefinition } from "../../../shared/toolModule";
-import type { AvailableTool, InferencePreset, ToolDefinition } from "../../../shared/types";
+import {
+  DEFAULT_SAMPLER_ORDER,
+  type AvailableTool,
+  type InferencePreset,
+  type SamplerName,
+  type ToolDefinition,
+} from "../../../shared/types";
 import {
   useAvailableTools,
   useCreateInferencePreset,
@@ -373,7 +379,16 @@ export function InferencePresetEditor() {
     const next = snapInferenceSliders({ ...nextState, name: validated.name });
     recordPendingSave(next);
     updateMut.mutate(
-      { id: localState.id, updates: next },
+      {
+        id: localState.id,
+        updates: {
+          ...next,
+          samplers: next.samplers && next.samplers.length > 0 ? next.samplers : null,
+          reasoningBudgetMessage: next.reasoningBudgetMessage?.trim()
+            ? next.reasoningBudgetMessage.trim()
+            : null,
+        },
+      },
       {
         onSuccess: () => reportSaveSuccess("Saved."),
         onError: (error: unknown) => reportSaveError(error, "Save failed."),
@@ -599,6 +614,27 @@ export function InferencePresetEditor() {
               onChange={(e) => updateField("typicalP", parseFloat(e.target.value))}
               className="w-full"
             />
+          </div>
+
+          <div className="space-y-1">
+            <label htmlFor="topNSigmaInput" className="text-sm font-medium flex justify-between">
+              <span>Top-N-Sigma (-1 = off)</span>
+              <span className="text-[var(--color-text-muted)] font-mono">
+                {(localState.topNSigma ?? -1) > 0 ? (localState.topNSigma ?? -1).toFixed(2) : "off"}
+              </span>
+            </label>
+            <NumberDraftInput
+              id="topNSigmaInput"
+              min={INFERENCE_PRESET_BOUNDS.topNSigma.min}
+              max={INFERENCE_PRESET_BOUNDS.topNSigma.max}
+              value={localState.topNSigma ?? -1}
+              onCommit={(value) => updateField("topNSigma", value ?? -1)}
+              className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] px-3 py-1.5 rounded-md font-mono text-xs"
+            />
+            <p className="text-xs text-[var(--color-text-muted)] leading-tight">
+              Keeps tokens within N standard deviations of the top logit (1.0–1.5 works well at
+              higher temperatures; -1 disables).
+            </p>
           </div>
         </section>
 
@@ -907,6 +943,115 @@ export function InferencePresetEditor() {
               />
             </div>
           </div>
+
+          <div className="pt-2 border-t border-[var(--color-border)] mt-4 space-y-2">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-bold text-[var(--color-text-muted)] uppercase">
+                Sampler Chain Order
+              </h4>
+              <button
+                type="button"
+                onClick={() => updateField("samplers", undefined)}
+                disabled={!localState.samplers}
+                className="flex items-center gap-1 text-[11px] text-[var(--color-text-muted)] hover:text-[var(--color-accent)] disabled:opacity-40"
+                title="Reset to llama-server default sampler order">
+                <RotateCcw size={11} /> Reset Default
+              </button>
+            </div>
+            <p className="text-xs text-[var(--color-text-muted)] leading-tight">
+              {localState.samplers
+                ? "Custom sampler order active (unchecked samplers are skipped)."
+                : "Using llama-server default order. Toggle or reorder any stage to customize."}
+            </p>
+            {(() => {
+              const activeOrder: SamplerName[] = localState.samplers
+                ? [...localState.samplers]
+                : [...DEFAULT_SAMPLER_ORDER];
+              const inactive = DEFAULT_SAMPLER_ORDER.filter((s) => !activeOrder.includes(s));
+              const orderedDisplay: SamplerName[] = [...activeOrder, ...inactive];
+              const commitOrder = (nextActive: SamplerName[]) => {
+                if (nextActive.length === 0) return;
+                const matchesDefault =
+                  nextActive.length === DEFAULT_SAMPLER_ORDER.length &&
+                  nextActive.every((item, idx) => item === DEFAULT_SAMPLER_ORDER[idx]);
+                updateField("samplers", matchesDefault ? undefined : nextActive);
+              };
+              return (
+                <div className="space-y-1">
+                  {orderedDisplay.map((sampler) => {
+                    const activeIdx = activeOrder.indexOf(sampler);
+                    const isEnabled = activeIdx !== -1;
+                    return (
+                      <div
+                        key={sampler}
+                        className="flex items-center justify-between gap-2 px-2 py-1 rounded border border-[var(--color-border)] bg-[var(--color-bg)] text-xs">
+                        <div className="flex items-center gap-2 flex-1 min-w-0">
+                          <input
+                            type="checkbox"
+                            aria-label={`Toggle sampler stage ${sampler === "temperature" ? "temp" : sampler}`}
+                            checked={isEnabled}
+                            disabled={isEnabled && activeOrder.length <= 1}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                commitOrder([...activeOrder, sampler]);
+                              } else {
+                                commitOrder(activeOrder.filter((s) => s !== sampler));
+                              }
+                            }}
+                            className="accent-[var(--color-accent)] cursor-pointer"
+                          />
+                          <span
+                            className={`font-mono truncate ${
+                              isEnabled ? "" : "opacity-50 line-through"
+                            }`}>
+                            {sampler}
+                          </span>
+                        </div>
+                        {isEnabled && (
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <button
+                              type="button"
+                              aria-label={`Move stage ${sampler === "temperature" ? "temp" : sampler} up`}
+                              title={`Move ${sampler} up`}
+                              disabled={activeIdx <= 0}
+                              onClick={() => {
+                                const next = [...activeOrder];
+                                const prev = next[activeIdx - 1];
+                                const cur = next[activeIdx];
+                                if (!prev || !cur) return;
+                                next[activeIdx - 1] = cur;
+                                next[activeIdx] = prev;
+                                commitOrder(next);
+                              }}
+                              className="p-0.5 rounded hover:bg-[var(--color-surface-elevated)] disabled:opacity-30">
+                              <ArrowUp size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Move stage ${sampler === "temperature" ? "temp" : sampler} down`}
+                              title={`Move ${sampler} down`}
+                              disabled={activeIdx >= activeOrder.length - 1}
+                              onClick={() => {
+                                const next = [...activeOrder];
+                                const nextItem = next[activeIdx + 1];
+                                const cur = next[activeIdx];
+                                if (!nextItem || !cur) return;
+                                next[activeIdx + 1] = cur;
+                                next[activeIdx] = nextItem;
+                                commitOrder(next);
+                              }}
+                              className="p-0.5 rounded hover:bg-[var(--color-surface-elevated)] disabled:opacity-30">
+                              <ArrowDown size={12} />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+          </div>
         </section>
 
         <section className="space-y-4">
@@ -1061,6 +1206,75 @@ export function InferencePresetEditor() {
             Tag parsing is controlled by the active load preset. This toggle only controls whether
             `enable_thinking` is requested on subsequent generations.
           </p>
+
+          <div className="space-y-1.5 pt-2 border-t border-[var(--color-border)]">
+            <label
+              htmlFor="reasoningBudgetInput"
+              className="text-sm font-medium flex justify-between">
+              <span>Thinking Token Budget (-1 = unlimited)</span>
+              <span className="text-[var(--color-text-muted)] font-mono">
+                {(localState.reasoningBudget ?? -1) < 0 ? "∞" : localState.reasoningBudget}
+              </span>
+            </label>
+            <NumberDraftInput
+              id="reasoningBudgetInput"
+              integer
+              min={INFERENCE_PRESET_BOUNDS.reasoningBudget.min}
+              max={INFERENCE_PRESET_BOUNDS.reasoningBudget.max}
+              value={localState.reasoningBudget ?? -1}
+              onCommit={(value) => updateField("reasoningBudget", value ?? -1)}
+              disabled={localState.thinkingEnabled === false}
+              className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] px-3 py-1.5 rounded-md font-mono text-xs disabled:opacity-40"
+            />
+            <div className="flex flex-wrap gap-1 pt-0.5">
+              {(
+                [
+                  [-1, "Unlimited"],
+                  [0, "0 (Off)"],
+                  [512, "512"],
+                  [2048, "2048"],
+                  [4096, "4096"],
+                ] as const
+              ).map(([presetVal, label]) => (
+                <button
+                  key={presetVal}
+                  type="button"
+                  disabled={localState.thinkingEnabled === false}
+                  onClick={() => updateField("reasoningBudget", presetVal)}
+                  className={`px-2 py-0.5 rounded border text-[11px] font-mono transition-colors disabled:opacity-40 ${
+                    (localState.reasoningBudget ?? -1) === presetVal
+                      ? "bg-[var(--color-accent)] text-white border-[var(--color-accent)]"
+                      : "bg-[var(--color-bg)] border-[var(--color-border)] text-[var(--color-text-secondary)] hover:border-[var(--color-accent)]"
+                  }`}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            <p className="text-xs text-[var(--color-text-muted)] leading-tight">
+              Caps how many reasoning tokens llama-server lets the model spend before closing the
+              thought block and answering (`reasoning_budget_tokens`).
+            </p>
+          </div>
+
+          {localState.thinkingEnabled !== false && (localState.reasoningBudget ?? -1) > 0 && (
+            <div className="space-y-1">
+              <label htmlFor="reasoningBudgetMessageInput" className="text-sm font-medium">
+                Budget Wrap-Up Message (optional)
+              </label>
+              <input
+                id="reasoningBudgetMessageInput"
+                type="text"
+                value={localState.reasoningBudgetMessage ?? ""}
+                onChange={(e) => updateField("reasoningBudgetMessage", e.target.value || undefined)}
+                placeholder="Time to summarize my thoughts and answer."
+                className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] px-3 py-1.5 rounded-md text-xs"
+              />
+              <p className="text-xs text-[var(--color-text-muted)] leading-tight">
+                Optional phrase injected before the closing thought tag when the token budget is
+                reached.
+              </p>
+            </div>
+          )}
         </section>
 
         <section className="space-y-4">

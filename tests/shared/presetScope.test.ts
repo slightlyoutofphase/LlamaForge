@@ -115,6 +115,7 @@ describe("copy preset settings", () => {
         ...createDefaultLoadConfig("/models/b.gguf"),
         mmProjPath: "/models/b.mmproj",
         specDraftModelPath: "/models/b-draft.gguf",
+        loraAdapters: [{ path: "/models/b-lora.gguf", scale: 0.8, enabled: true }],
         gpuLayers: 4,
       },
       chatTemplateOverride: "target-template",
@@ -131,6 +132,7 @@ describe("copy preset settings", () => {
         ...createDefaultLoadConfig("/models/a.gguf"),
         mmProjPath: "/models/a.mmproj",
         specDraftModelPath: "/models/a-draft.gguf",
+        loraAdapters: [{ path: "/models/a-lora.gguf", scale: 0.5, enabled: true }],
         specType: "draft-simple",
         gpuLayers: 33,
         contextSize: 16384,
@@ -152,6 +154,9 @@ describe("copy preset settings", () => {
     expect(copied.config.modelPath).toBe("/models/b.gguf");
     expect(copied.config.mmProjPath).toBe("/models/b.mmproj");
     expect(copied.config.specDraftModelPath).toBe("/models/b-draft.gguf");
+    expect(copied.config.loraAdapters).toEqual([
+      { path: "/models/b-lora.gguf", scale: 0.8, enabled: true },
+    ]);
     expect(copied.config.presetId).toBeUndefined();
     expect(copied.config.gpuLayers).toBe(33);
     expect(copied.config.contextSize).toBe(16384);

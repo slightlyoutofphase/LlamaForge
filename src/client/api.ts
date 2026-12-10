@@ -8,12 +8,15 @@
 import type {
   AppSettings,
   AvailableTool,
+  ChatMessage,
   ChatSession,
+  DiscoveredLoraAdapter,
   InferencePreset,
   LoadPreset,
   LoadPresetUpdate,
   ModelEntry,
   ModelLoadConfig,
+  RuntimeLoraAdapter,
   SystemPromptPreset,
 } from "../shared/types";
 import { request, responseErrorMessage } from "./http";
@@ -135,7 +138,10 @@ export async function createInferencePreset(preset: InferencePreset): Promise<vo
  */
 export async function updateInferencePreset(
   id: string,
-  updates: Partial<InferencePreset>,
+  updates: Omit<Partial<InferencePreset>, "samplers" | "reasoningBudgetMessage"> & {
+    samplers?: InferencePreset["samplers"] | null;
+    reasoningBudgetMessage?: string | null;
+  },
 ): Promise<void> {
   const writable: Record<string, unknown> = { ...updates };
   delete writable["isDefault"];
@@ -282,9 +288,72 @@ export async function branchChat(id: string, messageId: string): Promise<{ id: s
  * @param id - The chat ID.
  * @returns A promise resolving to the new message metadata.
  */
-export async function regenerateChat(id: string): Promise<{ messageId: string }> {
-  const res = await request(`/api/chats/${encodeURIComponent(id)}/regenerate`, { method: "POST" });
+export async function regenerateChat(
+  id: string,
+  options?: { discardSwipes?: boolean },
+): Promise<{ messageId: string }> {
+  const res = await request(`/api/chats/${encodeURIComponent(id)}/regenerate`, {
+    method: "POST",
+    ...(options?.discardSwipes
+      ? {
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ discardSwipes: true }),
+        }
+      : {}),
+  });
   if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to regenerate chat"));
+  return res.json();
+}
+
+/**
+ * Switches the active swipe alternative on an assistant message.
+ *
+ * @param chatId - Owning chat ID.
+ * @param messageId - Assistant message ID.
+ * @param target - Explicit zero-based `index` or relative `delta` (`-1` or `1`).
+ * @returns Updated hydrated {@link ChatMessage}.
+ */
+export async function switchMessageSwipe(
+  chatId: string,
+  messageId: string,
+  target: { index?: number; delta?: number },
+): Promise<ChatMessage> {
+  const res = await request(
+    `/api/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}/swipe`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(target),
+    },
+  );
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to switch response swipe"));
+  return res.json();
+}
+
+/**
+ * Inserts an assistant prefill message and optionally triggers continuation generation from it.
+ *
+ * @param chatId - Target chat ID.
+ * @param content - Opening assistant text to prefill.
+ * @param options - Whether to continue generating and optional inference preset override.
+ * @returns Inserted assistant message ID.
+ */
+export async function prefillAssistantMessage(
+  chatId: string,
+  content: string,
+  options?: { generate?: boolean; inferencePresetId?: string | undefined },
+): Promise<{ messageId: string }> {
+  const res = await request(`/api/chats/${encodeURIComponent(chatId)}/prefill`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      content,
+      generate: options?.generate ?? true,
+      ...(options?.inferencePresetId ? { inferencePresetId: options.inferencePresetId } : {}),
+    }),
+  });
+  if (!res.ok)
+    throw new Error(await responseErrorMessage(res, "Failed to prefill assistant reply"));
   return res.json();
 }
 
@@ -412,6 +481,55 @@ export async function updateSettings(updates: Partial<AppSettings>): Promise<voi
 export async function rescanModels(): Promise<ModelEntry[]> {
   const res = await request("/api/models/rescan", { method: "POST" });
   if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to rescan models"));
+  return res.json();
+}
+
+/**
+ * Fetches local GGUF LoRA adapters discovered inside the configured models directory.
+ *
+ * @param signal - Optional abort signal to cancel the request.
+ * @returns Discovered LoRA adapters.
+ * @throws {Error} If the fetch fails.
+ */
+export async function fetchDiscoveredLoras(signal?: AbortSignal): Promise<DiscoveredLoraAdapter[]> {
+  const res = await request("/api/loras", signal ? { signal } : {});
+  if (!res.ok) throw new Error(await responseErrorMessage(res, "Failed to fetch LoRA adapters"));
+  return res.json();
+}
+
+/**
+ * Queries the active runtime LoRA adapters from the currently running llama-server.
+ *
+ * @param signal - Optional abort signal to cancel the request.
+ * @returns Loaded runtime LoRA adapters (empty when no server is running).
+ * @throws {Error} If the fetch fails.
+ */
+export async function fetchActiveLoraAdapters(signal?: AbortSignal): Promise<RuntimeLoraAdapter[]> {
+  const res = await request("/api/server/lora-adapters", signal ? { signal } : {});
+  if (!res.ok) {
+    throw new Error(await responseErrorMessage(res, "Failed to fetch active LoRA adapters"));
+  }
+  return res.json();
+}
+
+/**
+ * Updates active LoRA adapter scales on the currently running llama-server.
+ *
+ * @param updates - Array of `{ id, scale }` pairs to apply globally.
+ * @returns Updated runtime LoRA adapter states.
+ * @throws {Error} If the update fails.
+ */
+export async function updateActiveLoraAdapters(
+  updates: ReadonlyArray<{ id: number; scale: number }>,
+): Promise<RuntimeLoraAdapter[]> {
+  const res = await request("/api/server/lora-adapters", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ adapters: updates }),
+  });
+  if (!res.ok) {
+    throw new Error(await responseErrorMessage(res, "Failed to update active LoRA adapters"));
+  }
   return res.json();
 }
 

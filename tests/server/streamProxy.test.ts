@@ -169,6 +169,13 @@ function llamaFetch(
   completions: (input: RequestInfo, init?: RequestInit) => Response | Promise<Response>,
 ): ReturnType<typeof mock> {
   return mock().mockImplementation(async (input: RequestInfo, init?: RequestInit) => {
+    const reqUrl = typeof input === "string" ? input : input.url;
+    if (reqUrl.includes("/slots/")) {
+      return new Response("{}", {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     if (isInputTokensRequest(input)) {
       return new Response(JSON.stringify({ object: "response.input_tokens", input_tokens: 3 }), {
         status: 200,
@@ -2310,6 +2317,12 @@ describe("streamProxy", () => {
           headers: { "Content-Type": "application/json" },
         });
       }
+      if (url.includes("/slots/")) {
+        return new Response("{}", {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
 
       capturedBody = init?.body ? JSON.parse(init.body as string) : null;
       return sseResponse(stream);
@@ -3485,5 +3498,185 @@ describe("streamProxy", () => {
     } finally {
       broadcastSpy.mockRestore();
     }
+  });
+
+  it("forwards top_n_sigma, samplers, reasoning_budget_tokens, and reasoning_budget_message when configured", async () => {
+    const stream = buildSSEStream([chatDelta("Budgeted reply"), chatStop()]);
+    let reqBody: Record<string, unknown> | null = null;
+    globalThis.fetch = asFetch(
+      llamaFetch(async (_input: RequestInfo, init?: RequestInit) => {
+        reqBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null;
+        return sseResponse(stream);
+      }),
+    );
+
+    const chat = await createChat("Advanced Sampling Request");
+    await createInferencePreset({
+      ...createDefaultInferenceSampling(),
+      id: "adv-sampling-preset",
+      name: "Advanced Sampling",
+      isDefault: false,
+      topNSigma: 1.5,
+      samplers: ["min_p", "top_n_sigma", "temperature"],
+      reasoningBudget: 512,
+      reasoningBudgetMessage: "Time to conclude.",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    await updateChat(chat.id, { inferencePresetId: "adv-sampling-preset" });
+
+    await proxyCompletion({
+      chatId: chat.id,
+      content: "Solve this",
+      attachments: [],
+    });
+    await waitForGenerationIdle();
+
+    const body = reqBody as Record<string, unknown> | null;
+    if (!body) throw new Error("expected captured request body");
+    expect(body["top_n_sigma"]).toBe(1.5);
+    expect(body["samplers"]).toEqual(["min_p", "top_n_sigma", "temperature"]);
+    expect(body["reasoning_budget_tokens"]).toBe(512);
+    expect(body["reasoning_budget_message"]).toBe("Time to conclude.");
+
+    // When thinking is disabled, stale reasoning budgets and messages must not be forwarded.
+    reqBody = null;
+    const chatNoThink = await createChat("No Think Budget Guard");
+    await createInferencePreset({
+      ...createDefaultInferenceSampling(),
+      id: "no-think-budget-preset",
+      name: "No Think Budget",
+      isDefault: false,
+      thinkingEnabled: false,
+      reasoningBudget: 512,
+      reasoningBudgetMessage: "Should not send.",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    await updateChat(chatNoThink.id, { inferencePresetId: "no-think-budget-preset" });
+    globalThis.fetch = asFetch(
+      llamaFetch(async (_input: RequestInfo, init?: RequestInit) => {
+        reqBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null;
+        return sseResponse(buildSSEStream([chatDelta("Direct reply"), chatStop()]));
+      }),
+    );
+    await proxyCompletion({
+      chatId: chatNoThink.id,
+      content: "Just answer",
+      attachments: [],
+    });
+    await waitForGenerationIdle();
+    const noThinkBody = reqBody as Record<string, unknown> | null;
+    if (!noThinkBody) throw new Error("expected captured no-think request body");
+    expect(noThinkBody["reasoning_budget_tokens"]).toBeUndefined();
+    expect(noThinkBody["reasoning_budget_message"]).toBeUndefined();
+
+    // When reasoningBudget is 0 (immediate end), reasoning_budget_tokens is 0 and wrap-up message is omitted.
+    reqBody = null;
+    const chatZeroBudget = await createChat("Zero Budget Guard");
+    await createInferencePreset({
+      ...createDefaultInferenceSampling(),
+      id: "zero-budget-preset",
+      name: "Zero Budget",
+      isDefault: false,
+      thinkingEnabled: true,
+      reasoningBudget: 0,
+      reasoningBudgetMessage: "Hidden wrap-up.",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    await updateChat(chatZeroBudget.id, { inferencePresetId: "zero-budget-preset" });
+    globalThis.fetch = asFetch(
+      llamaFetch(async (_input: RequestInfo, init?: RequestInit) => {
+        reqBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null;
+        return sseResponse(buildSSEStream([chatDelta("Zero budget reply"), chatStop()]));
+      }),
+    );
+    await proxyCompletion({
+      chatId: chatZeroBudget.id,
+      content: "Instant answer",
+      attachments: [],
+    });
+    await waitForGenerationIdle();
+    const zeroBudgetBody = reqBody as Record<string, unknown> | null;
+    if (!zeroBudgetBody) throw new Error("expected captured zero-budget request body");
+    expect(zeroBudgetBody["reasoning_budget_tokens"]).toBe(0);
+    expect(zeroBudgetBody["reasoning_budget_message"]).toBeUndefined();
+  });
+
+  it("regenerates into a swipe slot excluding the old assistant row and rolls back empty aborted swipes", async () => {
+    const { appendAssistantSwipeSlot } = await import("../../src/server/persistence/chatRepo");
+    const chat = await createChat("Swipe Regen Proxy");
+    await addMessage({
+      id: "swipe-u1",
+      chatId: chat.id,
+      role: "user",
+      content: "Tell a joke",
+      rawContent: "Tell a joke",
+      position: 0,
+      createdAt: 1,
+    });
+    await addMessage({
+      id: "swipe-a1",
+      chatId: chat.id,
+      role: "assistant",
+      content: "Joke one",
+      rawContent: "Joke one",
+      position: 1,
+      createdAt: 2,
+    });
+
+    const prep = appendAssistantSwipeSlot(chat.id, "swipe-a1");
+    expect(prep).not.toBeNull();
+
+    let sentMessages: Array<{ role: string; content: string }> = [];
+    globalThis.fetch = asFetch(
+      llamaFetch(async (_input: RequestInfo, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          messages: Array<{ role: string; content: string }>;
+        };
+        sentMessages = body.messages;
+        return sseResponse(buildSSEStream([chatDelta("Joke two"), chatStop()]));
+      }),
+    );
+
+    await proxyCompletion({
+      chatId: chat.id,
+      content: "",
+      attachments: [],
+      isRegenerate: true,
+      swipeMessageId: "swipe-a1",
+      previousSwipeIndex: prep?.previousSwipeIndex,
+    });
+    await waitForGenerationIdle();
+
+    // Prompt sent to llama-server must end on the user turn (not the empty swipe row).
+    expect(sentMessages.map((m) => m.role)).toEqual(["user"]);
+    const afterSwipe = await getChat(chat.id);
+    const asst = afterSwipe?.messages?.find((m) => m.id === "swipe-a1");
+    expect(asst?.content).toBe("Joke two");
+    expect(asst?.swipes?.map((s) => s.content)).toEqual(["Joke one", "Joke two"]);
+    expect(asst?.activeSwipeIndex).toBe(1);
+
+    // A 3rd swipe that fails before streaming rolls back cleanly to Joke two.
+    const prep3 = appendAssistantSwipeSlot(chat.id, "swipe-a1");
+    globalThis.fetch = asFetch(
+      llamaFetch(async () => new Response("server busy", { status: 503 })),
+    );
+    await proxyCompletion({
+      chatId: chat.id,
+      content: "",
+      attachments: [],
+      isRegenerate: true,
+      swipeMessageId: "swipe-a1",
+      previousSwipeIndex: prep3?.previousSwipeIndex,
+    });
+    await waitForGenerationIdle();
+
+    const afterRollback = await getChat(chat.id);
+    const rolledAsst = afterRollback?.messages?.find((m) => m.id === "swipe-a1");
+    expect(rolledAsst?.content).toBe("Joke two");
+    expect(rolledAsst?.swipes).toHaveLength(2);
+    expect(rolledAsst?.activeSwipeIndex).toBe(1);
   });
 });

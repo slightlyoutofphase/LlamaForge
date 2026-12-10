@@ -184,4 +184,85 @@ describe("HardwareOptimizationModal", () => {
     });
     expect(capturedSignal?.aborted).toBe(true);
   });
+
+  it("describes full GPU offload (-1 and all), auto-fit, CPU-only, and MoE suggestions accurately", async () => {
+    const cases: Array<{
+      config: Record<string, unknown>;
+      gpus: Array<{ name: string; vramBytes: number; backend: "cuda" | "unknown" }>;
+      expected: string[];
+      forbidden?: string[];
+    }> = [
+      {
+        config: { gpuLayers: -1, contextSize: 8192 },
+        gpus: [{ name: "NVIDIA RTX 4090", vramBytes: 24 * 1024 ** 3, backend: "cuda" }],
+        expected: ["Offloading all layers to GPU."],
+        forbidden: ["Running on CPU (insufficient VRAM)."],
+      },
+      {
+        config: { gpuLayers: "all", cpuMoe: true, moeCacheMib: 2048, fit: "off" },
+        gpus: [{ name: "NVIDIA GTX 1660 Ti", vramBytes: 6 * 1024 ** 3, backend: "cuda" }],
+        expected: [
+          "Offloading all layers to GPU.",
+          "Keeping all MoE expert weights on CPU (--cpu-moe).",
+          "Allocating 2048 MiB GPU cache for CPU-offloaded MoE experts.",
+          "Disabling llama-server memory auto-fit (--fit off).",
+        ],
+      },
+      {
+        config: { gpuLayers: "auto", kvCacheTypeK: "q8_0" },
+        gpus: [{ name: "NVIDIA GTX 1660 Ti", vramBytes: 6 * 1024 ** 3, backend: "cuda" }],
+        expected: ["Auto-fitting GPU layers and MoE placement (--n-gpu-layers auto)."],
+      },
+      {
+        config: { gpuLayers: 0 },
+        gpus: [{ name: "NVIDIA GTX 1660 Ti", vramBytes: 6 * 1024 ** 3, backend: "cuda" }],
+        expected: ["Running on CPU (insufficient VRAM)."],
+      },
+      {
+        config: { gpuLayers: 0 },
+        gpus: [],
+        expected: ["Running on CPU (no supported GPU detected)."],
+      },
+    ];
+
+    for (const testCase of cases) {
+      cleanup();
+      useAppStore.setState({
+        hardware: {
+          cpuThreads: 8,
+          totalRamBytes: 24 * 1024 ** 3,
+          gpus: testCase.gpus,
+        },
+      });
+      globalThis.fetch = asFetch(
+        mock(() =>
+          Promise.resolve(
+            new Response(JSON.stringify(testCase.config), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          ),
+        ),
+      );
+
+      await act(async () => {
+        render(
+          <QueryClientProvider client={queryClient}>
+            <HardwareOptimizationModal
+              modelPath="/models/gemma4.gguf"
+              onApply={() => {}}
+              onClose={() => {}}
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      for (const line of testCase.expected) {
+        expect(await screen.findByText(line)).toBeTruthy();
+      }
+      for (const line of testCase.forbidden ?? []) {
+        expect(screen.queryByText(line)).toBeNull();
+      }
+    }
+  });
 });
