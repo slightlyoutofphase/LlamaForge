@@ -9,7 +9,12 @@ import type { ChatMessage, WsFrame } from "../../shared/types";
 import { logError, logInfo } from "../logger";
 import { queryClient } from "../queryClient";
 import { queryKeys } from "../queryKeys";
-import { nextMessagePosition, type StoreRuntime } from "./runtime";
+import {
+  addUnreadChatId,
+  findMessageIndexFromTail,
+  nextMessagePosition,
+  type StoreRuntime,
+} from "./runtime";
 import type { AppSliceCreator, AppState, WsSlice } from "./types";
 
 const MAX_RECONNECT_DELAY = 30000;
@@ -203,7 +208,9 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
         }
         runtime.lastInboundAt = Date.now();
         if (frame.type === "heartbeat") return;
-        if (frame.type !== "token") runtime.flushQueuedLiveTokenFrames();
+        if (frame.type !== "token" && frame.type !== "prompt_progress") {
+          runtime.flushQueuedLiveTokenFrames();
+        }
         if (runtime.shouldDropLiveFrame(frame)) return;
 
         try {
@@ -233,6 +240,8 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
                 updates.isWaitingForToolApproval = false;
                 updates.pendingToolCallId = null;
                 updates.currentGenerationId = null;
+                updates.historicalMessages = [];
+                updates.streamingTailMessage = null;
                 updates.errorMessage = null;
                 updates.loadedConfig = null;
                 updates.loadedModel = null;
@@ -254,43 +263,17 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
           } else if (frame.type === "log") {
             runtime.enqueueLogLine(`[${frame.level}] ${frame.body}`);
           } else if (frame.type === "prompt_progress") {
-            set((state) => {
-              if (frame.chatId && frame.chatId !== state.currentChatId) {
-                runtime.bufferChatFrame(frame);
-                return {
-                  ...state,
-                  unreadChatIds: [...new Set([...state.unreadChatIds, frame.chatId])],
-                };
-              }
-              if (frame.chatId && runtime.activeChatReloadingId === frame.chatId) {
-                runtime.bufferChatFrame(frame);
-              }
-              if (state.isSyncingHistory) return state;
-              return {
-                isGenerating: true,
-                isWaitingForToolApproval: false,
-                pendingToolCallId: null,
-                currentGenerationId: frame.generationId ?? state.currentGenerationId,
-                generationStats: {
-                  tokensCached: frame.cache,
-                  tokensEvaluated: frame.total,
-                  promptTokens: frame.total,
-                  promptProgressProcessed: frame.processed,
-                  promptProgressTotal: frame.total,
-                  contextSize: frame.contextSize ?? state.generationStats?.contextSize ?? 0,
-                },
-              };
-            });
+            runtime.enqueueLivePromptProgressFrame(frame);
           } else if (frame.type === "token") {
             runtime.enqueueLiveTokenFrame(frame);
           } else if (frame.type === "stop") {
             set((state) => {
               if (frame.chatId && frame.chatId !== state.currentChatId) {
                 runtime.bufferChatFrame(frame);
-                return {
-                  ...state,
-                  unreadChatIds: [...new Set([...state.unreadChatIds, frame.chatId])],
-                };
+                const nextUnread = addUnreadChatId(state.unreadChatIds, frame.chatId);
+                return nextUnread === state.unreadChatIds
+                  ? state
+                  : { ...state, unreadChatIds: nextUnread };
               }
               if (frame.chatId && runtime.activeChatReloadingId === frame.chatId) {
                 runtime.bufferChatFrame(frame);
@@ -301,10 +284,12 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
                   isWaitingForToolApproval: false,
                   pendingToolCallId: null,
                   currentGenerationId: null,
+                  historicalMessages: [],
+                  streamingTailMessage: null,
                 };
               }
               const nextMessages = [...state.messages];
-              const targetIndex = nextMessages.findIndex((m) => m.id === frame.messageId);
+              const targetIndex = findMessageIndexFromTail(nextMessages, frame.messageId);
               let removedEmptyAssistant = false;
               let addedAssistant = false;
               const messageMetrics = buildMessageMetrics(
@@ -378,6 +363,8 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
                   ? (frame.generationId ?? state.currentGenerationId)
                   : null,
                 messages: nextMessages,
+                historicalMessages: [],
+                streamingTailMessage: null,
                 totalMessages: removedEmptyAssistant
                   ? Math.max(nextMessages.length, state.totalMessages - 1)
                   : addedAssistant
@@ -404,17 +391,17 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
             set((state) => {
               if (frame.chatId && frame.chatId !== state.currentChatId) {
                 runtime.bufferChatFrame(frame);
-                return {
-                  ...state,
-                  unreadChatIds: [...new Set([...state.unreadChatIds, frame.chatId])],
-                };
+                const nextUnread = addUnreadChatId(state.unreadChatIds, frame.chatId);
+                return nextUnread === state.unreadChatIds
+                  ? state
+                  : { ...state, unreadChatIds: nextUnread };
               }
               if (frame.chatId && runtime.activeChatReloadingId === frame.chatId) {
                 runtime.bufferChatFrame(frame);
               }
               if (state.isSyncingHistory) return state;
               const messages = [...state.messages];
-              const targetIndex = messages.findIndex((m) => m.id === frame.messageId);
+              const targetIndex = findMessageIndexFromTail(messages, frame.messageId);
               const hadExistingToolCalls =
                 targetIndex >= 0 && Boolean(messages[targetIndex]?.toolCallsJson);
               let addedAssistant = false;
@@ -437,6 +424,8 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
               }
               return {
                 messages,
+                historicalMessages: [],
+                streamingTailMessage: null,
                 totalMessages: addedAssistant
                   ? Math.max(messages.length, state.totalMessages + 1)
                   : state.totalMessages,
@@ -454,10 +443,10 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
             set((state) => {
               if (frame.chatId && frame.chatId !== state.currentChatId) {
                 runtime.bufferChatFrame(frame);
-                return {
-                  ...state,
-                  unreadChatIds: [...new Set([...state.unreadChatIds, frame.chatId])],
-                };
+                const nextUnread = addUnreadChatId(state.unreadChatIds, frame.chatId);
+                return nextUnread === state.unreadChatIds
+                  ? state
+                  : { ...state, unreadChatIds: nextUnread };
               }
               if (frame.chatId && runtime.activeChatReloadingId === frame.chatId) {
                 runtime.bufferChatFrame(frame);
@@ -497,17 +486,17 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
                 }
                 return {
                   messages: reconciled,
+                  historicalMessages: [],
+                  streamingTailMessage: null,
                   totalMessages:
                     state.totalMessages + (!alreadyPresent && !replacedOptimistic ? 1 : 0),
                 };
               }
               runtime.bufferChatFrame(frame);
-              return {
-                ...state,
-                unreadChatIds: frame.chatId
-                  ? [...new Set([...state.unreadChatIds, frame.chatId])]
-                  : state.unreadChatIds,
-              };
+              const nextUnread = addUnreadChatId(state.unreadChatIds, frame.chatId);
+              return nextUnread === state.unreadChatIds
+                ? state
+                : { ...state, unreadChatIds: nextUnread };
             });
           } else if (frame.type === "autoname_result") {
             set((state) => {
@@ -569,6 +558,8 @@ export function createWsSlice(runtime: StoreRuntime): AppSliceCreator<WsSlice> {
         isWaitingForToolApproval: false,
         pendingToolCallId: null,
         currentGenerationId: null,
+        historicalMessages: [],
+        streamingTailMessage: null,
         errorMessage: null,
         errorActionLabel: null,
         errorAction: null,

@@ -1101,4 +1101,28 @@ describe("ChatView preset menus", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("virtualizes long transcripts (> 30 messages) without mounting every row", async () => {
+    const manyMessages: ChatMessage[] = Array.from({ length: 60 }, (_, idx) =>
+      testMessage({
+        id: `msg-${idx}`,
+        role: idx % 2 === 0 ? "user" : "assistant",
+        content: `Transcript entry ${idx}`,
+        position: idx + 1,
+        createdAt: idx + 1,
+      }),
+    );
+    useAppStore.setState({
+      messages: manyMessages,
+      historicalMessages: manyMessages,
+      streamingTailMessage: null,
+      totalMessages: manyMessages.length,
+    });
+
+    await renderChatView(ChatView);
+
+    const renderedBubbles = screen.getAllByTestId("message-bubble-shell");
+    expect(renderedBubbles.length).toBeGreaterThan(0);
+    expect(renderedBubbles.length).toBeLessThan(manyMessages.length);
+  });
 });

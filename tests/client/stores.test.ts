@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import { act, cleanup } from "@testing-library/react";
 import { asFetch, testLoadConfig } from "../fixtures";
 
+import { useLogStore } from "../../src/client/logStore";
+
 let useAppStore: typeof import("../../src/client/store").useAppStore;
 let useUiStore: typeof import("../../src/client/uiStore").useUiStore;
 const nativeFetch = globalThis.fetch;
@@ -22,6 +24,7 @@ describe("stores logic", () => {
 
     act(() => {
       useAppStore.setState({ serverStatus: "idle", isConnected: false });
+      useLogStore.setState({ logs: [], logStartSeq: 0 });
     });
   });
 
@@ -85,7 +88,7 @@ describe("stores logic", () => {
       addLog("info", `line-${index}`);
     }
 
-    const state = useAppStore.getState();
+    const state = useLogStore.getState();
     expect(state.logs.length).toBeLessThanOrEqual(5000);
     expect(state.logs[0]).toBe("[info] line-500");
     expect(state.logs[state.logs.length - 1]).toBe("[info] line-5099");
@@ -1483,12 +1486,12 @@ describe("stores logic", () => {
   it("keeps at most 5000 log lines and preserves order after a chunk trim", () => {
     const logs = Array.from({ length: 5000 }, (_, index) => `line-${index}`);
     act(() => {
-      useAppStore.setState({ logs });
+      useLogStore.setState({ logs, logStartSeq: 0 });
     });
     act(() => {
       useAppStore.getState().addLog("info", "newest");
     });
-    const stored = useAppStore.getState().logs;
+    const stored = useLogStore.getState().logs;
     expect(stored.length).toBeLessThanOrEqual(5000);
     expect(stored[0]).toBe("line-500");
     expect(stored.at(-1)).toBe("[info] newest");
@@ -2553,5 +2556,34 @@ describe("stores logic", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("preserves notifications reference on unknown dismiss and caps pendingChatFrames LRU size", async () => {
+    const { addNotification, removeNotification } = useAppStore.getState();
+    addNotification("One", "info");
+    const beforeUnknown = useAppStore.getState().notifications;
+    removeNotification("does-not-exist");
+    expect(useAppStore.getState().notifications).toBe(beforeUnknown);
+
+    // Cap at 4 visible notifications without leaking timers.
+    for (let i = 0; i < 6; i++) {
+      addNotification(`Msg ${i}`, "info");
+    }
+    expect(useAppStore.getState().notifications).toHaveLength(4);
+    expect(useAppStore.getState().notifications.at(-1)?.message).toBe("Msg 5");
+
+    const { createStoreRuntime } = await import("../../src/client/store/runtime");
+    const runtime = createStoreRuntime();
+    for (let i = 0; i < 20; i++) {
+      runtime.bufferChatFrame({
+        type: "token",
+        chatId: `bg-chat-${i}`,
+        messageId: `msg-${i}`,
+        delta: "x",
+      });
+    }
+    expect(runtime.pendingChatFrames.size).toBeLessThanOrEqual(16);
+    expect(runtime.pendingChatFrames.has("bg-chat-0")).toBe(false);
+    expect(runtime.pendingChatFrames.has("bg-chat-19")).toBe(true);
   });
 });

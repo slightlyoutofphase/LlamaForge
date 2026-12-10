@@ -8,6 +8,7 @@ import { createDefaultInferenceSampling, createDefaultLoadConfig } from "../../s
 import {
   copyInferencePresetSettings,
   copyLoadPresetSettings,
+  indexLoadPresetsByModel,
   inferencePresetsForModel,
   loadPresetsForModel,
   pickLoadPresetForModel,
@@ -164,5 +165,23 @@ describe("copy preset settings", () => {
     expect(copied.chatTemplateOverride).toBe("source-template");
     expect(copied.preserveThinking).toBe(true);
     expect(source.config.modelPath).toBe("/models/a.gguf");
+  });
+
+  it("indexes load presets by model while preserving original ordering and slash/case insensitivity", () => {
+    const presets = [
+      { id: "g1", modelPath: "", isDefault: true },
+      { id: "a1", modelPath: "D:\\Models\\Alpha.gguf", isDefault: false },
+      { id: "g2", modelPath: null, isDefault: false },
+      { id: "b1", modelPath: "/models/beta.gguf", isDefault: false },
+      { id: "a2", modelPath: "d:/models/alpha.gguf", isDefault: false },
+    ];
+    const index = indexLoadPresetsByModel(presets);
+    expect(index.forModel("d:/models/alpha.gguf").map((p) => p.id)).toEqual(
+      loadPresetsForModel(presets, "d:/models/alpha.gguf").map((p) => p.id),
+    );
+    expect(index.forModel("/models/beta.gguf").map((p) => p.id)).toEqual(
+      loadPresetsForModel(presets, "/models/beta.gguf").map((p) => p.id),
+    );
+    expect(index.forModel("/models/unmatched.gguf")).toBe(index.globalPresets);
   });
 });

@@ -6,7 +6,7 @@
 import { DEFAULT_APP_SETTINGS } from "@shared/defaults";
 import type { AppSettings } from "@shared/types";
 import { Loader2, RefreshCw, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { NumberDraftInput } from "./components/DraftInputs";
 import { useSettings, useUpdateSettings } from "./queries";
 import { useAppStore } from "./store";
@@ -53,7 +53,7 @@ function changedAutosaveSettings(
  *
  * @returns React functional component.
  */
-export function SettingsPanel() {
+export const SettingsPanel = memo(function SettingsPanel() {
   const setRightPanelView = useUiStore((s) => s.setRightPanelView);
   const { data: settings, isLoading } = useSettings();
   const updateMut = useUpdateSettings();
@@ -67,8 +67,13 @@ export function SettingsPanel() {
   const saveInFlightRef = useRef(false);
   const isMountedRef = useRef(true);
   const pendingTasksRef = useRef<
-    Array<{ kind: "autosave" } | { kind: "modelsPath"; afterSave: () => void }>
+    Array<
+      | { kind: "autosave" }
+      | { kind: "modelsPath"; afterSave: () => void; runAfterSaveWhenUnchanged: boolean }
+    >
   >([]);
+  const rescanButtonRef = useRef<HTMLButtonElement | null>(null);
+  const rescanPointerDownRef = useRef(false);
   const [saveErrorMessage, setSaveErrorMessage] = useState<string | null>(null);
   const persistSettingsRef = useRef(updateMut.mutate);
   persistSettingsRef.current = updateMut.mutate;
@@ -176,7 +181,9 @@ export function SettingsPanel() {
       const modelsPath = localStateRef.current.modelsPath ?? "";
       const previous = lastPersistedStateRef.current;
       if (previous.modelsPath === modelsPath) {
-        task.afterSave();
+        if (task.runAfterSaveWhenUnchanged) {
+          task.afterSave();
+        }
         continue;
       }
 
@@ -279,11 +286,12 @@ export function SettingsPanel() {
   /**
    * Writes the models directory when it changed, then runs the follow-up scan.
    *
-   * @param afterSave - Called after the path is stored, or immediately when it is unchanged.
+   * @param afterSave - Called after the path is stored (and optionally when unchanged).
+   * @param runAfterSaveWhenUnchanged - Whether to run `afterSave` even if `modelsPath` did not change.
    * @returns No return value.
    */
-  const saveModelsPath = (afterSave: () => void) => {
-    pendingTasksRef.current.push({ kind: "modelsPath", afterSave });
+  const saveModelsPath = (afterSave: () => void, runAfterSaveWhenUnchanged = true) => {
+    pendingTasksRef.current.push({ kind: "modelsPath", afterSave, runAfterSaveWhenUnchanged });
     drainSaveQueue();
   };
 
@@ -341,21 +349,39 @@ export function SettingsPanel() {
               onChange={(e) =>
                 updateLocalSettings((prev) => ({ ...prev, modelsPath: e.target.value }))
               }
-              onBlur={() => {
+              onBlur={(e) => {
+                // Skip blur fetch when focus moved to the Rescan button, which saves + rescans itself.
+                if (
+                  rescanPointerDownRef.current ||
+                  (rescanButtonRef.current && e.relatedTarget === rescanButtonRef.current)
+                ) {
+                  return;
+                }
                 saveModelsPath(() => {
                   void useAppStore.getState().fetchModels();
-                });
+                }, false);
               }}
               placeholder={settings?.modelsPath || "Models directory"}
               className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-3 py-1.5 text-sm focus:border-[var(--color-accent)] outline-none"
             />
             <button
+              ref={rescanButtonRef}
               type="button"
+              onMouseDown={() => {
+                rescanPointerDownRef.current = true;
+              }}
+              onMouseUp={() => {
+                rescanPointerDownRef.current = false;
+              }}
+              onMouseLeave={() => {
+                rescanPointerDownRef.current = false;
+              }}
               onClick={() => {
+                rescanPointerDownRef.current = false;
                 flushPendingAutosave();
                 saveModelsPath(() => {
                   void useAppStore.getState().rescanModels();
-                });
+                }, true);
               }}
               className="w-full mt-1 flex items-center justify-center gap-2 px-3 py-1.5 bg-[var(--color-surface-elevated)] border border-[var(--color-border)] rounded-md hover:bg-[var(--color-bg)] active:bg-[var(--color-border)] active:scale-[0.98] transition-colors text-xs font-medium">
               <RefreshCw size={14} />
@@ -769,4 +795,4 @@ export function SettingsPanel() {
       </div>
     </div>
   );
-}
+});

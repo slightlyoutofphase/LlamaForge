@@ -4,6 +4,7 @@
  */
 
 import { Copy, Plus, Trash2, X } from "lucide-react";
+import { memo } from "react";
 
 /**
  * Minimal preset shape required by {@link PresetEditorHeader}.
@@ -80,7 +81,7 @@ export interface PresetEditorHeaderProps {
  * @param props - Toolbar configuration and action callbacks.
  * @returns The rendered header element.
  */
-export function PresetEditorHeader({
+export const PresetEditorHeader = memo(function PresetEditorHeader({
   title,
   selectAriaLabel,
   closeAriaLabel,
@@ -192,4 +193,4 @@ export function PresetEditorHeader({
       )}
     </div>
   );
-}
+});

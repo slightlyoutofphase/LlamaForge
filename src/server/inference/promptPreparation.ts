@@ -14,7 +14,7 @@ import type {
   ModelLoadConfig,
   SamplerName,
 } from "../../shared/types";
-import { logDebug, logInfo, logVerbose } from "../logger";
+import { logDebug, logInfo, logVerbose, shouldEmitLog } from "../logger";
 import {
   assignOutgoingVirBudgets,
   budgetFactorsForLoadedModel,
@@ -264,35 +264,40 @@ export async function prepareCompletionRequest(
   const safeInfPreset = infPreset ?? inferenceDefaults;
   let rawMessages = params.rawMessages;
 
-  const architecture = modelMeta?.architecture;
-  const lfm3 = (architecture ?? "").toLowerCase() === "lfm3";
-  const projectorEnabled = serverConfig?.loadMmproj !== false;
-  const effectiveHasVision = projectorEnabled ? modelMeta?.hasVisionEncoder : false;
-  const effectiveHasAudio = projectorEnabled ? modelMeta?.hasAudioEncoder : false;
-  const sendExtractedAudio = !lfm3 && readIncludeVideoAudio() && effectiveHasAudio !== false;
-  await attachPendingVideoSoundtracks(rawMessages, sendExtractedAudio);
-  if (abortSignal.aborted) {
-    return { aborted: true };
-  }
-
-  if (lfm3) {
-    for (const message of rawMessages) {
-      if (!message.attachments?.length) continue;
-      message.attachments = message.attachments.filter(
-        (attachment) => !isExtractedVideoAudioAttachment(attachment),
-      );
+  const hasAnyAttachments = rawMessages.some(
+    (message) => message.attachments !== undefined && message.attachments.length > 0,
+  );
+  if (hasAnyAttachments) {
+    const architecture = modelMeta?.architecture;
+    const lfm3 = (architecture ?? "").toLowerCase() === "lfm3";
+    const projectorEnabled = serverConfig?.loadMmproj !== false;
+    const effectiveHasVision = projectorEnabled ? modelMeta?.hasVisionEncoder : false;
+    const effectiveHasAudio = projectorEnabled ? modelMeta?.hasAudioEncoder : false;
+    const sendExtractedAudio = !lfm3 && readIncludeVideoAudio() && effectiveHasAudio !== false;
+    await attachPendingVideoSoundtracks(rawMessages, sendExtractedAudio);
+    if (abortSignal.aborted) {
+      return { aborted: true };
     }
-  }
 
-  const budgetFactors = await budgetFactorsForLoadedModel(port, serverConfig, architecture, {
-    ...(effectiveHasVision !== undefined ? { hasVisionEncoder: effectiveHasVision } : {}),
-    ...(effectiveHasAudio !== undefined ? { hasAudioEncoder: effectiveHasAudio } : {}),
-    includeVideoAudio: sendExtractedAudio,
-    chatTemplateKwargs: requestThinkingConfig.chat_template_kwargs,
-  });
-  await assignOutgoingVirBudgets(rawMessages, budgetFactors, abortSignal);
-  if (abortSignal.aborted) {
-    return { aborted: true };
+    if (lfm3) {
+      for (const message of rawMessages) {
+        if (!message.attachments?.length) continue;
+        message.attachments = message.attachments.filter(
+          (attachment) => !isExtractedVideoAudioAttachment(attachment),
+        );
+      }
+    }
+
+    const budgetFactors = await budgetFactorsForLoadedModel(port, serverConfig, architecture, {
+      ...(effectiveHasVision !== undefined ? { hasVisionEncoder: effectiveHasVision } : {}),
+      ...(effectiveHasAudio !== undefined ? { hasAudioEncoder: effectiveHasAudio } : {}),
+      includeVideoAudio: sendExtractedAudio,
+      chatTemplateKwargs: requestThinkingConfig.chat_template_kwargs,
+    });
+    await assignOutgoingVirBudgets(rawMessages, budgetFactors, abortSignal);
+    if (abortSignal.aborted) {
+      return { aborted: true };
+    }
   }
 
   const builtMessages = await buildApiMessages(rawMessages, apiMessageContext);
@@ -301,7 +306,9 @@ export async function prepareCompletionRequest(
   }
 
   const sourceIds = rawMessages.map((message) => message.id);
-  const mediaTokens = rawMessages.map((message) => sumMessageVirBudget(message));
+  const mediaTokens = hasAnyAttachments
+    ? rawMessages.map((message) => sumMessageVirBudget(message))
+    : new Array<number>(rawMessages.length).fill(0);
   const tokenOptions = {
     tools: requestTools,
     responseFormat: requestResponseFormat,
@@ -315,6 +322,10 @@ export async function prepareCompletionRequest(
     overflowPolicy,
     messageCount: beforeMessageCount,
   });
+  if (!port) {
+    throw new Error("Cannot count prompt tokens without a loaded model.");
+  }
+  let countedPromptTokens: number | undefined;
   rawMessages = await truncateMessages(
     rawMessages,
     overflowPolicy,
@@ -326,10 +337,13 @@ export async function prepareCompletionRequest(
       ...tokenOptions,
       apiMessages: builtMessages,
       mediaTokens,
+      onPromptTokensCounted: (tokens) => {
+        countedPromptTokens = tokens;
+      },
     },
   );
   if (abortSignal.aborted) {
-    return { aborted: true };
+    return { aborted: true, promptTokensCount: countedPromptTokens };
   }
   if (rawMessages.length < beforeMessageCount) {
     logInfo("Truncated message history to fit context window", {
@@ -340,32 +354,40 @@ export async function prepareCompletionRequest(
     });
   }
 
-  const keptIds = new Set(rawMessages.map((message) => message.id));
-  const apiMessages: ChatCompletionMessage[] = [];
-  const keptMedia: number[] = [];
-  for (let index = 0; index < builtMessages.length; index++) {
-    const source = sourceIds[index];
-    if (!source || !keptIds.has(source)) continue;
-    const built = builtMessages[index];
-    if (!built) continue;
-    apiMessages.push(built);
-    keptMedia.push(mediaTokens[index] ?? 0);
+  let apiMessages: ChatCompletionMessage[];
+  let keptMediaTotal = 0;
+  if (rawMessages.length === beforeMessageCount) {
+    apiMessages = builtMessages;
+    if (countedPromptTokens === undefined) {
+      for (const value of mediaTokens) keptMediaTotal += value;
+    }
+  } else {
+    const keptIds = new Set(rawMessages.map((message) => message.id));
+    apiMessages = [];
+    for (let index = 0; index < builtMessages.length; index++) {
+      const source = sourceIds[index];
+      if (!source || !keptIds.has(source)) continue;
+      const built = builtMessages[index];
+      if (!built) continue;
+      apiMessages.push(built);
+      if (countedPromptTokens === undefined) {
+        keptMediaTotal += mediaTokens[index] ?? 0;
+      }
+    }
   }
 
-  logDebug("Calculating prompt token count");
-  if (!port) {
-    throw new Error("Cannot count prompt tokens without a loaded model.");
-  }
-  const promptTokensCount = await countTemplatedPromptTokens({
-    port,
-    messages: apiMessages,
-    tools: requestTools,
-    responseFormat: requestResponseFormat,
-    chatTemplateKwargs: requestThinkingConfig.chat_template_kwargs,
-    mediaTokens: keptMedia.reduce((sum, value) => sum + value, 0),
-    stripMediaParts: true,
-    abortSignal,
-  });
+  const promptTokensCount =
+    countedPromptTokens ??
+    (await countTemplatedPromptTokens({
+      port,
+      messages: apiMessages,
+      tools: requestTools,
+      responseFormat: requestResponseFormat,
+      chatTemplateKwargs: requestThinkingConfig.chat_template_kwargs,
+      mediaTokens: keptMediaTotal,
+      stripMediaParts: true,
+      abortSignal,
+    }));
   if (abortSignal.aborted) {
     return { aborted: true, promptTokensCount };
   }
@@ -446,13 +468,19 @@ export async function prepareCompletionRequest(
   }
 
   const endpoint = `http://127.0.0.1:${port}/v1/chat/completions`;
-  logDebug("Constructed inference request", {
-    endpoint,
-    promptTokensCount,
-    ctxSize,
-    messagesCount: requestBody.messages.length,
-    messages: summarizeRequestMessages(requestBody.messages),
-  });
+  const debugEnabled = shouldEmitLog("debug");
+  const verboseEnabled = shouldEmitLog("verbose");
+  const messageSummary =
+    debugEnabled || verboseEnabled ? summarizeRequestMessages(requestBody.messages) : undefined;
+  if (debugEnabled) {
+    logDebug("Constructed inference request", {
+      endpoint,
+      promptTokensCount,
+      ctxSize,
+      messagesCount: requestBody.messages.length,
+      messages: messageSummary,
+    });
+  }
   logInfo("Initiating model inference", {
     chatId,
     endpoint,
@@ -460,51 +488,53 @@ export async function prepareCompletionRequest(
     maxTokens: requestBody.n_predict,
     thinking: requestBody.chat_template_kwargs?.enable_thinking,
   });
-  logVerbose("Active inference settings", {
-    chatId,
-    generationId,
-    modelPath: serverConfig?.modelPath,
-    inferencePresetId: infPreset?.id ?? null,
-    inferencePresetName: infPreset?.name ?? null,
-    sampling: {
-      temperature: requestBody.temperature,
-      top_k: requestBody.top_k,
-      top_p: requestBody.top_p,
-      min_p: requestBody.min_p,
-      typical_p: requestBody.typical_p,
-      repeat_penalty: requestBody.repeat_penalty,
-      repeat_last_n: requestBody.repeat_last_n,
-      presence_penalty: requestBody.presence_penalty,
-      frequency_penalty: requestBody.frequency_penalty,
-      mirostat: requestBody.mirostat,
-      mirostat_tau: requestBody.mirostat_tau,
-      mirostat_eta: requestBody.mirostat_eta,
-      dynatemp_range: requestBody.dynatemp_range,
-      dynatemp_exponent: requestBody.dynatemp_exponent,
-      dry_multiplier: requestBody.dry_multiplier,
-      dry_base: requestBody.dry_base,
-      dry_allowed_length: requestBody.dry_allowed_length,
-      dry_penalty_last_n: requestBody.dry_penalty_last_n,
-      dry_sequence_breakers: requestBody.dry_sequence_breakers,
-      xtc_probability: requestBody.xtc_probability,
-      xtc_threshold: requestBody.xtc_threshold,
-      top_n_sigma: requestBody.top_n_sigma ?? null,
-      samplers: requestBody.samplers ?? null,
-      reasoning_budget_tokens: requestBody.reasoning_budget_tokens ?? null,
-      reasoning_budget_message: requestBody.reasoning_budget_message ?? null,
-      seed: requestBody.seed ?? null,
-      n_predict: requestBody.n_predict,
-      stop: requestBody.stop,
-    },
-    chat_template_kwargs: requestBody.chat_template_kwargs ?? null,
-    reasoning_format: requestBody.reasoning_format ?? null,
-    toolsEnabled: Boolean(requestBody.tools?.length),
-    structuredOutput: Boolean(requestBody.response_format),
-    messageCount: requestBody.messages.length,
-    messages: summarizeRequestMessages(requestBody.messages),
-    promptTokensCount,
-    ctxSize,
-  });
+  if (verboseEnabled) {
+    logVerbose("Active inference settings", {
+      chatId,
+      generationId,
+      modelPath: serverConfig?.modelPath,
+      inferencePresetId: infPreset?.id ?? null,
+      inferencePresetName: infPreset?.name ?? null,
+      sampling: {
+        temperature: requestBody.temperature,
+        top_k: requestBody.top_k,
+        top_p: requestBody.top_p,
+        min_p: requestBody.min_p,
+        typical_p: requestBody.typical_p,
+        repeat_penalty: requestBody.repeat_penalty,
+        repeat_last_n: requestBody.repeat_last_n,
+        presence_penalty: requestBody.presence_penalty,
+        frequency_penalty: requestBody.frequency_penalty,
+        mirostat: requestBody.mirostat,
+        mirostat_tau: requestBody.mirostat_tau,
+        mirostat_eta: requestBody.mirostat_eta,
+        dynatemp_range: requestBody.dynatemp_range,
+        dynatemp_exponent: requestBody.dynatemp_exponent,
+        dry_multiplier: requestBody.dry_multiplier,
+        dry_base: requestBody.dry_base,
+        dry_allowed_length: requestBody.dry_allowed_length,
+        dry_penalty_last_n: requestBody.dry_penalty_last_n,
+        dry_sequence_breakers: requestBody.dry_sequence_breakers,
+        xtc_probability: requestBody.xtc_probability,
+        xtc_threshold: requestBody.xtc_threshold,
+        top_n_sigma: requestBody.top_n_sigma ?? null,
+        samplers: requestBody.samplers ?? null,
+        reasoning_budget_tokens: requestBody.reasoning_budget_tokens ?? null,
+        reasoning_budget_message: requestBody.reasoning_budget_message ?? null,
+        seed: requestBody.seed ?? null,
+        n_predict: requestBody.n_predict,
+        stop: requestBody.stop,
+      },
+      chat_template_kwargs: requestBody.chat_template_kwargs ?? null,
+      reasoning_format: requestBody.reasoning_format ?? null,
+      toolsEnabled: Boolean(requestBody.tools?.length),
+      structuredOutput: Boolean(requestBody.response_format),
+      messageCount: requestBody.messages.length,
+      messages: messageSummary,
+      promptTokensCount,
+      ctxSize,
+    });
+  }
 
   return {
     aborted: false,

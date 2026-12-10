@@ -12,12 +12,17 @@ import { applyImageTokenBatchFloor } from "../../shared/imageTokens";
 import { INFERENCE_PRESET_BOUNDS, LOAD_PRESET_BOUNDS } from "../../shared/presetBounds";
 import {
   allocateUniqueName,
+  allocateUniqueNameIntoSet,
   assignUniquePresetNames,
-  autoPresetName,
+  modelOptionLabels,
   preferredDefaultId,
   resolveStoredPresetName,
 } from "../../shared/presetNames";
-import { analyzeTemplateCapabilities, modelPathsMatch } from "../../shared/templateCapabilities";
+import {
+  analyzeTemplateCapabilities,
+  modelPathsMatch,
+  normalizeModelPathKey,
+} from "../../shared/templateCapabilities";
 import { detectThinkingConfig } from "../../shared/thinkingTags";
 import {
   DEFAULT_SAMPLER_ORDER,
@@ -1103,9 +1108,13 @@ export async function getSystemPresets(): Promise<SystemPromptPreset[]> {
  * Inserts a load preset within the caller's active transaction.
  *
  * @param preset - Load preset to insert.
+ * @param options - Optional flags; set `nameAlreadyUnique` when the caller already allocated a unique name in this transaction.
  * @returns No return value.
  */
-function insertLoadPresetInTransaction(preset: LoadPreset): void {
+function insertLoadPresetInTransaction(
+  preset: LoadPreset,
+  options?: { nameAlreadyUnique?: boolean },
+): void {
   const db = getDb();
   let {
     id,
@@ -1123,7 +1132,9 @@ function insertLoadPresetInTransaction(preset: LoadPreset): void {
   if (!id) id = Bun.randomUUIDv7();
   if (!createdAt) createdAt = Date.now();
   if (!updatedAt) updatedAt = createdAt;
-  name = allocateUniqueName(name, listPresetNames("load_presets"));
+  if (!options?.nameAlreadyUnique) {
+    name = allocateUniqueName(name, listPresetNames("load_presets"));
+  }
 
   const storedModelPath = modelPath || config.modelPath || "";
   const configJson = serializeLoadPresetPayload({
@@ -1133,11 +1144,11 @@ function insertLoadPresetInTransaction(preset: LoadPreset): void {
     ...(thinkingTagOverride !== undefined ? { thinkingTagOverride } : {}),
   });
   if (isDefault) {
-    db.prepare("UPDATE load_presets SET is_default = 0, updated_at = ? WHERE is_default = 1").run(
+    db.query("UPDATE load_presets SET is_default = 0, updated_at = ? WHERE is_default = 1").run(
       updatedAt,
     );
   }
-  db.prepare(
+  db.query(
     `INSERT INTO load_presets (id, name, model_path, is_default, is_readonly, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
@@ -1249,7 +1260,7 @@ export async function updateLoadPreset(
       existing.name,
       takenLoadNames,
     );
-    db.prepare(
+    db.query(
       "UPDATE load_presets SET name = ?, model_path = ?, config_json = ?, updated_at = ? WHERE id = ?",
     ).run(newName, newModelPath, newConfigJson, Date.now(), id);
     return "updated";
@@ -1270,7 +1281,7 @@ export async function deleteLoadPreset(id: string): Promise<PresetMutationResult
       .get(id);
     if (!existing) return "not_found";
     if (existing.is_readonly) return "protected";
-    db.prepare("DELETE FROM load_presets WHERE id = ?").run(id);
+    db.query("DELETE FROM load_presets WHERE id = ?").run(id);
     return "deleted";
   })();
 }
@@ -1279,24 +1290,30 @@ export async function deleteLoadPreset(id: string): Promise<PresetMutationResult
  * Inserts an inference preset within the caller's active transaction.
  *
  * @param preset - Inference preset to insert.
+ * @param options - Optional flags; set `nameAlreadyUnique` when the caller already allocated a unique name in this transaction.
  * @returns No return value.
  */
-function insertInferencePresetInTransaction(preset: InferencePreset): void {
+function insertInferencePresetInTransaction(
+  preset: InferencePreset,
+  options?: { nameAlreadyUnique?: boolean },
+): void {
   const db = getDb();
   let { id, name, sourceModelPath, isDefault, createdAt, updatedAt, ...config } = preset;
 
   if (!id) id = Bun.randomUUIDv7();
   if (!createdAt) createdAt = Date.now();
   if (!updatedAt) updatedAt = createdAt;
-  name = allocateUniqueName(name, listPresetNames("inference_presets"));
+  if (!options?.nameAlreadyUnique) {
+    name = allocateUniqueName(name, listPresetNames("inference_presets"));
+  }
 
   const configJson = JSON.stringify(config);
   if (isDefault) {
-    db.prepare(
+    db.query(
       "UPDATE inference_presets SET is_default = 0, updated_at = ? WHERE is_default = 1",
     ).run(updatedAt);
   }
-  db.prepare(
+  db.query(
     `INSERT INTO inference_presets (id, name, source_model_path, is_default, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
   ).run(id, name, sourceModelPath || null, isDefault ? 1 : 0, configJson, createdAt, updatedAt);
 }
@@ -1369,7 +1386,7 @@ export async function updateInferencePreset(
       takenInferenceNames,
     );
 
-    db.prepare(
+    db.query(
       "UPDATE inference_presets SET name = ?, config_json = ?, updated_at = ? WHERE id = ?",
     ).run(newName, JSON.stringify(newConfig), Date.now(), id);
     return "updated";
@@ -1392,7 +1409,7 @@ export async function deleteInferencePreset(id: string): Promise<PresetMutationR
       .get(id);
     if (!existing) return "not_found";
     if (existing.is_default) return "protected";
-    db.prepare("DELETE FROM inference_presets WHERE id = ?").run(id);
+    db.query("DELETE FROM inference_presets WHERE id = ?").run(id);
     return "deleted";
   })();
 }
@@ -1412,7 +1429,7 @@ export async function createSystemPreset(preset: SystemPromptPreset): Promise<vo
     if (!updatedAt) updatedAt = createdAt;
     name = allocateUniqueName(name, listPresetNames("system_presets"));
 
-    db.prepare(
+    db.query(
       `INSERT INTO system_presets (id, name, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
     ).run(id, name, content, createdAt, updatedAt);
   })();
@@ -1454,7 +1471,7 @@ export async function updateSystemPreset(
     args.push(Date.now());
     args.push(id);
 
-    db.prepare(`UPDATE system_presets SET ${setStmts.join(", ")} WHERE id = ?`).run(...args);
+    db.query(`UPDATE system_presets SET ${setStmts.join(", ")} WHERE id = ?`).run(...args);
     return "updated";
   })();
 }
@@ -1472,7 +1489,7 @@ export async function deleteSystemPreset(id: string): Promise<PresetMutationResu
       .query<{ id: string }, [string]>("SELECT id FROM system_presets WHERE id = ?")
       .get(id);
     if (!existing) return "not_found";
-    db.prepare("DELETE FROM system_presets WHERE id = ?").run(id);
+    db.query("DELETE FROM system_presets WHERE id = ?").run(id);
     return "deleted";
   })();
 }
@@ -1494,7 +1511,7 @@ function writePresetName(
 ): void {
   const db = getDb();
   if (table === "load_presets") {
-    db.prepare("UPDATE load_presets SET name = ?, updated_at = ? WHERE id = ?").run(
+    db.query("UPDATE load_presets SET name = ?, updated_at = ? WHERE id = ?").run(
       name,
       updatedAt,
       id,
@@ -1502,14 +1519,14 @@ function writePresetName(
     return;
   }
   if (table === "inference_presets") {
-    db.prepare("UPDATE inference_presets SET name = ?, updated_at = ? WHERE id = ?").run(
+    db.query("UPDATE inference_presets SET name = ?, updated_at = ? WHERE id = ?").run(
       name,
       updatedAt,
       id,
     );
     return;
   }
-  db.prepare("UPDATE system_presets SET name = ?, updated_at = ? WHERE id = ?").run(
+  db.query("UPDATE system_presets SET name = ?, updated_at = ? WHERE id = ?").run(
     name,
     updatedAt,
     id,
@@ -1543,133 +1560,157 @@ function persistPresetRenames(
   return renamed;
 }
 
-/**
- * Leaves a single marked default in one preset list.
- *
- * @param kind - Which preset table to repair.
- * @returns No return value.
- */
-function collapseDuplicateDefaultsSync(kind: "load" | "inference"): void {
-  const db = getDb();
-  const now = Date.now();
-  if (kind === "load") {
-    const presets = getLoadPresetsSync();
-    const keeper = preferredDefaultId(
-      presets.map((preset) => ({
-        id: preset.id,
-        isDefault: preset.isDefault,
-        isReadonly: preset.isReadonly,
-        boundPath: preset.modelPath,
-        createdAt: preset.createdAt,
-      })),
-    );
-    if (!keeper) return;
-    const update = db.prepare(
-      "UPDATE load_presets SET is_default = ?, updated_at = ? WHERE id = ?",
-    );
-    for (const preset of presets) {
-      const should = preset.id === keeper;
-      if (preset.isDefault === should) continue;
-      update.run(should ? 1 : 0, now, preset.id);
-    }
-    return;
-  }
+/** Lightweight load-preset metadata projection avoiding `config_json` reads/parsing. */
+interface LoadPresetMetaRow {
+  id: string;
+  name: string;
+  modelPath: string | null;
+  isDefault: boolean;
+  isReadonly: boolean;
+  createdAt: number;
+}
 
-  const presets = getInferencePresetsSync();
+/** Lightweight inference-preset metadata projection avoiding `config_json` reads/parsing. */
+interface InferencePresetMetaRow {
+  id: string;
+  name: string;
+  sourceModelPath: string | null;
+  isDefault: boolean;
+  createdAt: number;
+}
+
+/** Lightweight system-preset metadata projection avoiding `content` reads. */
+interface SystemPresetMetaRow {
+  id: string;
+  name: string;
+  createdAt: number;
+}
+
+/**
+ * Reads lightweight load-preset metadata columns without touching `config_json`.
+ *
+ * @returns All load-preset metadata rows ordered by creation time.
+ */
+function listLoadPresetMetaSync(): LoadPresetMetaRow[] {
+  const rows = getDb()
+    .query<
+      {
+        id: string;
+        name: string;
+        model_path: string | null;
+        is_default: number;
+        is_readonly: number;
+        created_at: number;
+      },
+      []
+    >(
+      "SELECT id, name, model_path, is_default, is_readonly, created_at FROM load_presets ORDER BY created_at ASC",
+    )
+    .all();
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    modelPath: row.model_path,
+    isDefault: Boolean(row.is_default),
+    isReadonly: Boolean(row.is_readonly),
+    createdAt: row.created_at,
+  }));
+}
+
+/**
+ * Reads lightweight inference-preset metadata columns without touching `config_json`.
+ *
+ * @returns All inference-preset metadata rows ordered by creation time.
+ */
+function listInferencePresetMetaSync(): InferencePresetMetaRow[] {
+  const rows = getDb()
+    .query<
+      {
+        id: string;
+        name: string;
+        source_model_path: string | null;
+        is_default: number;
+        created_at: number;
+      },
+      []
+    >(
+      "SELECT id, name, source_model_path, is_default, created_at FROM inference_presets ORDER BY created_at ASC",
+    )
+    .all();
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    sourceModelPath: row.source_model_path,
+    isDefault: Boolean(row.is_default),
+    createdAt: row.created_at,
+  }));
+}
+
+/**
+ * Reads lightweight system-preset metadata columns without touching `content`.
+ *
+ * @returns All system-preset metadata rows ordered by creation time.
+ */
+function listSystemPresetMetaSync(): SystemPresetMetaRow[] {
+  const rows = getDb()
+    .query<{ id: string; name: string; created_at: number }, []>(
+      "SELECT id, name, created_at FROM system_presets ORDER BY created_at ASC",
+    )
+    .all();
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    createdAt: row.created_at,
+  }));
+}
+
+/**
+ * Leaves a single marked default in `rows`, updating both SQLite and the in-memory metadata rows.
+ *
+ * @param table - Target preset table (`load_presets` or `inference_presets`).
+ * @param rows - Lightweight preset metadata rows to normalize in place.
+ * @param getBoundPath - Accessor for the row's model binding path.
+ * @returns Whether any row remains marked as default.
+ */
+function collapseDuplicateDefaultsInMeta<
+  T extends { id: string; isDefault: boolean; isReadonly?: boolean; createdAt: number },
+>(
+  table: "load_presets" | "inference_presets",
+  rows: readonly T[],
+  getBoundPath: (row: T) => string | null | undefined,
+): boolean {
   const keeper = preferredDefaultId(
-    presets.map((preset) => ({
-      id: preset.id,
-      isDefault: preset.isDefault,
-      boundPath: preset.sourceModelPath,
-      createdAt: preset.createdAt,
+    rows.map((row) => ({
+      id: row.id,
+      isDefault: row.isDefault,
+      ...(row.isReadonly !== undefined ? { isReadonly: row.isReadonly } : {}),
+      boundPath: getBoundPath(row),
+      createdAt: row.createdAt,
     })),
   );
-  if (!keeper) return;
-  const update = db.prepare(
-    "UPDATE inference_presets SET is_default = ?, updated_at = ? WHERE id = ?",
-  );
-  for (const preset of presets) {
-    const should = preset.id === keeper;
-    if (preset.isDefault === should) continue;
-    update.run(should ? 1 : 0, now, preset.id);
+  if (!keeper) return false;
+  const now = Date.now();
+  const sql =
+    table === "load_presets"
+      ? "UPDATE load_presets SET is_default = ?, updated_at = ? WHERE id = ?"
+      : "UPDATE inference_presets SET is_default = ?, updated_at = ? WHERE id = ?";
+  const update = getDb().prepare(sql);
+  for (const row of rows) {
+    const should = row.id === keeper;
+    if (row.isDefault === should) continue;
+    update.run(should ? 1 : 0, now, row.id);
+    row.isDefault = should;
   }
-}
-
-/**
- * Whether any preset path refers to the same GGUF, ignoring slash direction and drive-letter case.
- *
- * @param paths - Paths stored on existing presets.
- * @param primaryPath - Model file being checked.
- * @returns `true` when a preset is already bound to that file.
- */
-function presetBoundToPath(
-  paths: readonly (string | null | undefined)[],
-  primaryPath: string,
-): boolean {
-  return paths.some((path) => modelPathsMatch(path || undefined, primaryPath));
-}
-
-/**
- * Rewrites preset names so each list is unique and old generated titles are gone.
- *
- * @param models - Models from the current scan. Draft companions do not affect titles.
- * @returns No return value.
- */
-function repairPresetNamesSync(models: import("../../shared/types").ModelEntry[]): void {
-  const loadPresets = getLoadPresetsSync();
-  persistPresetRenames(
-    "load_presets",
-    loadPresets,
-    assignUniquePresetNames(
-      loadPresets.map((preset) => ({
-        id: preset.id,
-        name: preset.name,
-        createdAt: preset.createdAt,
-        isReadonly: preset.isReadonly,
-        modelPath: preset.modelPath,
-      })),
-      models,
-    ),
-  );
-
-  const inferencePresets = getInferencePresetsSync();
-  persistPresetRenames(
-    "inference_presets",
-    inferencePresets,
-    assignUniquePresetNames(
-      inferencePresets.map((preset) => ({
-        id: preset.id,
-        name: preset.name,
-        createdAt: preset.createdAt,
-        isReadonly: false,
-        modelPath: preset.sourceModelPath,
-      })),
-      models,
-    ),
-  );
-
-  const systemPresets = getSystemPresetsSync();
-  persistPresetRenames(
-    "system_presets",
-    systemPresets,
-    assignUniquePresetNames(
-      systemPresets.map((preset) => ({
-        id: preset.id,
-        name: preset.name,
-        createdAt: preset.createdAt,
-        modelPath: null,
-      })),
-      [],
-    ),
-  );
+  return true;
 }
 
 /**
  * Ensures each discovered model has a load preset and an inference preset,
  * and that every name in each preset list is unique.
  *
- * Runs atomically in a single SQLite transaction so concurrent scans or early UI
- * requests cannot observe partially seeded or duplicated presets.
+ * Runs atomically in a single SQLite transaction using lightweight metadata
+ * projections (skipping `config_json` and `content` deserialization) and O(1)
+ * in-memory path/name sets.
  *
  * @param models - Models discovered during the current model scan.
  * @returns A promise that resolves once missing presets exist and names are unique.
@@ -1679,32 +1720,101 @@ export async function ensureModelDefaultPresets(
 ): Promise<void> {
   const db = getDb();
   db.transaction(() => {
-    repairPresetNamesSync(models);
-    collapseDuplicateDefaultsSync("load");
-    collapseDuplicateDefaultsSync("inference");
+    const loadMeta = listLoadPresetMetaSync();
+    const infMeta = listInferencePresetMetaSync();
+    const sysMeta = listSystemPresetMetaSync();
 
+    // 1. Repair legacy / duplicate preset names across all three tables in one pass.
+    const assignedLoadNames = assignUniquePresetNames(
+      loadMeta.map((preset) => ({
+        id: preset.id,
+        name: preset.name,
+        createdAt: preset.createdAt,
+        isReadonly: preset.isReadonly,
+        modelPath: preset.modelPath,
+      })),
+      models,
+    );
+    persistPresetRenames("load_presets", loadMeta, assignedLoadNames);
+    for (const row of loadMeta) {
+      const next = assignedLoadNames.get(row.id);
+      if (next) row.name = next;
+    }
+
+    const assignedInfNames = assignUniquePresetNames(
+      infMeta.map((preset) => ({
+        id: preset.id,
+        name: preset.name,
+        createdAt: preset.createdAt,
+        isReadonly: false,
+        modelPath: preset.sourceModelPath,
+      })),
+      models,
+    );
+    persistPresetRenames("inference_presets", infMeta, assignedInfNames);
+    for (const row of infMeta) {
+      const next = assignedInfNames.get(row.id);
+      if (next) row.name = next;
+    }
+
+    const assignedSysNames = assignUniquePresetNames(
+      sysMeta.map((preset) => ({
+        id: preset.id,
+        name: preset.name,
+        createdAt: preset.createdAt,
+        modelPath: null,
+      })),
+      [],
+    );
+    persistPresetRenames("system_presets", sysMeta, assignedSysNames);
+
+    // 2. Collapse duplicate default flags using the already-loaded metadata rows.
+    let hasDefaultLoad = collapseDuplicateDefaultsInMeta(
+      "load_presets",
+      loadMeta,
+      (row) => row.modelPath,
+    );
+    let hasDefaultInf = collapseDuplicateDefaultsInMeta(
+      "inference_presets",
+      infMeta,
+      (row) => row.sourceModelPath,
+    );
+
+    // 3. Seed missing model-bound load and inference presets in O(N) using sets.
     const catalog = models.filter((model) => !model.metadata?.isDraftModel);
-    const loadPresets = getLoadPresetsSync();
-    const infPresets = getInferencePresetsSync();
-    let hasDefaultLoad = loadPresets.some((preset) => preset.isDefault);
-    let hasDefaultInf = infPresets.some((preset) => preset.isDefault);
+    const catalogLabels = modelOptionLabels(catalog);
+
+    const boundLoadPaths = new Set<string>();
+    const usedLoadNameKeys = new Set<string>();
+    for (const row of loadMeta) {
+      const pathKey = normalizeModelPathKey(row.modelPath);
+      if (pathKey) boundLoadPaths.add(pathKey);
+      const nameKey = row.name.trim().toLowerCase();
+      if (nameKey) usedLoadNameKeys.add(nameKey);
+    }
+
+    const boundInfPaths = new Set<string>();
+    const usedInfNameKeys = new Set<string>();
+    for (const row of infMeta) {
+      const pathKey = normalizeModelPathKey(row.sourceModelPath);
+      if (pathKey) boundInfPaths.add(pathKey);
+      const nameKey = row.name.trim().toLowerCase();
+      if (nameKey) usedInfNameKeys.add(nameKey);
+    }
 
     for (const m of models) {
       if (!m.metadata || m.metadata.isDraftModel) continue;
 
-      if (
-        !presetBoundToPath(
-          loadPresets.map((preset) => preset.modelPath),
-          m.primaryPath,
-        )
-      ) {
+      const modelPathKey = normalizeModelPathKey(m.primaryPath);
+      const desiredAutoName = catalogLabels.get(m.primaryPath) ?? m.modelName;
+
+      if (!boundLoadPaths.has(modelPathKey)) {
         const baseConfig = createDefaultLoadConfig(m.primaryPath);
+        const now = Date.now();
+        const uniqueName = allocateUniqueNameIntoSet(desiredAutoName, usedLoadNameKeys);
         const newLoadPreset: LoadPreset = {
           id: Bun.randomUUIDv7(),
-          name: allocateUniqueName(
-            autoPresetName(m, catalog),
-            loadPresets.map((preset) => preset.name),
-          ),
+          name: uniqueName,
           modelPath: m.primaryPath,
           isDefault: !hasDefaultLoad,
           isReadonly: false,
@@ -1724,31 +1834,25 @@ export async function ensureModelDefaultPresets(
               m.metadata.architecture,
             ),
           },
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
+          createdAt: now,
+          updatedAt: now,
         };
-        insertLoadPresetInTransaction(newLoadPreset);
-        loadPresets.push(newLoadPreset);
+        insertLoadPresetInTransaction(newLoadPreset, { nameAlreadyUnique: true });
+        if (modelPathKey) boundLoadPaths.add(modelPathKey);
         if (newLoadPreset.isDefault) hasDefaultLoad = true;
       }
 
-      if (
-        !presetBoundToPath(
-          infPresets.map((preset) => preset.sourceModelPath),
-          m.primaryPath,
-        )
-      ) {
+      if (!boundInfPaths.has(modelPathKey)) {
         const hasCoreSamplingParams =
           m.metadata.defaultTemperature !== undefined &&
           m.metadata.defaultTopK !== undefined &&
           m.metadata.defaultTopP !== undefined;
+        const now = Date.now();
+        const uniqueName = allocateUniqueNameIntoSet(desiredAutoName, usedInfNameKeys);
 
         const newInfPreset: import("../../shared/types").InferencePreset = {
           id: Bun.randomUUIDv7(),
-          name: allocateUniqueName(
-            autoPresetName(m, catalog),
-            infPresets.map((preset) => preset.name),
-          ),
+          name: uniqueName,
           sourceModelPath: m.primaryPath,
           isDefault: !hasDefaultInf,
           ...createDefaultInferenceSampling(),
@@ -1757,11 +1861,11 @@ export async function ensureModelDefaultPresets(
           topP: m.metadata.defaultTopP ?? 0.95,
           minP: m.metadata.defaultMinP ?? (hasCoreSamplingParams ? 0 : 0.05),
           repeatPenalty: m.metadata.defaultRepeatPenalty ?? (hasCoreSamplingParams ? 1.0 : 1.1),
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
+          createdAt: now,
+          updatedAt: now,
         };
-        insertInferencePresetInTransaction(newInfPreset);
-        infPresets.push(newInfPreset);
+        insertInferencePresetInTransaction(newInfPreset, { nameAlreadyUnique: true });
+        if (modelPathKey) boundInfPaths.add(modelPathKey);
         if (newInfPreset.isDefault) hasDefaultInf = true;
       }
     }

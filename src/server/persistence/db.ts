@@ -14,6 +14,8 @@ let _db: Database | null = null;
 let _dbPath: string | null = null;
 let _vacuumInterval: ReturnType<typeof setInterval> | null = null;
 let _dbGeneration = 0;
+let _cachedAppDataOverride: string | null = null;
+let _cachedAppDataDir: string | null = null;
 const APP_DATA_DIR_ENV = "LLAMAFORGE_APP_DATA_DIR";
 
 /**
@@ -104,8 +106,10 @@ function migrateChatsParentDeleteSetNull(db: Database): void {
       `);
       db.exec("DROP TABLE chats;");
       db.exec("ALTER TABLE chats_new RENAME TO chats;");
-      db.exec("CREATE INDEX IF NOT EXISTS idx_chats_created_at ON chats(created_at);");
-      db.exec("CREATE INDEX IF NOT EXISTS idx_chats_updated_at ON chats(updated_at);");
+      db.exec(
+        "CREATE INDEX IF NOT EXISTS idx_chats_created_at_id ON chats(created_at DESC, id DESC);",
+      );
+      db.exec("CREATE INDEX IF NOT EXISTS idx_chats_parent_id ON chats(parent_id);");
 
       const violations = db
         .query<{ table: string; rowid: number; parent: string; fkid: number }, []>(
@@ -155,11 +159,16 @@ function enableIncrementalAutoVacuum(db: Database): void {
  * @returns Absolute path to the `.llamaforge` data directory, creating it when needed.
  */
 export function getAppDataDir(): string {
-  const override = process.env[APP_DATA_DIR_ENV]?.trim();
+  const override = process.env[APP_DATA_DIR_ENV]?.trim() ?? "";
+  if (_cachedAppDataDir !== null && _cachedAppDataOverride === override) {
+    return _cachedAppDataDir;
+  }
   const appData = override ? resolve(override) : join(os.homedir(), ".llamaforge");
   if (!fs.existsSync(appData)) {
     fs.mkdirSync(appData, { recursive: true });
   }
+  _cachedAppDataOverride = override;
+  _cachedAppDataDir = appData;
   return appData;
 }
 
@@ -196,12 +205,24 @@ function resolveDbPath(path?: string): string {
  */
 export function resetDb(): void {
   _dbGeneration += 1;
+  _cachedAppDataDir = null;
+  _cachedAppDataOverride = null;
   // S3 fix: clear the incremental vacuum interval to prevent leaks
   if (_vacuumInterval !== null) {
     clearInterval(_vacuumInterval);
     _vacuumInterval = null;
   }
   if (_db) {
+    try {
+      const queryOnly = _db
+        .query<{ query_only: number }, []>("PRAGMA query_only")
+        .get()?.query_only;
+      if (queryOnly !== 1) {
+        _db.exec("PRAGMA optimize;");
+      }
+    } catch {
+      // Ignore optimize errors on closing or read-only databases.
+    }
     _db.close();
     _db = null;
     _dbPath = null;
@@ -218,18 +239,21 @@ export function getDbGeneration(): number {
   return _dbGeneration;
 }
 
-const LATEST_DB_VERSION = 6;
+const LATEST_DB_VERSION = 7;
 
 /**
- * Ensures `messages` swipe columns and the `messages_fts` full-text search virtual
- * table and triggers exist. When `backfillFts` is true and `messages_fts` is empty,
- * indexes all existing message rows.
+ * Ensures `messages` swipe columns and the external-content `messages_fts`
+ * full-text search virtual table and rowid-keyed sync triggers exist.
+ *
+ * External-content FTS5 (`content='messages', content_rowid='rowid'`) avoids
+ * duplicating all message text on disk and replaces O(N) full-table scans on
+ * `UNINDEXED` columns with O(log N) rowid maintenance during updates and deletes.
  *
  * @param db - Writable SQLite database handle.
- * @param backfillFts - Whether to populate `messages_fts` from existing `messages` rows.
+ * @param rebuildFts - Whether to rebuild the FTS5 index from existing `messages` rows.
  * @returns No return value.
  */
-function ensureSwipesAndFtsSchema(db: Database, backfillFts: boolean): void {
+function ensureSwipesAndFtsSchema(db: Database, rebuildFts: boolean): void {
   if (hasTable(db, "messages")) {
     if (!hasColumn(db, "messages", "swipes_json")) {
       db.run("ALTER TABLE messages ADD COLUMN swipes_json TEXT");
@@ -239,52 +263,92 @@ function ensureSwipesAndFtsSchema(db: Database, backfillFts: boolean): void {
     }
   }
 
+  const existingFtsSql = db
+    .query<{ sql: string | null }, []>(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts' LIMIT 1",
+    )
+    .get()?.sql;
+  const needsExternalContentMigration =
+    Boolean(existingFtsSql) && !existingFtsSql?.includes("content='messages'");
+
+  if (needsExternalContentMigration) {
+    db.run("DROP TRIGGER IF EXISTS messages_fts_ai;");
+    db.run("DROP TRIGGER IF EXISTS messages_fts_ad;");
+    db.run("DROP TRIGGER IF EXISTS messages_fts_au;");
+    db.run("DROP TRIGGER IF EXISTS chats_fts_ad;");
+    db.run("DROP TRIGGER IF EXISTS chats_fts_bd;");
+    db.run("DROP TABLE IF EXISTS messages_fts;");
+  }
+
+  // Drop legacy chat-level FTS triggers: SQLite ON DELETE CASCADE fires
+  // messages_fts_ad per deleted row, so a chat-level FTS delete trigger would
+  // delete each row twice and corrupt an external-content FTS5 index.
+  db.run("DROP TRIGGER IF EXISTS chats_fts_ad;");
+  db.run("DROP TRIGGER IF EXISTS chats_fts_bd;");
+
   db.run(`
     CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
       content,
       chat_id UNINDEXED,
-      message_id UNINDEXED
+      content='messages',
+      content_rowid='rowid'
     );
   `);
 
   if (hasTable(db, "messages")) {
     db.run(`
       CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
-        INSERT INTO messages_fts (content, chat_id, message_id)
-        VALUES (NEW.content, NEW.chat_id, NEW.id);
+        INSERT INTO messages_fts (rowid, content, chat_id)
+        VALUES (NEW.rowid, NEW.content, NEW.chat_id);
       END;
     `);
     db.run(`
       CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
-        DELETE FROM messages_fts WHERE message_id = OLD.id;
+        INSERT INTO messages_fts (messages_fts, rowid, content, chat_id)
+        VALUES ('delete', OLD.rowid, OLD.content, OLD.chat_id);
       END;
     `);
     db.run(`
-      CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF content ON messages BEGIN
-        DELETE FROM messages_fts WHERE message_id = OLD.id;
-        INSERT INTO messages_fts (content, chat_id, message_id)
-        VALUES (NEW.content, NEW.chat_id, NEW.id);
+      CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF content ON messages
+      WHEN OLD.content IS NOT NEW.content BEGIN
+        INSERT INTO messages_fts (messages_fts, rowid, content, chat_id)
+        VALUES ('delete', OLD.rowid, OLD.content, OLD.chat_id);
+        INSERT INTO messages_fts (rowid, content, chat_id)
+        VALUES (NEW.rowid, NEW.content, NEW.chat_id);
       END;
     `);
   }
 
+  if ((rebuildFts || needsExternalContentMigration) && hasTable(db, "messages")) {
+    db.run("INSERT INTO messages_fts(messages_fts) VALUES('rebuild');");
+  }
+}
+
+/**
+ * Applies the v7 index cleanup: adds `chats(parent_id)` and composite
+ * `chats(created_at DESC, id DESC)` indexes while dropping redundant/unused
+ * indexes that added write overhead.
+ *
+ * @param db - Writable SQLite database handle.
+ * @returns No return value.
+ */
+function ensureOptimizedIndexes(db: Database): void {
+  if (hasTable(db, "messages")) {
+    db.run("CREATE INDEX IF NOT EXISTS idx_messages_chat_position ON messages(chat_id, position);");
+    db.run("DROP INDEX IF EXISTS idx_messages_chat_id;");
+    db.run("DROP INDEX IF EXISTS idx_messages_position;");
+  }
+  if (hasTable(db, "attachments")) {
+    db.run("CREATE INDEX IF NOT EXISTS idx_attachments_message_id ON attachments(message_id);");
+    db.run("CREATE INDEX IF NOT EXISTS idx_attachments_file_path ON attachments(file_path);");
+  }
   if (hasTable(db, "chats")) {
-    db.run(`
-      CREATE TRIGGER IF NOT EXISTS chats_fts_ad AFTER DELETE ON chats BEGIN
-        DELETE FROM messages_fts WHERE chat_id = OLD.id;
-      END;
-    `);
-  }
-
-  if (backfillFts && hasTable(db, "messages")) {
-    const existingIndexed =
-      db.query<{ cnt: number }, []>("SELECT COUNT(*) as cnt FROM messages_fts").get()?.cnt ?? 0;
-    if (existingIndexed === 0) {
-      db.run(`
-        INSERT INTO messages_fts (content, chat_id, message_id)
-        SELECT content, chat_id, id FROM messages;
-      `);
-    }
+    db.run(
+      "CREATE INDEX IF NOT EXISTS idx_chats_created_at_id ON chats(created_at DESC, id DESC);",
+    );
+    db.run("CREATE INDEX IF NOT EXISTS idx_chats_parent_id ON chats(parent_id);");
+    db.run("DROP INDEX IF EXISTS idx_chats_created_at;");
+    db.run("DROP INDEX IF EXISTS idx_chats_updated_at;");
   }
 }
 
@@ -337,6 +401,7 @@ function openAndProbeDb(resolvedPath: string): { db: Database; currentVersion: n
     db.exec("PRAGMA busy_timeout = 5000;");
     db.exec("PRAGMA foreign_keys = ON;");
     db.exec("PRAGMA temp_store = MEMORY;");
+    db.exec("PRAGMA cache_size = -16384;");
     const currentVersion =
       db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
     if (currentVersion <= LATEST_DB_VERSION) {
@@ -362,12 +427,13 @@ function openAndProbeDb(resolvedPath: string): { db: Database; currentVersion: n
  * @returns The active {@link Database} instance.
  */
 export function getDb(path?: string): Database {
+  if (_db && path === undefined) {
+    return _db;
+  }
+
   const resolvedPath = resolveDbPath(path);
 
   if (_db) {
-    if (path === undefined) {
-      return _db;
-    }
     if (_dbPath === resolvedPath) {
       return _db;
     }
@@ -426,7 +492,7 @@ export function getDb(path?: string): Database {
   }
 
   _db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
-  _db.exec("PRAGMA incremental_vacuum;");
+  _db.exec("PRAGMA incremental_vacuum(200);");
 
   if (currentVersion < LATEST_DB_VERSION) {
     // Skip migration noise for brand-new databases that have no tables yet.
@@ -473,8 +539,15 @@ export function getDb(path?: string): Database {
       }
       if (currentVersion < 6) {
         _db.exec("BEGIN TRANSACTION;");
-        ensureSwipesAndFtsSchema(_db, true);
+        ensureSwipesAndFtsSchema(_db, false);
         _db.exec("PRAGMA user_version = 6;");
+        _db.exec("COMMIT;");
+      }
+      if (currentVersion < 7) {
+        _db.exec("BEGIN TRANSACTION;");
+        ensureSwipesAndFtsSchema(_db, true);
+        ensureOptimizedIndexes(_db);
+        _db.exec("PRAGMA user_version = 7;");
         _db.exec("COMMIT;");
       }
       if (hasAnyTables) {
@@ -628,11 +701,7 @@ export function initDbSchema(db: Database): void {
   `);
 
   // Indexes for performance
-  db.run("CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id);");
-  db.run("CREATE INDEX IF NOT EXISTS idx_messages_chat_position ON messages(chat_id, position);");
-  db.run("CREATE INDEX IF NOT EXISTS idx_messages_position ON messages(position);");
-  db.run("CREATE INDEX IF NOT EXISTS idx_attachments_message_id ON attachments(message_id);");
-  db.run("CREATE INDEX IF NOT EXISTS idx_attachments_file_path ON attachments(file_path);");
+  ensureOptimizedIndexes(db);
   try {
     db.run("ALTER TABLE attachments ADD COLUMN text_truncated INTEGER NOT NULL DEFAULT 0");
   } catch (err: unknown) {
@@ -645,8 +714,6 @@ export function initDbSchema(db: Database): void {
     const message = err instanceof Error ? err.message : String(err);
     if (!message.toLowerCase().includes("duplicate column")) throw err;
   }
-  db.run("CREATE INDEX IF NOT EXISTS idx_chats_created_at ON chats(created_at);");
-  db.run("CREATE INDEX IF NOT EXISTS idx_chats_updated_at ON chats(updated_at);");
   ensureSwipesAndFtsSchema(db, false);
 }
 

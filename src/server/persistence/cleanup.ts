@@ -101,37 +101,48 @@ export interface CleanupOrphanedAttachmentsOptions {
   minAgeMs?: number;
 }
 
-/** Maximum concurrent filesystem tasks during orphan cleanup to avoid EMFILE bursts. */
+/** Maximum concurrent filesystem operations across all levels of orphan cleanup. */
 const CLEANUP_CONCURRENCY_LIMIT = 16;
 
 /**
- * Runs an async worker over `items` with bounded parallelism.
+ * Creates a counting semaphore bounding total concurrent async filesystem operations
+ * across all nested directory levels so cleanup never triggers EMFILE bursts.
  *
- * @param items - Input items to process.
- * @param limit - Maximum number of in-flight workers.
- * @param worker - Async operation executed for each item.
- * @returns A promise that resolves once every item has finished.
+ * @param limit - Maximum number of simultaneously executing operations.
+ * @returns Helper running `fn` under a single shared permit pool.
  */
-async function mapWithConcurrency<T>(
-  items: readonly T[],
-  limit: number,
-  worker: (item: T) => Promise<void>,
-): Promise<void> {
-  if (items.length === 0) return;
-  let nextIndex = 0;
-  const workerCount = Math.min(Math.max(1, limit), items.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIndex < items.length) {
-        const index = nextIndex;
-        nextIndex += 1;
-        const item = items[index];
-        if (item !== undefined) {
-          await worker(item);
-        }
-      }
-    }),
-  );
+function createConcurrencyLimiter(limit: number): <T>(fn: () => Promise<T>) => Promise<T> {
+  const maxPermits = Math.max(1, limit);
+  let inFlight = 0;
+  const waiters: Array<() => void> = [];
+
+  const acquire = (): Promise<void> => {
+    if (inFlight < maxPermits) {
+      inFlight += 1;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      waiters.push(() => {
+        inFlight += 1;
+        resolve();
+      });
+    });
+  };
+
+  const release = (): void => {
+    inFlight -= 1;
+    const next = waiters.shift();
+    if (next) next();
+  };
+
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    await acquire();
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
 }
 
 /**
@@ -166,57 +177,91 @@ export async function cleanupOrphanedAttachments(options: CleanupOrphanedAttachm
 
     // M7 fix: skip cleanup for chats with active generations or in-flight imports
     const activeChatIds = getActiveGenerationChatIds();
-    await mapWithConcurrency(chatDirs, CLEANUP_CONCURRENCY_LIMIT, async (chatDir) => {
-      if (!chatDir.isDirectory()) return;
-      if (activeChatIds.has(chatDir.name) || protectedChatOperations.has(chatDir.name)) return;
-      const chatDirPath = path.join(rootDir, chatDir.name);
+    const limitIo = createConcurrencyLimiter(CLEANUP_CONCURRENCY_LIMIT);
 
-      const messageDirs = await fs.readdir(chatDirPath, { withFileTypes: true }).catch(() => null);
-      if (!messageDirs) return;
+    await Promise.all(
+      chatDirs.map(async (chatDir) => {
+        if (!chatDir.isDirectory()) return;
+        if (activeChatIds.has(chatDir.name) || protectedChatOperations.has(chatDir.name)) return;
+        const chatDirPath = path.join(rootDir, chatDir.name);
 
-      await mapWithConcurrency(messageDirs, CLEANUP_CONCURRENCY_LIMIT, async (msgDir) => {
-        if (!msgDir.isDirectory()) return;
-        const msgDirPath = path.join(chatDirPath, msgDir.name);
+        const messageDirs = await limitIo(() =>
+          fs.readdir(chatDirPath, { withFileTypes: true }).catch(() => null),
+        );
+        if (!messageDirs) return;
 
-        const files = await fs.readdir(msgDirPath, { withFileTypes: true }).catch(() => null);
-        if (!files) return;
+        let removedAnyMsgDir = false;
+        await Promise.all(
+          messageDirs.map(async (msgDir) => {
+            if (!msgDir.isDirectory()) return;
+            const msgDirPath = path.join(chatDirPath, msgDir.name);
 
-        await mapWithConcurrency(files, CLEANUP_CONCURRENCY_LIMIT, async (file) => {
-          if (!file.isFile()) return;
-          if (protectedChatOperations.has(chatDir.name)) return;
+            const files = await limitIo(() =>
+              fs.readdir(msgDirPath, { withFileTypes: true }).catch(() => null),
+            );
+            if (!files) return;
 
-          const relPath = ["attachments", chatDir.name, msgDir.name, file.name].join("/");
-          if (
-            !referencedSet.has(relPath) &&
-            !isProtectedVideoAudioSidecar(relPath, referencedSet, stemIndex)
-          ) {
-            const fullPath = path.join(msgDirPath, file.name);
-            if (minAgeMs > 0) {
-              const stat = await fs.stat(fullPath).catch(() => null);
-              if (stat && stat.mtimeMs > cutoffMs) {
-                return;
+            let deletedAnyFile = false;
+            await Promise.all(
+              files.map(async (file) => {
+                if (!file.isFile()) return;
+                if (protectedChatOperations.has(chatDir.name)) return;
+
+                const relPath = ["attachments", chatDir.name, msgDir.name, file.name].join("/");
+                if (
+                  !referencedSet.has(relPath) &&
+                  !isProtectedVideoAudioSidecar(relPath, referencedSet, stemIndex)
+                ) {
+                  const fullPath = path.join(msgDirPath, file.name);
+                  await limitIo(async () => {
+                    if (minAgeMs > 0) {
+                      const stat = await Bun.file(fullPath)
+                        .stat()
+                        .catch(() => null);
+                      if (stat && stat.mtimeMs > cutoffMs) {
+                        return;
+                      }
+                    }
+                    logInfo(`Cleaning up orphaned attachment: ${relPath}`);
+                    try {
+                      await Bun.file(fullPath).delete();
+                      deletedAnyFile = true;
+                    } catch (e) {
+                      logError(`Failed to unlink orphaned file ${relPath}:`, e);
+                    }
+                  });
+                }
+              }),
+            );
+
+            // Skip the second readdir pass when the directory was non-empty and nothing was deleted.
+            if (files.length === 0 || deletedAnyFile) {
+              const remainingInMsg = await limitIo(() => fs.readdir(msgDirPath).catch(() => null));
+              if (remainingInMsg !== null && remainingInMsg.length === 0) {
+                await limitIo(async () => {
+                  try {
+                    await fs.rmdir(msgDirPath);
+                    removedAnyMsgDir = true;
+                  } catch (e) {
+                    logError(`Failed to rmdir ${msgDirPath}:`, e);
+                  }
+                });
               }
             }
-            logInfo(`Cleaning up orphaned attachment: ${relPath}`);
-            await Bun.file(fullPath)
-              .delete()
-              .catch((e) => logError(`Failed to unlink orphaned file ${relPath}:`, e));
+          }),
+        );
+
+        // Skip the second readdir pass when the chat folder was non-empty and no message folder was removed.
+        if (messageDirs.length === 0 || removedAnyMsgDir) {
+          const remainingInChat = await limitIo(() => fs.readdir(chatDirPath).catch(() => null));
+          if (remainingInChat !== null && remainingInChat.length === 0) {
+            await limitIo(() =>
+              fs.rmdir(chatDirPath).catch((e) => logError(`Failed to rmdir ${chatDirPath}:`, e)),
+            );
           }
-        });
-
-        // Clean up empty message directory only when readdir succeeded and confirmed empty
-        const remainingInMsg = await fs.readdir(msgDirPath).catch(() => null);
-        if (remainingInMsg !== null && remainingInMsg.length === 0) {
-          await fs.rmdir(msgDirPath).catch((e) => logError(`Failed to rmdir ${msgDirPath}:`, e));
         }
-      });
-
-      // If chat directory is confirmed empty, remove it
-      const remainingInChat = await fs.readdir(chatDirPath).catch(() => null);
-      if (remainingInChat !== null && remainingInChat.length === 0) {
-        await fs.rmdir(chatDirPath).catch((e) => logError(`Failed to rmdir ${chatDirPath}:`, e));
-      }
-    });
+      }),
+    );
   } catch (err: unknown) {
     if (err instanceof Error && "code" in err && err.code === "ENOENT") {
       // Expected if attachments dir doesn't exist yet

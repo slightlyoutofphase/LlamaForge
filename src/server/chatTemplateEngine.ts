@@ -213,10 +213,111 @@ export function parseThinkTagsWithFallback(
   return primary;
 }
 
-type TagPair = {
+/**
+ * Precompiled thinking delimiter pair with pre-sliced strict prefixes and
+ * boundary metadata so the hot per-token loop does zero regex or substring allocations.
+ */
+interface CompiledTagPair {
   openTag: string;
   closeTag: string;
-};
+  needsBoundary: boolean;
+  /** Strict non-empty prefixes of `openTag`, ordered longest-first. */
+  openPrefixes: readonly string[];
+  /** Strict non-empty prefixes of `closeTag`, ordered longest-first. */
+  closePrefixes: readonly string[];
+}
+
+/**
+ * Builds strict non-empty prefixes of `tag` ordered from longest (`length - 1`) down to `1`.
+ *
+ * @param tag - Thinking open or close delimiter.
+ * @returns Ordered prefix array for zero-allocation trailing partial-tag checks.
+ */
+function buildTagPrefixes(tag: string): readonly string[] {
+  if (!tag || tag.length <= 1) return [];
+  const prefixes: string[] = [];
+  for (let i = tag.length - 1; i >= 1; i--) {
+    prefixes.push(tag.substring(0, i));
+  }
+  return prefixes;
+}
+
+/**
+ * Compiles one thinking delimiter pair for hot-path streaming scans.
+ *
+ * @param openTag - Opening delimiter.
+ * @param closeTag - Closing delimiter.
+ * @returns Precompiled {@link CompiledTagPair}.
+ */
+function compileTagPair(openTag: string, closeTag: string): CompiledTagPair {
+  return {
+    openTag,
+    closeTag,
+    needsBoundary: /[A-Za-z0-9]$/.test(openTag),
+    openPrefixes: buildTagPrefixes(openTag),
+    closePrefixes: buildTagPrefixes(closeTag),
+  };
+}
+
+const COMPILED_GEMMA4_PAIR = compileTagPair(
+  GEMMA4_THINKING_CONFIG.openTag,
+  GEMMA4_THINKING_CONFIG.closeTag,
+);
+const COMPILED_DEFAULT_PAIR = compileTagPair(
+  DEFAULT_THINKING_CONFIG.openTag,
+  DEFAULT_THINKING_CONFIG.closeTag,
+);
+const BUILTIN_COMPILED_PAIRS: readonly CompiledTagPair[] = [
+  COMPILED_GEMMA4_PAIR,
+  COMPILED_DEFAULT_PAIR,
+];
+
+/**
+ * Finds the longest trailing substring of `raw` matching a precompiled prefix list.
+ *
+ * @param raw - Pending text buffer.
+ * @param prefixes - Strict prefixes ordered longest-first.
+ * @returns Matching prefix length, or `0` when none match.
+ */
+function longestTrailingSinglePrefix(raw: string, prefixes: readonly string[]): number {
+  const rawLen = raw.length;
+  for (let i = 0; i < prefixes.length; i++) {
+    const prefix = prefixes[i];
+    if (prefix && prefix.length <= rawLen && raw.endsWith(prefix)) {
+      return prefix.length;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Finds the longest trailing substring of `raw` matching any precompiled prefix list.
+ *
+ * @param raw - Pending text buffer.
+ * @param prefixLists - Ordered candidate prefix lists.
+ * @returns Longest matching prefix length, or `0` when none match.
+ */
+function longestTrailingCompiledPrefix(
+  raw: string,
+  prefixLists: readonly (readonly string[])[],
+): number {
+  let longest = 0;
+  const rawLen = raw.length;
+  for (let p = 0; p < prefixLists.length; p++) {
+    const prefixes = prefixLists[p];
+    if (!prefixes) continue;
+    for (let i = 0; i < prefixes.length; i++) {
+      const prefix = prefixes[i];
+      if (!prefix) continue;
+      if (prefix.length <= longest) break;
+      if (prefix.length <= rawLen && raw.endsWith(prefix)) {
+        longest = prefix.length;
+        break;
+      }
+    }
+  }
+  return longest;
+}
 
 /**
  * Incremental cursor state used by {@link applyAssistantStreamDelta} and
@@ -226,7 +327,10 @@ type TagPair = {
 interface IncrementalTagParserState {
   configuredOpenTag: string;
   configuredCloseTag: string;
-  activePair: TagPair | null;
+  candidatePairs: readonly CompiledTagPair[];
+  candidateOpenPrefixLists: readonly (readonly string[])[];
+  activePair: CompiledTagPair | null;
+  activePairList: readonly [CompiledTagPair] | null;
   isThinking: boolean;
   skippingOpenWhitespace: boolean;
   pending: string;
@@ -237,47 +341,60 @@ interface IncrementalTagParserState {
 }
 
 /**
- * Returns the ordered candidate tag pairs (preferred first, then built-in fallbacks).
+ * Returns the ordered compiled candidate tag pairs (preferred first, then built-in fallbacks).
  *
  * @param openTag - Preferred open delimiter.
  * @param closeTag - Preferred close delimiter.
- * @returns Deduplicated candidate pairs.
+ * @returns Deduplicated compiled candidate pairs.
  */
-function candidateTagPairs(openTag: string, closeTag: string): TagPair[] {
-  const pairs: TagPair[] = [];
+function compileCandidateTagPairs(openTag: string, closeTag: string): readonly CompiledTagPair[] {
+  const pairs: CompiledTagPair[] = [];
   if (openTag && closeTag) {
-    pairs.push({ openTag, closeTag });
+    if (openTag === COMPILED_GEMMA4_PAIR.openTag && closeTag === COMPILED_GEMMA4_PAIR.closeTag) {
+      pairs.push(COMPILED_GEMMA4_PAIR);
+    } else if (
+      openTag === COMPILED_DEFAULT_PAIR.openTag &&
+      closeTag === COMPILED_DEFAULT_PAIR.closeTag
+    ) {
+      pairs.push(COMPILED_DEFAULT_PAIR);
+    } else {
+      pairs.push(compileTagPair(openTag, closeTag));
+    }
   }
-  for (const alt of [GEMMA4_THINKING_CONFIG, DEFAULT_THINKING_CONFIG]) {
+  for (const alt of BUILTIN_COMPILED_PAIRS) {
     if (alt.openTag === openTag && alt.closeTag === closeTag) continue;
-    pairs.push({ openTag: alt.openTag, closeTag: alt.closeTag });
+    pairs.push(alt);
   }
   return pairs;
 }
 
 /**
- * Advances an incremental tag parser by one incoming text chunk (or flushes on `final`).
+ * Advances an incremental tag parser by one incoming text chunk (or flushes on `final`),
+ * returning the newly emitted content and thinking fragments directly to avoid slicing
+ * the full accumulated reply string on every token.
  *
  * @param parser - Mutable incremental parser cursor.
  * @param chunk - New raw text fragment appended to `pending`.
  * @param final - When `true`, flushes all held-back partial tag prefixes.
- * @returns No return value.
+ * @returns Newly emitted visible content and thinking deltas for this step.
  */
 function advanceIncrementalTagParser(
   parser: IncrementalTagParserState,
   chunk: string,
   final: boolean,
-): void {
+): { contentDelta: string; thinkingDelta: string } {
   if (chunk) {
     parser.pending += chunk;
     parser.processedLength += chunk.length;
   }
 
+  let contentDelta = "";
+  let thinkingDelta = "";
   const holdBackEnabled = Boolean(parser.configuredOpenTag && parser.configuredCloseTag);
 
   while (parser.pending.length > 0) {
     if (parser.isThinking && parser.activePair) {
-      const { closeTag } = parser.activePair;
+      const { closeTag, closePrefixes } = parser.activePair;
       if (parser.skippingOpenWhitespace) {
         let wsEnd = 0;
         while (wsEnd < parser.pending.length && /\s/.test(parser.pending[wsEnd] ?? "")) {
@@ -293,7 +410,9 @@ function advanceIncrementalTagParser(
       const closeIdx = parser.pending.indexOf(closeTag);
       if (closeIdx !== -1) {
         if (closeIdx > 0) {
-          parser.emittedThinking += parser.pending.slice(0, closeIdx);
+          const piece = parser.pending.slice(0, closeIdx);
+          parser.emittedThinking += piece;
+          thinkingDelta += piece;
         }
         parser.pending = parser.pending.slice(closeIdx + closeTag.length);
         parser.isThinking = false;
@@ -301,57 +420,64 @@ function advanceIncrementalTagParser(
       }
 
       if (final) {
-        parser.emittedThinking += parser.pending;
+        const piece = parser.pending;
+        parser.emittedThinking += piece;
+        thinkingDelta += piece;
         parser.pending = "";
         break;
       }
 
-      const hold = longestTrailingTagPrefix(parser.pending, [closeTag]);
+      const hold = longestTrailingSinglePrefix(parser.pending, closePrefixes);
       const emitEnd = parser.pending.length - hold;
       if (emitEnd > 0) {
-        parser.emittedThinking += parser.pending.slice(0, emitEnd);
-        parser.pending = parser.pending.slice(emitEnd);
+        const piece =
+          emitEnd === parser.pending.length ? parser.pending : parser.pending.slice(0, emitEnd);
+        parser.emittedThinking += piece;
+        thinkingDelta += piece;
+        parser.pending = emitEnd === parser.pending.length ? "" : parser.pending.slice(emitEnd);
       }
       break;
     }
 
-    const pairs = parser.activePair
-      ? [parser.activePair]
-      : candidateTagPairs(parser.configuredOpenTag, parser.configuredCloseTag);
+    const pairs = parser.activePairList ?? parser.candidatePairs;
 
-    let bestDefinite: { idx: number; pair: TagPair } | null = null;
-    let bestAmbiguousIdx: number | null = null;
+    let bestDefiniteIdx = -1;
+    let bestDefinitePair: CompiledTagPair | null = null;
+    let bestAmbiguousIdx = -1;
 
-    for (const pair of pairs) {
-      const needsBoundary = /[A-Za-z0-9]$/.test(pair.openTag);
+    for (let p = 0; p < pairs.length; p++) {
+      const pair = pairs[p];
+      if (!pair) continue;
       let searchFrom = 0;
       while (searchFrom < parser.pending.length) {
         const idx = parser.pending.indexOf(pair.openTag, searchFrom);
         if (idx === -1) break;
-        if (bestDefinite !== null && idx >= bestDefinite.idx) break;
+        if (bestDefiniteIdx !== -1 && idx >= bestDefiniteIdx) break;
 
-        if (!needsBoundary) {
-          bestDefinite = { idx, pair };
+        if (!pair.needsBoundary) {
+          bestDefiniteIdx = idx;
+          bestDefinitePair = pair;
           break;
         }
 
         const endIdx = idx + pair.openTag.length;
         if (endIdx >= parser.pending.length) {
           if (final) {
-            bestDefinite = { idx, pair };
-          } else if (bestAmbiguousIdx === null || idx < bestAmbiguousIdx) {
+            bestDefiniteIdx = idx;
+            bestDefinitePair = pair;
+          } else if (bestAmbiguousIdx === -1 || idx < bestAmbiguousIdx) {
             bestAmbiguousIdx = idx;
           }
           break;
         }
 
-        const after = parser.pending.slice(endIdx);
         if (isOpenTagBoundary(parser.pending, endIdx, pair.closeTag)) {
-          bestDefinite = { idx, pair };
+          bestDefiniteIdx = idx;
+          bestDefinitePair = pair;
           break;
         }
-        if (!final && pair.closeTag && pair.closeTag.startsWith(after)) {
-          if (bestAmbiguousIdx === null || idx < bestAmbiguousIdx) {
+        if (!final && pair.closeTag && pair.closeTag.startsWith(parser.pending.slice(endIdx))) {
+          if (bestAmbiguousIdx === -1 || idx < bestAmbiguousIdx) {
             bestAmbiguousIdx = idx;
           }
           break;
@@ -361,44 +487,57 @@ function advanceIncrementalTagParser(
     }
 
     if (
-      bestDefinite !== null &&
-      (bestAmbiguousIdx === null || bestDefinite.idx <= bestAmbiguousIdx)
+      bestDefinitePair !== null &&
+      (bestAmbiguousIdx === -1 || bestDefiniteIdx <= bestAmbiguousIdx)
     ) {
-      if (bestDefinite.idx > 0) {
-        parser.emittedContent += parser.pending.slice(0, bestDefinite.idx);
+      if (bestDefiniteIdx > 0) {
+        const piece = parser.pending.slice(0, bestDefiniteIdx);
+        parser.emittedContent += piece;
+        contentDelta += piece;
       }
-      parser.activePair = bestDefinite.pair;
+      if (parser.activePair !== bestDefinitePair) {
+        parser.activePair = bestDefinitePair;
+        parser.activePairList = [bestDefinitePair];
+      }
       parser.isThinking = true;
       parser.skippingOpenWhitespace = true;
-      parser.pending = parser.pending.slice(bestDefinite.idx + bestDefinite.pair.openTag.length);
+      parser.pending = parser.pending.slice(bestDefiniteIdx + bestDefinitePair.openTag.length);
       continue;
     }
 
-    if (bestAmbiguousIdx !== null) {
+    if (bestAmbiguousIdx !== -1) {
       if (bestAmbiguousIdx > 0) {
-        parser.emittedContent += parser.pending.slice(0, bestAmbiguousIdx);
+        const piece = parser.pending.slice(0, bestAmbiguousIdx);
+        parser.emittedContent += piece;
+        contentDelta += piece;
         parser.pending = parser.pending.slice(bestAmbiguousIdx);
       }
       break;
     }
 
     if (final || !holdBackEnabled) {
-      parser.emittedContent += parser.pending;
+      const piece = parser.pending;
+      parser.emittedContent += piece;
+      contentDelta += piece;
       parser.pending = "";
       break;
     }
 
-    const hold = longestTrailingTagPrefix(
-      parser.pending,
-      pairs.map((p) => p.openTag),
-    );
+    const hold = parser.activePair
+      ? longestTrailingSinglePrefix(parser.pending, parser.activePair.openPrefixes)
+      : longestTrailingCompiledPrefix(parser.pending, parser.candidateOpenPrefixLists);
     const emitEnd = parser.pending.length - hold;
     if (emitEnd > 0) {
-      parser.emittedContent += parser.pending.slice(0, emitEnd);
-      parser.pending = parser.pending.slice(emitEnd);
+      const piece =
+        emitEnd === parser.pending.length ? parser.pending : parser.pending.slice(0, emitEnd);
+      parser.emittedContent += piece;
+      contentDelta += piece;
+      parser.pending = emitEnd === parser.pending.length ? "" : parser.pending.slice(emitEnd);
     }
     break;
   }
+
+  return { contentDelta, thinkingDelta };
 }
 
 /**
@@ -435,10 +574,14 @@ function ensureIncrementalTagParser(
     return existing;
   }
 
+  const candidatePairs = compileCandidateTagPairs(openTag, closeTag);
   const parser: IncrementalTagParserState = {
     configuredOpenTag: openTag,
     configuredCloseTag: closeTag,
+    candidatePairs,
+    candidateOpenPrefixLists: candidatePairs.map((pair) => pair.openPrefixes),
     activePair: null,
+    activePairList: null,
     isThinking: false,
     skippingOpenWhitespace: false,
     pending: "",
@@ -497,17 +640,20 @@ export function applyAssistantStreamDelta(
   openTag: string,
   closeTag: string,
 ): { contentDelta: string; thinkingDelta: string; isThinking: boolean } {
-  const contentBefore = state.prevContent;
-  const thinkingBefore = state.prevThinking;
+  const contentBeforeLen = state.prevContent.length;
+  const thinkingBeforeLen = state.prevThinking.length;
   const tagModeLocked =
     !state.usedNativeReasoning &&
     (Boolean(state._tagParser?.hasScannedTags) || state.fullRawContent.length > 0);
   let isThinking = state._tagParser?.isThinking ?? false;
+  let contentDelta = "";
+  let thinkingDelta = "";
 
   if (reasoningPiece) {
     if (!tagModeLocked) {
       state.usedNativeReasoning = true;
       state.prevThinking += reasoningPiece;
+      thinkingDelta = reasoningPiece;
       isThinking = true;
     }
   }
@@ -516,21 +662,32 @@ export function applyAssistantStreamDelta(
     if (state.usedNativeReasoning) {
       state.fullRawContent += contentPiece;
       state.prevContent += contentPiece;
+      contentDelta = contentPiece;
       isThinking = false;
     } else {
       const parser = ensureIncrementalTagParser(state, openTag, closeTag);
       parser.hasScannedTags = true;
+      const emittedContentBeforeLen = parser.emittedContent.length;
+      const emittedThinkingBeforeLen = parser.emittedThinking.length;
       state.fullRawContent += contentPiece;
-      advanceIncrementalTagParser(parser, contentPiece, false);
+      const stepDelta = advanceIncrementalTagParser(parser, contentPiece, false);
       state.prevContent = parser.emittedContent;
       state.prevThinking = parser.emittedThinking;
       isThinking = parser.isThinking;
+      contentDelta =
+        emittedContentBeforeLen === contentBeforeLen
+          ? stepDelta.contentDelta
+          : state.prevContent.substring(contentBeforeLen);
+      thinkingDelta =
+        emittedThinkingBeforeLen === thinkingBeforeLen
+          ? stepDelta.thinkingDelta
+          : state.prevThinking.substring(thinkingBeforeLen);
     }
   }
 
   return {
-    contentDelta: state.prevContent.substring(contentBefore.length),
-    thinkingDelta: state.prevThinking.substring(thinkingBefore.length),
+    contentDelta,
+    thinkingDelta,
     isThinking,
   };
 }

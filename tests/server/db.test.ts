@@ -144,7 +144,7 @@ describe("db configuration", () => {
       ).toBe(2);
       expect(
         migrated.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version,
-      ).toBe(6);
+      ).toBe(7);
       resetDb();
       const reopened = getDb(file);
       expect(
@@ -152,7 +152,7 @@ describe("db configuration", () => {
       ).toBe(2);
       expect(
         reopened.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version,
-      ).toBe(6);
+      ).toBe(7);
     } finally {
       resetDb();
       await fs.rm(file, { force: true });
@@ -245,7 +245,7 @@ describe("db configuration", () => {
     }
   });
 
-  it("migrates v5 databases to v6 with swipe columns, FTS5 backfill, and sync triggers", async () => {
+  it("migrates v5 databases to v7 with swipe columns, external-content FTS5 backfill, and optimized indexes", async () => {
     const file = path.join(os.tmpdir(), `llamaforge-v6-${Date.now()}.db`);
     const setup = new Database(file);
     setup.exec(`
@@ -273,6 +273,9 @@ describe("db configuration", () => {
         tool_calls_json TEXT,
         metrics_json TEXT
       );
+      CREATE INDEX idx_messages_chat_id ON messages(chat_id);
+      CREATE INDEX idx_messages_position ON messages(position);
+      CREATE INDEX idx_chats_updated_at ON chats(updated_at);
       INSERT INTO chats (id, name, created_at, updated_at) VALUES ('c1', 'Old Chat', 1, 1);
       INSERT INTO messages (id, chat_id, role, content, raw_content, position, created_at)
       VALUES ('m1', 'c1', 'user', 'quantum entanglement notes', 'quantum entanglement notes', 0, 1);
@@ -285,7 +288,7 @@ describe("db configuration", () => {
       const db = getDb(file);
       expect(
         db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version,
-      ).toBe(6);
+      ).toBe(7);
       const cols = db
         .query<{ name: string }, []>("PRAGMA table_info(messages)")
         .all()
@@ -293,12 +296,48 @@ describe("db configuration", () => {
       expect(cols).toContain("swipes_json");
       expect(cols).toContain("active_swipe_index");
 
+      const ftsSql = db
+        .query<{ sql: string | null }, []>(
+          "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
+        )
+        .get()?.sql;
+      expect(ftsSql).toContain("content='messages'");
+
+      const indexes = db
+        .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index'")
+        .all()
+        .map((row) => row.name);
+      expect(indexes).toContain("idx_chats_parent_id");
+      expect(indexes).toContain("idx_chats_created_at_id");
+      expect(indexes).not.toContain("idx_messages_chat_id");
+      expect(indexes).not.toContain("idx_messages_position");
+      expect(indexes).not.toContain("idx_chats_updated_at");
+
       const ftsHits = db
         .query<{ chat_id: string }, [string]>(
           "SELECT chat_id FROM messages_fts WHERE messages_fts MATCH ?",
         )
         .all('"entanglement"*');
       expect(ftsHits.map((r) => r.chat_id)).toEqual(["c1"]);
+      // Verify FTS5 integrity after migration, update, and chat cascade delete
+      db.run("UPDATE messages SET content = 'photonic lattice notes' WHERE id = 'm1';");
+      expect(
+        db
+          .query<{ chat_id: string }, [string]>(
+            "SELECT chat_id FROM messages_fts WHERE messages_fts MATCH ?",
+          )
+          .all('"photonic"*')
+          .map((r) => r.chat_id),
+      ).toEqual(["c1"]);
+      db.run("DELETE FROM chats WHERE id = 'c1';");
+      expect(
+        db
+          .query<{ chat_id: string }, [string]>(
+            "SELECT chat_id FROM messages_fts WHERE messages_fts MATCH ?",
+          )
+          .all('"photonic"*'),
+      ).toEqual([]);
+      db.run("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');");
     } finally {
       resetDb();
       await fs.rm(file, { force: true });

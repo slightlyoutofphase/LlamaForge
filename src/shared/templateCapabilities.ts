@@ -37,6 +37,19 @@ export interface ToolCallingCapabilityInfo {
 export type ChatTemplateProvenance = "loaded" | "override" | "gguf";
 
 /**
+ * Normalizes a model filesystem path into a canonical lookup key, ignoring
+ * surrounding whitespace, slash direction, trailing slashes, and letter case.
+ *
+ * @param value - Filesystem path to normalize.
+ * @returns Canonical lowercase forward-slash path key, or `""` when blank.
+ */
+export function normalizeModelPathKey(value: string | null | undefined): string {
+  const trimmed = value?.trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+/**
  * Compares two model filesystem paths, ignoring slash direction and letter case.
  *
  * Load-preset rows and scanned model entries can disagree on `\` vs `/` and on
@@ -48,9 +61,8 @@ export type ChatTemplateProvenance = "loaded" | "override" | "gguf";
  */
 export function modelPathsMatch(left: string | undefined, right: string | undefined): boolean {
   if (!left || !right) return false;
-  const normalize = (value: string) => value.replace(/\\/g, "/").replace(/\/+$/, "");
-  const a = normalize(left);
-  const b = normalize(right);
+  const a = left.replace(/\\/g, "/").replace(/\/+$/, "");
+  const b = right.replace(/\\/g, "/").replace(/\/+$/, "");
   return a === b || a.toLowerCase() === b.toLowerCase();
 }
 

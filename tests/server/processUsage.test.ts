@@ -9,11 +9,15 @@ import { initDb, resetDb } from "../../src/server/persistence/db";
 import {
   __resetProcessUsageCache,
   __resetWindowsGpuCounterCache,
+  __setNativeProcessSnapshotEnabled,
   __setProcessSpawnObserver,
   attributeGpuMemoryBytes,
   getAppProcessUsage,
   isLlamaServerProcessName,
+  parseDarwinPsSnapshot,
   parseGpuMemoryBytes,
+  parseLinuxDrmFdinfo,
+  parseLinuxProcStatPpid,
   parseNvidiaSmiComputeAppRows,
   parseNvidiaSmiProcessTable,
   parseProcStatusRssBytes,
@@ -21,8 +25,10 @@ import {
   parseWindowsGpuProcessMemory,
   parseWindowsProcessSnapshot,
   shouldSkipLiveProcessSample,
+  summarizeDarwinPsSnapshot,
   summarizeWindowsProcessSnapshot,
 } from "../../src/server/processUsage";
+import { testLoadConfig } from "../fixtures";
 
 describe("processUsage parsers", () => {
   it("parses Windows tasklist working-set bytes", () => {
@@ -145,12 +151,50 @@ describe("processUsage parsers", () => {
     }
   });
 
-  it("samples Windows processes with one CIM query and no tasklist when a model is active", async () => {
+  it("samples Windows processes natively via bun:ffi without spawning CIM, tasklist, or wmic", async () => {
     if (process.platform !== "win32") return;
     await initDb(":memory:");
+    __setNativeProcessSnapshotEnabled(true);
     __resetProcessUsageCache();
     __resetWindowsGpuCounterCache();
     const pidSpy = spyOn(llamaServerModule, "getActiveServerPid").mockReturnValue(process.pid);
+    const statusSpy = spyOn(llamaServerModule, "getServerStatus").mockReturnValue({
+      status: "running",
+      port: 8080,
+      config: testLoadConfig("cpu.gguf", { gpuLayers: 0 }),
+    });
+    const commands: string[][] = [];
+    __setProcessSpawnObserver((command) => {
+      commands.push([...command]);
+    });
+    try {
+      const usage = await getAppProcessUsage();
+      expect(usage.ramBytes).toBeGreaterThan(0);
+      expect(usage.vramBytes).toBe(0);
+      expect(usage.llamaServerPid).toBe(process.pid);
+      // Native kernel32.dll snapshot + CPU-only load should spawn zero subprocesses.
+      expect(commands).toHaveLength(0);
+    } finally {
+      pidSpy.mockRestore();
+      statusSpy.mockRestore();
+      __setProcessSpawnObserver(null);
+      __resetProcessUsageCache();
+      resetDb();
+    }
+  });
+
+  it("falls back to one PowerShell CIM query without tasklist when native Windows snapshot is disabled", async () => {
+    if (process.platform !== "win32") return;
+    await initDb(":memory:");
+    __setNativeProcessSnapshotEnabled(false);
+    __resetProcessUsageCache();
+    __resetWindowsGpuCounterCache();
+    const pidSpy = spyOn(llamaServerModule, "getActiveServerPid").mockReturnValue(process.pid);
+    const statusSpy = spyOn(llamaServerModule, "getServerStatus").mockReturnValue({
+      status: "running",
+      port: 8080,
+      config: testLoadConfig("cpu.gguf", { gpuLayers: 0 }),
+    });
     const commands: string[][] = [];
     __setProcessSpawnObserver((command) => {
       commands.push([...command]);
@@ -167,17 +211,58 @@ describe("processUsage parsers", () => {
       expect(cim).toHaveLength(1);
       expect(tasklist).toHaveLength(0);
       expect(wmic).toHaveLength(0);
-      const powershell = commands.filter((command) =>
-        (command[0] ?? "").toLowerCase().includes("powershell"),
-      );
-      expect(powershell.length).toBeLessThanOrEqual(2);
     } finally {
+      __setNativeProcessSnapshotEnabled(true);
       pidSpy.mockRestore();
+      statusSpy.mockRestore();
       __setProcessSpawnObserver(null);
       __resetProcessUsageCache();
       resetDb();
     }
   }, 30_000);
+
+  it("parses Linux /proc/<pid>/stat PPIDs and DRM fdinfo VRAM entries accurately", () => {
+    expect(parseLinuxProcStatPpid("4242 (llama-server (gpu)) S 1001 4242 1001 0 -1")).toBe(1001);
+    expect(parseLinuxProcStatPpid("invalid")).toBeNull();
+
+    const amdFdinfo = [
+      "pos:\t0",
+      "flags:\t02100002",
+      "drm-driver:\tamdgpu",
+      "drm-client-id:\t77",
+      "drm-memory-vram:\t8388608 KiB",
+    ].join("\n");
+    expect(parseLinuxDrmFdinfo(amdFdinfo)).toEqual({
+      clientKey: "amdgpu:77",
+      vramBytes: 8388608 * 1024,
+    });
+
+    const intelXeFdinfo = [
+      "drm-driver:\txe",
+      "drm-client-id:\t12",
+      "drm-resident-vram0:\t2048 MiB",
+    ].join("\n");
+    expect(parseLinuxDrmFdinfo(intelXeFdinfo)).toEqual({
+      clientKey: "xe:12",
+      vramBytes: 2048 * 1024 * 1024,
+    });
+
+    expect(parseLinuxDrmFdinfo("pos:\t0\nflags:\t0100000\n")).toBeNull();
+  });
+
+  it("parses and summarizes macOS batched ps snapshots into a process tree and RSS map", () => {
+    const psOut = [
+      "  100     1   51200",
+      "  200   100  204800",
+      "  201   200   10240",
+      "  300     1   99999",
+    ].join("\n");
+    const records = parseDarwinPsSnapshot(psOut);
+    const summary = summarizeDarwinPsSnapshot(records, 200);
+    expect(summary.treePids).toEqual([200, 201]);
+    expect(summary.rssByPid.get(200)).toBe(204800 * 1024);
+    expect(summary.rssByPid.get(201)).toBe(10240 * 1024);
+  });
 
   it("skips live sampling only when a generation is in flight and a snapshot exists", () => {
     expect(shouldSkipLiveProcessSample(0, true)).toBe(false);

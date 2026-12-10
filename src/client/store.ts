@@ -8,12 +8,17 @@
 import { create } from "zustand";
 import { createChatSessionSlice } from "./store/chatSessionSlice";
 import { createNotificationsSlice } from "./store/notificationsSlice";
-import { createStoreRuntime, persistedTranscriptHeadId } from "./store/runtime";
+import {
+  createStoreRuntime,
+  persistedTranscriptHeadId,
+  selectHistoricalMessages,
+  selectStreamingTailMessage,
+} from "./store/runtime";
 import { createServerLifecycleSlice } from "./store/serverLifecycleSlice";
 import type { AppState, GenerationStats, Notification } from "./store/types";
 import { createWsSlice } from "./store/wsSlice";
 
-export { persistedTranscriptHeadId };
+export { persistedTranscriptHeadId, selectHistoricalMessages, selectStreamingTailMessage };
 export type { AppState, GenerationStats, Notification };
 
 const runtime = createStoreRuntime();

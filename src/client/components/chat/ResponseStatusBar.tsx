@@ -4,6 +4,7 @@
  */
 
 import { Clock, Gauge, Hash, Sparkles, Timer } from "lucide-react";
+import { memo } from "react";
 import { formatDurationSeconds, formatStopReasonLabel } from "../../../shared/generationMetrics";
 import type { MessageMetrics } from "../../../shared/types";
 
@@ -33,7 +34,9 @@ function formatTokPerSec(tokensPerSecond: number): string {
  * @param props - Response metrics to display.
  * @returns Status-bar element.
  */
-export function ResponseStatusBar({ metrics }: ResponseStatusBarProps) {
+export const ResponseStatusBar = memo(function ResponseStatusBar({
+  metrics,
+}: ResponseStatusBarProps) {
   const stopLabel = formatStopReasonLabel(metrics.stopReason);
   const promptMs = metrics.promptMs;
   const generationMs = metrics.generationMs;
@@ -101,4 +104,4 @@ export function ResponseStatusBar({ metrics }: ResponseStatusBarProps) {
       )}
     </div>
   );
-}
+});

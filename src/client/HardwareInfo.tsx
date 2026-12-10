@@ -4,6 +4,7 @@
  */
 
 import { Cpu, MemoryStick, MonitorPlay } from "lucide-react";
+import { memo } from "react";
 import { useAppStore } from "./store";
 
 /**
@@ -11,7 +12,7 @@ import { useAppStore } from "./store";
  *
  * @returns The rendered React element, or null if hardware information is unavailable.
  */
-export function HardwareInfo() {
+export const HardwareInfo = memo(function HardwareInfo() {
   const hardware = useAppStore((s) => s.hardware);
 
   if (!hardware) return null;
@@ -72,4 +73,4 @@ export function HardwareInfo() {
       </div>
     </div>
   );
-}
+});

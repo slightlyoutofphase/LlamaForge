@@ -332,7 +332,7 @@ describe("ModelSelector Component", () => {
     });
 
     expect(screen.getByTestId("model-load-percent").textContent).toBe("68%");
-    expect(screen.getByTestId("model-load-bar-fill").style.width).toBe("68%");
+    expect(screen.getByTestId("model-load-bar-fill").style.transform).toBe("scaleX(0.68)");
     expect(screen.getByText("Loading model weights")).toBeTruthy();
   });
 

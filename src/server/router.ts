@@ -101,36 +101,101 @@ function staticAssetCacheControl(pathname: string): string {
 }
 
 /**
+ * Checks whether an `If-None-Match` header matches the candidate weak or strong ETag.
+ *
+ * @param headerValue - Raw `If-None-Match` request header.
+ * @param etag - Weak ETag generated for the static file.
+ * @returns `true` when the client's cached copy matches and `304 Not Modified` should be sent.
+ */
+function matchesIfNoneMatch(headerValue: string | null, etag: string): boolean {
+  if (!headerValue) return false;
+  const trimmed = headerValue.trim();
+  if (trimmed === "*") return true;
+  const normalizeWeak = (tag: string) => tag.trim().replace(/^W\//, "");
+  const target = normalizeWeak(etag);
+  for (const part of trimmed.split(",")) {
+    if (normalizeWeak(part) === target) return true;
+  }
+  return false;
+}
+
+/**
+ * Builds a static file HTTP response with weak `ETag` and `304 Not Modified` support,
+ * falling back cleanly when a test double replaces `Bun.file` without `.stat()`.
+ *
+ * @param req - Incoming GET/HEAD request.
+ * @param file - Bun file handle pointing to the resolved static asset.
+ * @param cacheControl - `Cache-Control` directive string.
+ * @returns `200 OK` file response, `304 Not Modified`, or `null` when the file is absent.
+ */
+async function buildStaticFileResponse(
+  req: Request,
+  file: ReturnType<typeof Bun.file>,
+  cacheControl: string,
+): Promise<Response | null> {
+  let etag: string | undefined;
+  let confirmedFile = false;
+  if (typeof file.stat === "function") {
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile()) return null;
+      confirmedFile = true;
+      etag = `W/"${stat.size}-${Math.trunc(stat.mtimeMs)}"`;
+    } catch (err: unknown) {
+      const code =
+        err && typeof err === "object" && "code" in err
+          ? String((err as { code: unknown }).code)
+          : undefined;
+      if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") {
+        return null;
+      }
+      // Non-filesystem Blob test doubles throw without a POSIX errno; fall back to `exists()`.
+    }
+  }
+  if (!confirmedFile && !(await file.exists())) {
+    return null;
+  }
+
+  const headers: Record<string, string> = {
+    "Cache-Control": cacheControl,
+    ...(etag ? { ETag: etag } : {}),
+  };
+
+  if (etag && matchesIfNoneMatch(req.headers.get("if-none-match"), etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+
+  return new Response(req.method === "HEAD" ? null : file, { headers });
+}
+
+/**
  * Serves built frontend assets and SPA document fallbacks in production mode.
  *
  * @param req - Incoming HTTP request.
  * @param url - Parsed request URL.
- * @param staticRootOverride - Optional directory containing the built client assets; defaults to `dist/client`.
- * @returns Static file or 404 response.
+ * @param staticRoot - Resolved absolute directory containing built client assets.
+ * @returns Static file, 304 Not Modified, or 404 response.
  */
 async function serveProductionStaticAsset(
   req: Request,
   url: URL,
-  staticRootOverride?: string,
+  staticRoot: string,
 ): Promise<Response> {
   if (!isStaticMethod(req.method)) {
     return new Response("Not Found", { status: 404 });
   }
 
-  const staticRoot = path.resolve(staticRootOverride ?? path.resolve(process.cwd(), "dist/client"));
   const relativeUrlPath = url.pathname.replace(/^\/+/, "");
   const requestedPath = resolveContainedPath(staticRoot, relativeUrlPath);
 
-  if (requestedPath) {
-    const requestedFile = Bun.file(requestedPath);
-    if (url.pathname !== "/" && (await requestedFile.exists())) {
-      return new Response(requestedFile, {
-        headers: {
-          "Cache-Control": staticAssetCacheControl(url.pathname),
-        },
-      });
-    }
-  } else if (isAssetLikePath(url.pathname)) {
+  if (requestedPath && url.pathname !== "/") {
+    const assetResponse = await buildStaticFileResponse(
+      req,
+      Bun.file(requestedPath),
+      staticAssetCacheControl(url.pathname),
+    );
+    if (assetResponse) return assetResponse;
+  } else if (!requestedPath && isAssetLikePath(url.pathname)) {
     return new Response("Not Found", { status: 404 });
   }
 
@@ -144,16 +209,8 @@ async function serveProductionStaticAsset(
   if (!indexPath) {
     return new Response("Not Found", { status: 404 });
   }
-  const indexFile = Bun.file(indexPath);
-  if (!(await indexFile.exists())) {
-    return new Response("Not Found", { status: 404 });
-  }
-
-  return new Response(indexFile, {
-    headers: {
-      "Cache-Control": "no-cache",
-    },
-  });
+  const indexResponse = await buildStaticFileResponse(req, Bun.file(indexPath), "no-cache");
+  return indexResponse ?? new Response("Not Found", { status: 404 });
 }
 
 /**
@@ -188,6 +245,10 @@ export interface CreateRouterOptions {
  */
 export function createRouter(options: CreateRouterOptions = {}) {
   const modelCoordinator = options.modelCoordinator ?? createModelRefreshCoordinator();
+  const resolvedStaticRoot = path.resolve(
+    options.staticRoot ?? path.resolve(process.cwd(), "dist/client"),
+  );
+  const isProd = isProductionMode();
 
   return {
     /**
@@ -198,15 +259,21 @@ export function createRouter(options: CreateRouterOptions = {}) {
      * @returns Response to send to the client, or `undefined` when a WebSocket upgrade succeeds.
      */
     async fetch(req: Request, server: RouterServer): Promise<Response | undefined> {
-      if (!isAllowedHostHeader(req)) {
+      let url: URL;
+      try {
+        url = new URL(req.url);
+      } catch {
         return jsonResponse({ error: "Forbidden host." }, 403);
       }
 
-      const url = new URL(req.url);
+      if (!isAllowedHostHeader(req, undefined, url)) {
+        return jsonResponse({ error: "Forbidden host." }, 403);
+      }
+
       logAccess(`API Request: ${req.method} ${url.pathname}`);
 
       if (url.pathname === "/ws") {
-        if (!isAllowedWebSocketOrigin(req)) {
+        if (!isAllowedWebSocketOrigin(req, url)) {
           return jsonResponse({ error: "Forbidden origin." }, 403);
         }
         if (server.upgrade(req, { data: null })) {
@@ -216,17 +283,13 @@ export function createRouter(options: CreateRouterOptions = {}) {
       }
 
       if (isMutatingMethod(req.method) && url.pathname.startsWith("/api/")) {
-        if (!isAllowedMutationOrigin(req)) {
+        if (!isAllowedMutationOrigin(req, url)) {
           return jsonResponse({ error: "Forbidden origin." }, 403);
         }
       }
 
-      if (
-        isProductionMode() &&
-        !url.pathname.startsWith("/api/") &&
-        !url.pathname.startsWith("/health")
-      ) {
-        return serveProductionStaticAsset(req, url, options.staticRoot);
+      if (isProd && !url.pathname.startsWith("/api/") && !url.pathname.startsWith("/health")) {
+        return serveProductionStaticAsset(req, url, resolvedStaticRoot);
       }
 
       try {

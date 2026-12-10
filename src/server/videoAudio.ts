@@ -32,6 +32,9 @@ const EXTRACT_TIMEOUT_MS = 120_000;
 const VERSION_TIMEOUT_MS = 4_000;
 
 let cachedFfmpegPath: string | null | undefined;
+/** Epoch milliseconds until a remembered ffmpeg miss may be searched again. */
+let ffmpegMissUntil = 0;
+const FFMPEG_MISS_TTL_MS = 60_000;
 let cachedFfprobePath: string | null | undefined;
 /** Epoch milliseconds until a remembered ffprobe miss may be searched again. */
 let ffprobeMissUntil = 0;
@@ -259,6 +262,7 @@ export function __setVideoAudioExtract(impl: VideoAudioExtractFn | null): void {
  */
 export function __resetVideoAudioState(): void {
   cachedFfmpegPath = undefined;
+  ffmpegMissUntil = 0;
   cachedFfprobePath = undefined;
   ffprobeMissUntil = 0;
   ffprobeTestMode = "real";
@@ -329,7 +333,9 @@ async function resolveVideoAudioSidecarUncached(videoAbsPath: string): Promise<s
     return null;
   }
   const failedMarker = videoProbeFailedMarkerPath(videoAbsPath);
-  const videoStat = await fs.stat(videoAbsPath).catch(() => null);
+  const videoStat = await Bun.file(videoAbsPath)
+    .stat()
+    .catch(() => null);
   if (videoStat && (await probeFailedMarkerIsCurrent(failedMarker, videoStat.mtimeMs))) {
     return null;
   }
@@ -444,29 +450,57 @@ async function extractVideoAudioTrack(inputPath: string, outputPath: string): Pr
 }
 
 /**
+ * Checks whether a candidate executable exists via `Bun.which` (for bare PATH names)
+ * or `Bun.file().exists()` (for explicit paths) before spawning a subprocess check.
+ *
+ * @param candidate - Bare executable name or explicit filesystem path.
+ * @returns Resolved executable command when found, or `null` when absent.
+ */
+async function resolveExistingCandidate(candidate: string): Promise<string | null> {
+  const hasSeparator = candidate.includes("/") || candidate.includes("\\");
+  if (!hasSeparator) {
+    return Bun.which(candidate);
+  }
+  try {
+    return (await Bun.file(candidate).exists()) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Resolves an ffmpeg executable from PATH or the llama-server directory.
  *
- * A missing executable is not cached, so installing ffmpeg is picked up on the next video.
+ * A missing executable is remembered for 60 seconds, so installing ffmpeg is picked up
+ * on a later video without re-spawning subprocess probes on every call.
  *
  * @param settings - Application settings that may include a llama-server path.
  * @returns Absolute or PATH-resolved ffmpeg command, or `null` when unavailable.
  */
 async function resolveFfmpegPath(settings: AppSettings): Promise<string | null> {
   if (cachedFfmpegPath) return cachedFfmpegPath;
+  if (Date.now() < ffmpegMissUntil) return null;
 
   const exe = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
-  const candidates: string[] = ["ffmpeg", exe];
+  const rawCandidates: string[] = ["ffmpeg", exe];
   if (settings.llamaServerPath) {
-    candidates.push(path.join(path.dirname(settings.llamaServerPath), exe));
+    rawCandidates.push(path.join(path.dirname(settings.llamaServerPath), exe));
   }
 
-  for (const candidate of candidates) {
-    if (await commandSupportsVersion(candidate)) {
-      cachedFfmpegPath = candidate;
-      return candidate;
+  const seen = new Set<string>();
+  for (const raw of rawCandidates) {
+    const resolved = await resolveExistingCandidate(raw);
+    if (!resolved) continue;
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (await commandSupportsVersion(resolved)) {
+      cachedFfmpegPath = resolved;
+      return resolved;
     }
   }
 
+  ffmpegMissUntil = Date.now() + FFMPEG_MISS_TTL_MS;
   return null;
 }
 
@@ -489,22 +523,27 @@ async function resolveFfprobePath(settings: AppSettings): Promise<string | null>
     return null;
   }
 
-  const candidates: string[] = [];
+  const rawCandidates: string[] = [];
   const ffmpeg = await resolveFfmpegPath(settings);
   if (ffmpeg) {
-    candidates.push(ffprobeCommandFromFfmpeg(ffmpeg));
+    rawCandidates.push(ffprobeCommandFromFfmpeg(ffmpeg));
   }
   const exe = process.platform === "win32" ? "ffprobe.exe" : "ffprobe";
-  candidates.push("ffprobe", exe);
+  rawCandidates.push("ffprobe", exe);
   if (settings.llamaServerPath) {
-    candidates.push(path.join(path.dirname(settings.llamaServerPath), exe));
+    rawCandidates.push(path.join(path.dirname(settings.llamaServerPath), exe));
   }
 
-  const unique = [...new Set(candidates)];
-  for (const candidate of unique) {
-    if (await commandSupportsVersion(candidate)) {
-      cachedFfprobePath = candidate;
-      return candidate;
+  const seen = new Set<string>();
+  for (const raw of rawCandidates) {
+    const resolved = await resolveExistingCandidate(raw);
+    if (!resolved) continue;
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (await commandSupportsVersion(resolved)) {
+      cachedFfprobePath = resolved;
+      return resolved;
     }
   }
 
@@ -524,7 +563,7 @@ async function probeFailedMarkerIsCurrent(
   videoMtimeMs: number,
 ): Promise<boolean> {
   try {
-    const stat = await fs.stat(markerPath);
+    const stat = await Bun.file(markerPath).stat();
     return stat.mtimeMs >= videoMtimeMs;
   } catch {
     return false;
@@ -629,8 +668,8 @@ async function fileExists(absPath: string): Promise<boolean> {
  */
 async function fileExistsNonEmpty(absPath: string): Promise<boolean> {
   try {
-    const file = Bun.file(absPath);
-    return (await file.exists()) && file.size > 0;
+    const stat = await Bun.file(absPath).stat();
+    return stat.isFile() && stat.size > 0;
   } catch {
     return false;
   }
@@ -644,7 +683,7 @@ async function fileExistsNonEmpty(absPath: string): Promise<boolean> {
  */
 async function removeIfPresent(absPath: string): Promise<void> {
   try {
-    await fs.unlink(absPath);
+    await Bun.file(absPath).delete();
   } catch {
     // Missing output is the desired state after a failed extract.
   }

@@ -8,7 +8,47 @@ import path from "node:path";
 import type { DiscoveredLoraAdapter, GgufDisplayMetadata, ModelEntry } from "../shared/types";
 import * as ggufReader from "./ggufReader";
 import { logError, logInfo, logWarn } from "./logger";
-import { cachedGgufMetadata, setCachedGgufMetadata } from "./persistence/chatRepo";
+import {
+  cachedGgufMetadata,
+  getCachedGgufRow,
+  setCachedGgufMetadata,
+} from "./persistence/chatRepo";
+
+const MODEL_SCAN_CONCURRENCY = 6;
+
+/**
+ * Maps items through an async worker function with a bounded concurrency limit
+ * while preserving input order in the returned array.
+ *
+ * @typeParam T - Input item type.
+ * @typeParam R - Output result type.
+ * @param items - Items to process.
+ * @param limit - Maximum number of concurrent in-flight workers.
+ * @param worker - Async transform applied to each item.
+ * @returns Results in the same order as `items`.
+ */
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const index = nextIndex++;
+        if (index >= items.length) break;
+        const item = items[index];
+        if (item === undefined) continue;
+        results[index] = await worker(item, index);
+      }
+    }),
+  );
+  return results;
+}
 
 const EXCLUDED_DIRS = new Set(["node_modules", "dist", "build", ".git", ".next", "venv", "target"]);
 const DEFAULT_SCAN_MAX_DEPTH = 20;
@@ -423,6 +463,14 @@ export interface ScanOptions {
   maxDepth?: number;
   /** Maximum number of files to inspect while scanning for models. */
   maxEntries?: number;
+  /** Optional callback receiving GGUF LoRA adapters classified during the same walk. */
+  onLorasDiscovered?: ((loras: DiscoveredLoraAdapter[]) => void) | undefined;
+}
+
+/** Concrete numeric directory-walk limits. */
+interface ResolvedScanLimits {
+  maxDepth: number;
+  maxEntries: number;
 }
 
 /**
@@ -449,6 +497,44 @@ interface GgufShardName {
 
 /** Upper bound on split GGUF shard count so pathological filenames cannot loop indefinitely. */
 const MAX_GGUF_SHARD_COUNT = 256;
+/** Maximum concurrent subdirectory traversals during recursive model scanning. */
+const WALK_DIR_CONCURRENCY = 8;
+
+/**
+ * Combined result of a single models-directory scan containing both primary
+ * chat models and discovered LoRA adapters.
+ */
+export interface ModelScanBundle {
+  /** Primary chat models with companion mmproj/draft paths and metadata. */
+  models: ModelEntry[];
+  /** Discovered GGUF LoRA adapters sorted by display name. */
+  loras: DiscoveredLoraAdapter[];
+}
+
+/**
+ * Converts a classified LoRA adapter GGUF path and parsed metadata into a
+ * {@link DiscoveredLoraAdapter} entry.
+ *
+ * @param filePath - Absolute path to the LoRA adapter GGUF file.
+ * @param metadata - Parsed GGUF metadata with `isLoraAdapter` set.
+ * @param fallbackSizeBytes - File size from `stat` when metadata lacks `fileSizeBytes`.
+ * @returns Normalized discovered LoRA adapter descriptor.
+ */
+function toDiscoveredLoraAdapter(
+  filePath: string,
+  metadata: GgufDisplayMetadata,
+  fallbackSizeBytes: number,
+): DiscoveredLoraAdapter {
+  const fallbackName = path.basename(filePath).replace(/\.gguf$/i, "");
+  const displayName = metadata.name && metadata.name !== "Unknown" ? metadata.name : fallbackName;
+  return {
+    path: filePath,
+    name: displayName,
+    architecture: metadata.architecture || "unknown",
+    fileSizeBytes: metadata.fileSizeBytes || fallbackSizeBytes,
+    ...(metadata.baseModelName ? { baseModelName: metadata.baseModelName } : {}),
+  };
+}
 
 /**
  * Parses a split GGUF shard name.
@@ -495,19 +581,27 @@ function parseGgufShardName(filePath: string): GgufShardName | null {
 async function summedGgufSize(filePath: string, ownSize: number): Promise<number> {
   const shard = parseGgufShardName(filePath);
   if (shard?.index !== 1) return ownSize;
-  let total = 0;
-  for (let index = 1; index <= shard.count; index++) {
-    const name = `${shard.stem}-${String(index).padStart(shard.indexWidth, "0")}-of-${String(shard.count).padStart(shard.countWidth, "0")}${shard.extension}`;
-    try {
-      total += (await fs.stat(path.join(shard.directory, name))).size;
-    } catch (err: unknown) {
-      const code = getErrorCode(err);
-      if (code !== "ENOENT" && code !== "ENOTDIR") {
-        const message = err instanceof Error ? err.message : String(err);
-        logWarn(`Unable to stat GGUF shard ${name}: ${message}`);
-      }
-    }
+  const siblingIndexes: number[] = [];
+  for (let index = 2; index <= shard.count; index++) {
+    siblingIndexes.push(index);
   }
+  const siblingSizes = await Promise.all(
+    siblingIndexes.map(async (index) => {
+      const name = `${shard.stem}-${String(index).padStart(shard.indexWidth, "0")}-of-${String(shard.count).padStart(shard.countWidth, "0")}${shard.extension}`;
+      try {
+        return (await fs.stat(path.join(shard.directory, name))).size;
+      } catch (err: unknown) {
+        const code = getErrorCode(err);
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          const message = err instanceof Error ? err.message : String(err);
+          logWarn(`Unable to stat GGUF shard ${name}: ${message}`);
+        }
+        return 0;
+      }
+    }),
+  );
+  let total = ownSize;
+  for (const size of siblingSizes) total += size;
   return total > 0 ? total : ownSize;
 }
 
@@ -518,7 +612,7 @@ async function summedGgufSize(filePath: string, ownSize: number): Promise<number
  * @param options - Effective scan limits.
  * @returns No return value.
  */
-function noteScanTruncated(state: ScanWalkState, options: Required<ScanOptions>): void {
+function noteScanTruncated(state: ScanWalkState, options: ResolvedScanLimits): void {
   if (state.truncated || state.count < options.maxEntries) return;
   state.truncated = true;
   logWarn(
@@ -542,22 +636,26 @@ async function walkDir(
   dir: string,
   depth = 0,
   state: ScanWalkState = { count: 0, truncated: false, seen: new Set() },
-  options: Required<ScanOptions>,
+  options: ResolvedScanLimits,
+  preResolvedRealDir?: string,
 ): Promise<string[]> {
   if (depth > options.maxDepth || state.count >= options.maxEntries) {
     noteScanTruncated(state, options);
     return [];
   }
-  let realDir = dir;
-  try {
-    realDir = await fs.realpath(dir);
-  } catch {
-    realDir = path.resolve(dir);
+  let realDir = preResolvedRealDir ?? dir;
+  if (preResolvedRealDir === undefined) {
+    try {
+      realDir = await fs.realpath(dir);
+    } catch {
+      realDir = path.resolve(dir);
+    }
   }
   if (state.seen.has(realDir)) return [];
   state.seen.add(realDir);
 
   const files: string[] = [];
+  const childDirs: Array<{ dir: string; realDir?: string }> = [];
   try {
     const entries = await fs.readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
@@ -587,16 +685,25 @@ async function walkDir(
             // Fall back to unresolved symlink path.
           }
           if (EXCLUDED_DIRS.has(path.basename(linkedReal))) continue;
-          files.push(...(await walkDir(res, depth + 1, state, options)));
+          childDirs.push({ dir: res, realDir: linkedReal });
         } else if (linked.isFile() && entry.name.toLowerCase().endsWith(".gguf")) {
           files.push(res);
         }
         continue;
       }
       if (entry.isDirectory()) {
-        files.push(...(await walkDir(res, depth + 1, state, options)));
+        childDirs.push({ dir: res });
       } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".gguf")) {
         files.push(res);
+      }
+    }
+    if (childDirs.length > 0 && depth < options.maxDepth && state.count < options.maxEntries) {
+      const nested = await mapWithConcurrency(childDirs, WALK_DIR_CONCURRENCY, async (child) => {
+        if (state.count >= options.maxEntries) return [];
+        return walkDir(child.dir, depth + 1, state, options, child.realDir);
+      });
+      for (const batch of nested) {
+        if (batch.length > 0) files.push(...batch);
       }
     }
   } catch (err: unknown) {
@@ -633,7 +740,7 @@ function shouldReparseForLoraMetadata(metadata: GgufDisplayMetadata): boolean {
  * @param options - Optional caller overrides.
  * @returns Concrete depth and entry limits.
  */
-function resolveScanOptions(options: ScanOptions = {}): Required<ScanOptions> {
+function resolveScanOptions(options: ScanOptions = {}): ResolvedScanLimits {
   const env = process.env as NodeJS.ProcessEnv & {
     MODEL_SCAN_MAX_DEPTH?: string;
     MODEL_SCAN_MAX_ENTRIES?: string;
@@ -647,21 +754,19 @@ function resolveScanOptions(options: ScanOptions = {}): Required<ScanOptions> {
 }
 
 /**
- * Scans the provided directory path for models, partitioned by publisher and model name.
+ * Scans the provided directory path in a single walk and classifies both primary
+ * chat models and GGUF LoRA adapters, sharing file stats and SQLite cache lookups.
  *
  * @param rootPath - Absolute path to the models directory.
  * @param options - Optional overrides for recursion depth and scan entry limits.
- * @returns Array of {@link ModelEntry} discovered in the path.
- * @example
- * ```typescript
- * const models = await scanModels("/path/to/models");
- * ```
+ * @returns Combined {@link ModelScanBundle} containing models and discovered LoRAs.
  */
-export async function scanModels(
+export async function scanModelsAndLoras(
   rootPath: string,
   options: ScanOptions = {},
-): Promise<ModelEntry[]> {
+): Promise<ModelScanBundle> {
   const entries: ModelEntry[] = [];
+  const discoveredLoras: DiscoveredLoraAdapter[] = [];
   const resolvedOptions = resolveScanOptions(options);
 
   logInfo(`Scanning models at: ${rootPath}`);
@@ -671,7 +776,7 @@ export async function scanModels(
     const stats = await fs.stat(rootPath);
     if (!stats.isDirectory()) {
       logWarn(`Models path ${rootPath} is not a directory. Skipping scan.`);
-      return [];
+      return { models: [], loras: [] };
     }
 
     const allGgufFiles = await walkDir(
@@ -691,35 +796,80 @@ export async function scanModels(
       (f) => !path.basename(f).toUpperCase().includes("MMPROJ"),
     );
 
-    // Detect draft models and LoRA adapters. Both are omitted from the primary
-    // model catalog the same way mmproj companions are omitted.
+    // Pass 1: stat and classify every candidate GGUF with bounded concurrency,
+    // retaining parsed metadata + stat + cache key in memory so Pass 2 never
+    // re-stats primary files or double-writes `model_cache`.
+    interface ScannedPrimaryInfo {
+      stat: Awaited<ReturnType<typeof fs.stat>>;
+      metadata: GgufDisplayMetadata;
+      fromCache: boolean;
+      cachedMmprojPath: string;
+      cachedMmprojMtime: number;
+      sizeVerified: boolean;
+      dirty: boolean;
+    }
+
     const draftModelPaths = new Set<string>();
     const loraAdapterPaths = new Set<string>();
     const draftSpecs = new Map<string, NonNullable<ModelEntry["draftSpecType"]>>();
-    for (const filePath of primaryGgufs) {
+    const scannedPrimaryByPath = new Map<string, ScannedPrimaryInfo>();
+
+    await mapWithConcurrency(primaryGgufs, MODEL_SCAN_CONCURRENCY, async (filePath) => {
       try {
         const stat = await fs.stat(filePath);
-        let metadata = await cachedGgufMetadata(filePath, stat.mtimeMs);
-        if (!metadata || shouldReparseForLoraMetadata(metadata)) {
+        const cachedRow = await getCachedGgufRow(filePath, stat.mtimeMs);
+        let metadata: GgufDisplayMetadata;
+        let fromCache = false;
+        let cachedMmprojPath = "";
+        let cachedMmprojMtime = 0;
+        let sizeVerified = false;
+        let dirty = false;
+
+        if (!cachedRow || shouldReparseForLoraMetadata(cachedRow.metadata)) {
           metadata = await ggufReader.parseGgufMetadata(filePath);
           metadata.fileSizeBytes = await summedGgufSize(filePath, stat.size);
           applyDraftModelClassification(filePath, metadata);
-          await setCachedGgufMetadata(filePath, stat.mtimeMs, metadata);
-        } else if (applyDraftModelClassification(filePath, metadata)) {
-          await setCachedGgufMetadata(filePath, stat.mtimeMs, metadata);
+          sizeVerified = true;
+          dirty = true;
+        } else {
+          metadata = cachedRow.metadata;
+          fromCache = true;
+          cachedMmprojPath = cachedRow.mmprojPath;
+          cachedMmprojMtime = cachedRow.mmprojMtime;
+          if (applyDraftModelClassification(filePath, metadata)) {
+            dirty = true;
+          }
         }
+
         if (metadata.isLoraAdapter) {
           loraAdapterPaths.add(filePath);
+          discoveredLoras.push(toDiscoveredLoraAdapter(filePath, metadata, stat.size));
+          if (dirty) {
+            await setCachedGgufMetadata(filePath, stat.mtimeMs, metadata);
+          }
         } else if (metadata.isDraftModel) {
           draftModelPaths.add(filePath);
           draftSpecs.set(filePath, specTypeForDraft(filePath, metadata.architecture));
+          if (dirty) {
+            await setCachedGgufMetadata(filePath, stat.mtimeMs, metadata);
+          }
+        } else {
+          scannedPrimaryByPath.set(filePath, {
+            stat,
+            metadata,
+            fromCache,
+            cachedMmprojPath,
+            cachedMmprojMtime,
+            sizeVerified,
+            dirty,
+          });
         }
       } catch (err: unknown) {
         logWarn(
           `Failed to classify sidecar GGUF for ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
-    }
+    });
 
     const mainModels = primaryGgufs.filter(
       (f) => !draftModelPaths.has(f) && !loraAdapterPaths.has(f),
@@ -730,68 +880,173 @@ export async function scanModels(
       primaryCountByDir.set(dir, (primaryCountByDir.get(dir) ?? 0) + 1);
     }
 
-    for (const primaryPath of mainModels) {
-      const relPath = path.relative(rootPath, primaryPath);
-      const pathParts = relPath.split(path.sep);
+    const draftModelList = [...draftModelPaths];
+    const mmprojStatCache = new Map<string, Promise<{ path: string; mtime: number } | null>>();
+    const mmprojEncoderCache = new Map<
+      string,
+      Promise<{ hasVisionEncoder: boolean; hasAudioEncoder: boolean } | null>
+    >();
 
-      let publisher = "Unknown";
-      let modelName = path.basename(primaryPath).replace(/\.gguf$/i, "");
-
-      if (pathParts.length >= 3) {
-        // format: publisher/model/file.gguf
-        publisher = pathParts[0] || publisher;
-        modelName = pathParts[1] || modelName;
-      } else if (pathParts.length === 2) {
-        // format: model/file.gguf
-        modelName = pathParts[0] || modelName;
+    const getCachedMmprojStat = (
+      mmProjPath: string | undefined,
+    ): Promise<{ path: string; mtime: number } | null> => {
+      if (!mmProjPath) return Promise.resolve(null);
+      let pending = mmprojStatCache.get(mmProjPath);
+      if (!pending) {
+        pending = statMmprojCompanion(mmProjPath);
+        mmprojStatCache.set(mmProjPath, pending);
       }
+      return pending;
+    };
 
-      const sameDirPrimaryCount = primaryCountByDir.get(path.dirname(primaryPath)) ?? 1;
-      const mmProjPath = findMatchingMmproj(primaryPath, mmprojFiles, sameDirPrimaryCount);
-      const draftModelPath = findMatchingDraftModel(
-        primaryPath,
-        [...draftModelPaths],
-        sameDirPrimaryCount,
-      );
-      const draftSpecType = draftModelPath ? draftSpecs.get(draftModelPath) : undefined;
-
-      try {
-        const stat = await fs.stat(primaryPath);
-        const companion = await statMmprojCompanion(mmProjPath);
-        let metadata = await cachedGgufMetadata(primaryPath, stat.mtimeMs, {
-          mmprojPath: companion?.path ?? "",
-          mmprojMtime: companion?.mtime ?? 0,
-        });
-        if (!metadata) {
-          metadata = await cachedGgufMetadata(primaryPath, stat.mtimeMs);
-          if (!metadata) {
-            metadata = await ggufReader.parseGgufMetadata(primaryPath);
-          } else if (!mmProjPath) {
-            metadata.hasVisionEncoder = false;
-            metadata.hasAudioEncoder = false;
-          }
-          metadata.fileSizeBytes = await summedGgufSize(primaryPath, stat.size);
-          applyDraftModelClassification(primaryPath, metadata);
-          await mergeMmprojEncoderFlags(metadata, mmProjPath);
-          await setCachedGgufMetadata(primaryPath, stat.mtimeMs, metadata, {
-            mmprojPath: companion?.path ?? "",
-            mmprojMtime: companion?.mtime ?? 0,
+    const getCachedMmprojEncoders = (
+      mmProjPath: string,
+    ): Promise<{ hasVisionEncoder: boolean; hasAudioEncoder: boolean } | null> => {
+      let pending = mmprojEncoderCache.get(mmProjPath);
+      if (!pending) {
+        pending = ggufReader
+          .parseGgufMetadata(mmProjPath)
+          .then((mmMeta) => ({
+            hasVisionEncoder: Boolean(mmMeta.hasVisionEncoder),
+            hasAudioEncoder: Boolean(mmMeta.hasAudioEncoder),
+          }))
+          .catch((mmErr: unknown) => {
+            const message = mmErr instanceof Error ? mmErr.message : String(mmErr);
+            logWarn(`Failed to parse MMPROJ metadata for ${mmProjPath}: ${message}`);
+            return null;
           });
-        }
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        logWarn(`Failed to merge MMPROJ metadata for ${primaryPath}: ${message}`);
+        mmprojEncoderCache.set(mmProjPath, pending);
       }
+      return pending;
+    };
 
-      entries.push({
-        publisher,
-        modelName,
-        primaryPath,
-        mmProjPath,
-        draftModelPath,
-        draftSpecType,
-      });
-    }
+    const resolvedEntries = await mapWithConcurrency(
+      mainModels,
+      MODEL_SCAN_CONCURRENCY,
+      async (primaryPath): Promise<ModelEntry> => {
+        const relPath = path.relative(rootPath, primaryPath);
+        const pathParts = relPath.split(path.sep);
+
+        let publisher = "Unknown";
+        let modelName = path.basename(primaryPath).replace(/\.gguf$/i, "");
+
+        if (pathParts.length >= 3) {
+          // format: publisher/model/file.gguf
+          publisher = pathParts[0] || publisher;
+          modelName = pathParts[1] || modelName;
+        } else if (pathParts.length === 2) {
+          // format: model/file.gguf
+          modelName = pathParts[0] || modelName;
+        }
+
+        const sameDirPrimaryCount = primaryCountByDir.get(path.dirname(primaryPath)) ?? 1;
+        const mmProjPath = findMatchingMmproj(primaryPath, mmprojFiles, sameDirPrimaryCount);
+        const draftModelPath = findMatchingDraftModel(
+          primaryPath,
+          draftModelList,
+          sameDirPrimaryCount,
+        );
+        const draftSpecType = draftModelPath ? draftSpecs.get(draftModelPath) : undefined;
+
+        let attachedMetadata: GgufDisplayMetadata | undefined;
+        try {
+          const scanned = scannedPrimaryByPath.get(primaryPath);
+          const scannedStat = scanned?.stat;
+          const companion = await getCachedMmprojStat(mmProjPath);
+          const targetMmprojPath = companion?.path ?? "";
+          const targetMmprojMtime = Math.trunc(companion?.mtime ?? 0);
+
+          if (scanned && scannedStat) {
+            const companionMatches =
+              scanned.fromCache &&
+              scanned.cachedMmprojPath === targetMmprojPath &&
+              scanned.cachedMmprojMtime === targetMmprojMtime;
+            let needsWrite = scanned.dirty || !companionMatches;
+            const metadata = scanned.metadata;
+
+            if (!companionMatches) {
+              if (!mmProjPath) {
+                if (scanned.fromCache) {
+                  metadata.hasVisionEncoder = false;
+                  metadata.hasAudioEncoder = false;
+                }
+              } else {
+                const encoders = await getCachedMmprojEncoders(mmProjPath);
+                if (encoders) {
+                  metadata.hasVisionEncoder = encoders.hasVisionEncoder;
+                  metadata.hasAudioEncoder = encoders.hasAudioEncoder;
+                }
+              }
+            }
+
+            const scannedFileSize = Number(scannedStat.size);
+            const scannedMtimeMs = Number(scannedStat.mtimeMs);
+            if (!scanned.sizeVerified) {
+              const isSplitFirst = parseGgufShardName(primaryPath)?.index === 1;
+              if (isSplitFirst || metadata.fileSizeBytes !== scannedFileSize) {
+                const summedSize = await summedGgufSize(primaryPath, scannedFileSize);
+                if (metadata.fileSizeBytes !== summedSize) {
+                  metadata.fileSizeBytes = summedSize;
+                  needsWrite = true;
+                }
+              }
+            }
+
+            if (needsWrite) {
+              await setCachedGgufMetadata(primaryPath, scannedMtimeMs, metadata, {
+                mmprojPath: targetMmprojPath,
+                mmprojMtime: targetMmprojMtime,
+              });
+            }
+            attachedMetadata = metadata;
+          } else {
+            // Pass 1 failed to stat/parse this file (e.g. transient error); try once more.
+            const stat = await fs.stat(primaryPath);
+            let metadata = await cachedGgufMetadata(primaryPath, stat.mtimeMs, {
+              mmprojPath: targetMmprojPath,
+              mmprojMtime: targetMmprojMtime,
+            });
+            if (!metadata) {
+              metadata = await cachedGgufMetadata(primaryPath, stat.mtimeMs);
+              if (!metadata) {
+                metadata = await ggufReader.parseGgufMetadata(primaryPath);
+              } else if (!mmProjPath) {
+                metadata.hasVisionEncoder = false;
+                metadata.hasAudioEncoder = false;
+              }
+              metadata.fileSizeBytes = await summedGgufSize(primaryPath, stat.size);
+              applyDraftModelClassification(primaryPath, metadata);
+              if (mmProjPath) {
+                const encoders = await getCachedMmprojEncoders(mmProjPath);
+                if (encoders) {
+                  metadata.hasVisionEncoder = encoders.hasVisionEncoder;
+                  metadata.hasAudioEncoder = encoders.hasAudioEncoder;
+                }
+              }
+              await setCachedGgufMetadata(primaryPath, stat.mtimeMs, metadata, {
+                mmprojPath: targetMmprojPath,
+                mmprojMtime: targetMmprojMtime,
+              });
+            }
+            attachedMetadata = metadata;
+          }
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : String(err);
+          logWarn(`Failed to merge MMPROJ metadata for ${primaryPath}: ${message}`);
+        }
+
+        return {
+          publisher,
+          modelName,
+          primaryPath,
+          mmProjPath,
+          draftModelPath,
+          draftSpecType,
+          ...(attachedMetadata ? { metadata: attachedMetadata } : {}),
+        };
+      },
+    );
+    entries.push(...resolvedEntries);
   } catch (err: unknown) {
     const code = getErrorCode(err);
     if (code === "ENOENT" || code === "ENOTDIR") {
@@ -801,7 +1056,28 @@ export async function scanModels(
     }
   }
 
-  return entries;
+  discoveredLoras.sort((a, b) => a.name.localeCompare(b.name));
+  return { models: entries, loras: discoveredLoras };
+}
+
+/**
+ * Scans the provided directory path for models, partitioned by publisher and model name.
+ *
+ * @param rootPath - Absolute path to the models directory.
+ * @param options - Optional overrides for recursion depth and scan entry limits.
+ * @returns Array of {@link ModelEntry} discovered in the path.
+ * @example
+ * ```typescript
+ * const models = await scanModels("/path/to/models");
+ * ```
+ */
+export async function scanModels(
+  rootPath: string,
+  options: ScanOptions = {},
+): Promise<ModelEntry[]> {
+  const { models, loras } = await scanModelsAndLoras(rootPath, options);
+  options.onLorasDiscovered?.(loras);
+  return models;
 }
 
 /**
@@ -838,33 +1114,32 @@ export async function scanLoraAdapters(
       return shard === null || shard.index === 1;
     });
 
-    for (const filePath of candidateFiles) {
-      try {
-        const stat = await fs.stat(filePath);
-        let metadata = await cachedGgufMetadata(filePath, stat.mtimeMs);
-        if (!metadata || shouldReparseForLoraMetadata(metadata)) {
-          metadata = await ggufReader.parseGgufMetadata(filePath);
-          metadata.fileSizeBytes = await summedGgufSize(filePath, stat.size);
-          applyDraftModelClassification(filePath, metadata);
-          await setCachedGgufMetadata(filePath, stat.mtimeMs, metadata);
+    const inspectedAdapters = await mapWithConcurrency(
+      candidateFiles,
+      MODEL_SCAN_CONCURRENCY,
+      async (filePath): Promise<DiscoveredLoraAdapter | null> => {
+        try {
+          const stat = await fs.stat(filePath);
+          let metadata = await cachedGgufMetadata(filePath, stat.mtimeMs);
+          if (!metadata || shouldReparseForLoraMetadata(metadata)) {
+            metadata = await ggufReader.parseGgufMetadata(filePath);
+            metadata.fileSizeBytes = await summedGgufSize(filePath, stat.size);
+            applyDraftModelClassification(filePath, metadata);
+            await setCachedGgufMetadata(filePath, stat.mtimeMs, metadata);
+          }
+          if (metadata.isLoraAdapter) {
+            return toDiscoveredLoraAdapter(filePath, metadata, stat.size);
+          }
+        } catch (err: unknown) {
+          logWarn(
+            `Failed to inspect potential LoRA GGUF ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+          );
         }
-        if (metadata.isLoraAdapter) {
-          const fallbackName = path.basename(filePath).replace(/\.gguf$/i, "");
-          const displayName =
-            metadata.name && metadata.name !== "Unknown" ? metadata.name : fallbackName;
-          adapters.push({
-            path: filePath,
-            name: displayName,
-            architecture: metadata.architecture || "unknown",
-            fileSizeBytes: metadata.fileSizeBytes || stat.size,
-            ...(metadata.baseModelName ? { baseModelName: metadata.baseModelName } : {}),
-          });
-        }
-      } catch (err: unknown) {
-        logWarn(
-          `Failed to inspect potential LoRA GGUF ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+        return null;
+      },
+    );
+    for (const adapter of inspectedAdapters) {
+      if (adapter) adapters.push(adapter);
     }
   } catch (err: unknown) {
     const code = getErrorCode(err);
@@ -921,13 +1196,16 @@ export async function populateMetadata(entry: ModelEntry): Promise<ModelEntry> {
     }
 
     if (metadata) {
-      const summedSize = await summedGgufSize(entry.primaryPath, stat.size);
-      if (metadata.fileSizeBytes !== summedSize) {
-        metadata.fileSizeBytes = summedSize;
-        await setCachedGgufMetadata(entry.primaryPath, mtime, metadata, {
-          mmprojPath: companion?.path ?? "",
-          mmprojMtime: companion?.mtime ?? 0,
-        });
+      const isSplitFirst = parseGgufShardName(entry.primaryPath)?.index === 1;
+      if (isSplitFirst || metadata.fileSizeBytes !== stat.size) {
+        const summedSize = await summedGgufSize(entry.primaryPath, stat.size);
+        if (metadata.fileSizeBytes !== summedSize) {
+          metadata.fileSizeBytes = summedSize;
+          await setCachedGgufMetadata(entry.primaryPath, mtime, metadata, {
+            mmprojPath: companion?.path ?? "",
+            mmprojMtime: companion?.mtime ?? 0,
+          });
+        }
       }
     }
 

@@ -24,10 +24,14 @@ export const THINKING_TRACE_BODY_CLASS = "thinking-trace";
  * @returns Trimmed text with at most one blank line between blocks.
  */
 export function normalizeThinkingTrace(content: string): string {
-  return content
-    .replace(/\r\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  let normalized = content;
+  if (normalized.includes("\r")) {
+    normalized = normalized.replace(/\r\n/g, "\n");
+  }
+  if (normalized.includes("\n\n\n")) {
+    normalized = normalized.replace(/\n{3,}/g, "\n\n");
+  }
+  return normalized.trim();
 }
 
 /**
@@ -54,7 +58,7 @@ export function isThinkingTraceLive(
   return Boolean(
     isStreaming &&
     thinkingContent &&
-    thinkingContent.trim().length > 0 &&
+    /\S/.test(thinkingContent) &&
     visibleContent.length === 0 &&
     !hasToolCalls &&
     thinkingDurationMs === undefined,

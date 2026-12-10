@@ -9,10 +9,10 @@ import {
   GEMMA4_THINKING_CONFIG,
   parseThinkTags,
 } from "./chatTemplateEngine";
-import { getActiveGenerationChatIds } from "./generationRegistry";
+import { getActiveGenerations, hasActiveGenerations } from "./generationRegistry";
 import { getActiveThinkingTagOverride, getServerStatus } from "./llamaServer";
 import { logError } from "./logger";
-import { getChat } from "./persistence/chatRepo";
+import { getChatFirstTurnForAutoname } from "./persistence/chatRepo";
 import { getDb } from "./persistence/db";
 import { broadcast } from "./wsHub";
 
@@ -154,6 +154,9 @@ function waitForAbortOrDelay(delayMs: number, signal: AbortSignal): Promise<void
 /**
  * Yields until llama-server is not serving another generation, the wait budget expires, or autoname is cancelled.
  *
+ * Awaits active session `done` promises directly rather than polling when available,
+ * falling back to a short bounded delay only if an untracked session lacks a `done` promise.
+ *
  * @param signal - Abort signal for the current autoname attempt.
  * @returns `true` when the inference slot is free. `false` when the wait expired or the attempt was cancelled.
  */
@@ -161,10 +164,25 @@ async function waitForIdleInferenceSlot(signal: AbortSignal): Promise<boolean> {
   const deadline = Date.now() + AUTONAME_SLOT_WAIT_MS;
   while (Date.now() <= deadline) {
     if (signal.aborted) return false;
-    if (getActiveGenerationChatIds().size === 0) return true;
-    await waitForAbortOrDelay(AUTONAME_SLOT_POLL_MS, signal);
+    if (!hasActiveGenerations()) return true;
+
+    const remainingMs = Math.max(0, deadline - Date.now());
+    const donePromises: Promise<void>[] = [];
+    for (const session of getActiveGenerations().values()) {
+      if (session.done) {
+        donePromises.push(session.done.catch(() => {}));
+      }
+    }
+    if (donePromises.length > 0) {
+      await Promise.race([
+        Promise.allSettled(donePromises).then(() => {}),
+        waitForAbortOrDelay(remainingMs, signal),
+      ]);
+    } else {
+      await waitForAbortOrDelay(Math.min(AUTONAME_SLOT_POLL_MS, remainingMs), signal);
+    }
   }
-  return !signal.aborted && getActiveGenerationChatIds().size === 0;
+  return !signal.aborted && !hasActiveGenerations();
 }
 
 /**
@@ -247,26 +265,17 @@ export async function triggerAutoname(
   options?: TriggerAutonameOptions,
 ): Promise<string | null> {
   const manual = options?.manual === true;
-  const chat = await getChat(chatId);
-  if (!chat) {
+  const initialSnapshot = getChatFirstTurnForAutoname(chatId);
+  if (!initialSnapshot) {
     if (manual) throw new AutonameError("Chat not found.", 404);
     return null;
   }
-  if (!manual && chat.name !== "New Chat") return null;
-  if (!chat.messages || chat.messages.length < 2) {
-    if (manual) {
-      throw new AutonameError("Send a message and receive a reply before generating a title.", 400);
-    }
-    return null;
-  }
-
-  const initialUserMsg =
-    chat.messages.find((m) => m.role === "user" && m.content.trim().length > 0) ??
-    chat.messages.find((m) => m.role === "user");
-  const initialAsstMsg = chat.messages.find(
-    (m) => m.role === "assistant" && m.content.trim().length > 0,
-  );
-  if (!initialUserMsg || !initialAsstMsg) {
+  if (!manual && initialSnapshot.name !== "New Chat") return null;
+  if (
+    initialSnapshot.messageCount < 2 ||
+    initialSnapshot.userContent === null ||
+    initialSnapshot.assistantContent === null
+  ) {
     if (manual) {
       throw new AutonameError("Send a message and receive a reply before generating a title.", 400);
     }
@@ -278,7 +287,7 @@ export async function triggerAutoname(
     if (serverCheck.status !== "running" || !serverCheck.port) {
       throw new AutonameError("Load a model before generating a chat title.", 409);
     }
-    if (getActiveGenerationChatIds().size > 0) {
+    if (hasActiveGenerations()) {
       throw new AutonameError(
         "Wait for the current response to finish before generating a title.",
         409,
@@ -309,15 +318,15 @@ export async function triggerAutoname(
       return null;
     }
 
-    const latestChat = await getChat(chatId);
-    if (!latestChat?.messages) {
+    const latestSnapshot = getChatFirstTurnForAutoname(chatId);
+    if (!latestSnapshot) {
       if (manual) throw new AutonameError("Chat not found.", 404);
       return null;
     }
-    if (!manual && latestChat.name !== "New Chat") {
+    if (!manual && latestSnapshot.name !== "New Chat") {
       return null;
     }
-    const expectedName = manual ? latestChat.name : "New Chat";
+    const expectedName = manual ? latestSnapshot.name : "New Chat";
 
     const initialServer = getServerStatus();
     if (initialServer.status !== "running" || !initialServer.port) {
@@ -330,7 +339,7 @@ export async function triggerAutoname(
     }
 
     if (manual) {
-      if (getActiveGenerationChatIds().size > 0) {
+      if (hasActiveGenerations()) {
         throw new AutonameError(
           "Wait for the current response to finish before generating a title.",
           409,
@@ -354,13 +363,7 @@ export async function triggerAutoname(
       return null;
     }
 
-    const userMsg =
-      latestChat.messages.find((m) => m.role === "user" && m.content.trim().length > 0) ??
-      latestChat.messages.find((m) => m.role === "user");
-    const asstMsg = latestChat.messages.find(
-      (m) => m.role === "assistant" && m.content.trim().length > 0,
-    );
-    if (!userMsg || !asstMsg) {
+    if (latestSnapshot.userContent === null || latestSnapshot.assistantContent === null) {
       if (manual) {
         throw new AutonameError(
           "Send a message and receive a reply before generating a title.",
@@ -371,16 +374,18 @@ export async function triggerAutoname(
     }
 
     const rawUserText =
-      userMsg.content.trim().length > 0
-        ? userMsg.content
-        : userMsg.attachments?.length
-          ? `[Attached files: ${userMsg.attachments.map((att) => att.fileName).join(", ")}]`
+      latestSnapshot.userContent.trim().length > 0
+        ? latestSnapshot.userContent
+        : latestSnapshot.userAttachmentNames.length > 0
+          ? `[Attached files: ${latestSnapshot.userAttachmentNames.join(", ")}]`
           : "";
     const userContent = sanitizeTranscriptSnippet(
       rawUserText.length > 500 ? `${rawUserText.slice(0, 500)}...` : rawUserText,
     );
     const asstContent = sanitizeTranscriptSnippet(
-      asstMsg.content.length > 500 ? `${asstMsg.content.slice(0, 500)}...` : asstMsg.content,
+      latestSnapshot.assistantContent.length > 500
+        ? `${latestSnapshot.assistantContent.slice(0, 500)}...`
+        : latestSnapshot.assistantContent,
     );
 
     const res = await fetch(`http://127.0.0.1:${server.port}/v1/chat/completions`, {
@@ -447,7 +452,7 @@ Examples: "Python array sorting", "Recipe for cake", "Debugging React hook".
 
       // Conditional update ensures a user rename performed while autoname was in flight is preserved.
       const updateResult = getDb()
-        .prepare("UPDATE chats SET name = ?, updated_at = ? WHERE id = ? AND name = ?")
+        .query("UPDATE chats SET name = ?, updated_at = ? WHERE id = ? AND name = ?")
         .run(title, Date.now(), chatId, expectedName);
       if (updateResult.changes === 0) return null;
 

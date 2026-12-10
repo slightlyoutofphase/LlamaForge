@@ -7,15 +7,18 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useLocation, useNavigate } from "@tanstack/react-router";
 import { MessageSquare, Server, Settings, Terminal } from "lucide-react";
-import { lazy, Suspense, useEffect, useRef } from "react";
+import { lazy, memo, Suspense, useEffect, useRef } from "react";
 import { ModelLoadOverlay } from "./components/ModelLoadOverlay";
 import { StatusBar } from "./components/StatusBar";
-import { ChatSidebar } from "./components/sidebar/ChatSidebar";
 import { HardwareInfo } from "./HardwareInfo";
 import { logError } from "./logger";
 import { queryKeys, useCreateChat, useSettings } from "./queries";
 import { useAppStore } from "./store";
 import { useUiStore } from "./uiStore";
+
+const ChatSidebar = lazy(() =>
+  import("./components/sidebar/ChatSidebar").then((module) => ({ default: module.ChatSidebar })),
+);
 
 const ConsoleLog = lazy(() =>
   import("./ConsoleLog").then((module) => ({ default: module.ConsoleLog })),
@@ -45,6 +48,224 @@ const SettingsPanel = lazy(() =>
 );
 
 /**
+ * Isolated WebSocket connection status indicator in the left navigation rail.
+ *
+ * @returns Colored connection status dot.
+ */
+const ConnectionDot = memo(function ConnectionDot() {
+  const isConnected = useAppStore((s) => s.isConnected);
+  return (
+    <div
+      className={`w-3 h-3 rounded-full ${isConnected ? "bg-[var(--color-success)]" : "bg-[var(--color-error)]"}`}
+      title={isConnected ? "Connected to core" : "Disconnected"}
+    />
+  );
+});
+
+/**
+ * Isolated top application header bar so server status, connectivity, and
+ * generation lock toggles never cascade re-renders through the shell.
+ *
+ * @param props - Active top-level workspace tab.
+ * @returns The rendered header element.
+ */
+const AppHeader = memo(function AppHeader({ activeTab }: { activeTab: "models" | "chat" }) {
+  const serverStatus = useAppStore((s) => s.serverStatus);
+  const isConnected = useAppStore((s) => s.isConnected);
+  const isGenerating = useAppStore((s) => s.isGenerating);
+  const isWaitingForToolApproval = useAppStore((s) => s.isWaitingForToolApproval);
+  const unloadModel = useAppStore((s) => s.unloadModel);
+  const connectWs = useAppStore((s) => s.connectWs);
+  const disconnectWs = useAppStore((s) => s.disconnectWs);
+  const unloadDisabled = isGenerating || isWaitingForToolApproval;
+
+  return (
+    <header className="h-14 border-b border-[var(--color-border)] flex items-center px-4 bg-[var(--color-surface)] justify-between shrink-0">
+      <div className="flex items-center gap-4">
+        <h1 className="font-semibold">
+          {activeTab === "models" ? "Model Registry" : "Chat Workspace"}
+        </h1>
+      </div>
+      <div className="flex items-center space-x-4 text-sm font-mono text-[var(--color-text-secondary)]">
+        <span>
+          Status:{" "}
+          <span
+            className={
+              serverStatus === "running"
+                ? "text-[var(--color-success)]"
+                : "text-[var(--color-warning)]"
+            }>
+            {serverStatus}
+          </span>
+        </span>
+        {serverStatus === "running" && (
+          <button
+            type="button"
+            disabled={unloadDisabled}
+            title={
+              unloadDisabled
+                ? "Stop generation before unloading the active model"
+                : "Unload active model"
+            }
+            onClick={() => {
+              if (unloadDisabled) return;
+              void unloadModel();
+            }}
+            className="rounded-xl border border-[var(--color-error)] text-[var(--color-error)] px-3 py-1 hover:bg-[var(--color-error)] hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-[var(--color-error)]">
+            Unload Model
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => (isConnected ? disconnectWs() : connectWs())}
+          className="rounded-xl border border-[var(--color-border)] px-3 py-1 text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-elevated)] transition-colors">
+          {isConnected ? "Disconnect" : "Reconnect"}
+        </button>
+      </div>
+    </header>
+  );
+});
+
+/**
+ * Isolated global error banner subscribed only to error-banner store fields.
+ *
+ * @returns The rendered error banner, or `null` when no error is active.
+ */
+const ErrorBanner = memo(function ErrorBanner() {
+  const errorMessage = useAppStore((s) => s.errorMessage);
+  const errorActionLabel = useAppStore((s) => s.errorActionLabel);
+  const errorAction = useAppStore((s) => s.errorAction);
+  const clearError = useAppStore((s) => s.clearError);
+
+  if (!errorMessage) return null;
+
+  return (
+    <div className="shrink-0 relative z-20 p-4 bg-[var(--color-error)] text-white flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-md">
+      <div className="flex-1 min-w-0">
+        <div className="text-sm font-medium max-h-40 overflow-y-auto whitespace-pre-wrap break-words">
+          {errorMessage}
+        </div>
+      </div>
+      <div className="flex items-center gap-2">
+        {errorActionLabel && errorAction ? (
+          <button
+            type="button"
+            onClick={() => {
+              clearError();
+              void Promise.resolve()
+                .then(() => errorAction())
+                .catch(() => {});
+            }}
+            className="px-3 py-1.5 rounded-xl bg-white text-[var(--color-error)] text-xs font-semibold hover:bg-white/90 transition-colors">
+            {errorActionLabel}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          onClick={clearError}
+          className="text-xs uppercase tracking-widest font-semibold underline underline-offset-2">
+          Dismiss
+        </button>
+      </div>
+    </div>
+  );
+});
+
+/**
+ * Isolated floating toast container so notification arrivals and 4.5s auto-dismissals
+ * never re-render the application shell or active chat transcript.
+ *
+ * @returns The rendered toast stack.
+ */
+const ToastContainer = memo(function ToastContainer() {
+  const notifications = useAppStore((s) => s.notifications);
+  const removeNotification = useAppStore((s) => s.removeNotification);
+
+  if (notifications.length === 0) return null;
+
+  return (
+    <div className="fixed right-4 bottom-4 z-50 flex flex-col gap-3">
+      {notifications.map((notification) => {
+        const base =
+          notification.type === "success"
+            ? "border-[var(--color-success)] bg-[var(--color-surface-elevated)]"
+            : notification.type === "info"
+              ? "border-[var(--color-accent)] bg-[var(--color-surface-elevated)]"
+              : "border-[var(--color-error)] bg-[var(--color-surface-elevated)]";
+        const text =
+          notification.type === "success"
+            ? "text-[var(--color-success)]"
+            : notification.type === "info"
+              ? "text-[var(--color-text-primary)]"
+              : "text-[var(--color-error)]";
+
+        return (
+          <div
+            key={notification.id}
+            className={`w-[320px] rounded-2xl border shadow-xl overflow-hidden ${base} ${text}`}>
+            <div className="flex items-center justify-between px-4 py-3 gap-2">
+              <span className="text-sm leading-snug">{notification.message}</span>
+              <button
+                type="button"
+                onClick={() => removeNotification(notification.id)}
+                className="text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] text-sm">
+                ×
+              </button>
+            </div>
+            {notification.actionLabel && notification.action ? (
+              <div className="border-t border-[var(--color-border)] px-4 py-3 bg-[var(--color-bg)]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    removeNotification(notification.id);
+                    void Promise.resolve()
+                      .then(() => notification.action?.())
+                      .catch(() => {});
+                  }}
+                  className="w-full rounded-xl bg-[var(--color-accent)] px-3 py-2 text-sm font-semibold text-white hover:bg-[var(--color-accent-dim)] transition-colors">
+                  {notification.actionLabel}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
+/**
+ * Memoized right-hand panel slot so unrelated shell renders skip reconciling
+ * the active inspector or preset editor panel.
+ *
+ * @param props - Active right panel view identifier.
+ * @returns The selected right-side panel inside a `Suspense` boundary.
+ */
+const RightPanelSlot = memo(function RightPanelSlot({
+  rightPanelView,
+}: {
+  rightPanelView: ReturnType<typeof useUiStore.getState>["rightPanelView"];
+}) {
+  return (
+    <Suspense fallback={null}>
+      {rightPanelView === "settings" ? (
+        <SettingsPanel />
+      ) : rightPanelView === "inferencePreset" ? (
+        <InferencePresetEditor />
+      ) : rightPanelView === "loadPreset" ? (
+        <LoadPresetEditor />
+      ) : rightPanelView === "systemPreset" ? (
+        <SystemPresetEditor />
+      ) : rightPanelView === "modelLibrary" ? (
+        <ModelLibraryPanel />
+      ) : rightPanelView === null ? (
+        <HardwareInfo />
+      ) : null}
+    </Suspense>
+  );
+});
+
+/**
  * The main application shell.
  * Establishes the WebSocket connection on mount and handles responsive layout switching
  * between the Model Registry and Chat Workspace modes.
@@ -52,30 +273,11 @@ const SettingsPanel = lazy(() =>
  * @returns React functional component.
  */
 export default function App() {
-  const connectWs = useAppStore((s) => s.connectWs);
-  const disconnectWs = useAppStore((s) => s.disconnectWs);
-  const refreshProcessUsage = useAppStore((s) => s.refreshProcessUsage);
-  const refreshContextUsage = useAppStore((s) => s.refreshContextUsage);
-  const serverStatus = useAppStore((s) => s.serverStatus);
-  const isConnected = useAppStore((s) => s.isConnected);
-  const errorMessage = useAppStore((s) => s.errorMessage);
-  const errorActionLabel = useAppStore((s) => s.errorActionLabel);
-  const errorAction = useAppStore((s) => s.errorAction);
-  const clearError = useAppStore((s) => s.clearError);
-  const notifications = useAppStore((s) => s.notifications);
-  const removeNotification = useAppStore((s) => s.removeNotification);
-  const unloadModel = useAppStore((s) => s.unloadModel);
   const currentChatId = useAppStore((s) => s.currentChatId);
-  const isGenerating = useAppStore((s) => s.isGenerating);
-  const isWaitingForToolApproval = useAppStore((s) => s.isWaitingForToolApproval);
-  const addNotification = useAppStore((s) => s.addNotification);
-  const isGeneratingRef = useRef(isGenerating);
-  isGeneratingRef.current = isGenerating;
   const setRightPanelView = useUiStore((s) => s.setRightPanelView);
   const rightPanelView = useUiStore((s) => s.rightPanelView);
   const toggleConsole = useUiStore((s) => s.toggleConsole);
   const isConsoleVisible = useUiStore((s) => s.isConsoleVisible);
-  const unloadDisabled = isGenerating || isWaitingForToolApproval;
   const { data: settings } = useSettings();
   const createChatMut = useCreateChat();
   const queryClient = useQueryClient();
@@ -109,32 +311,31 @@ export default function App() {
       }
     } catch (error) {
       logError("Failed to open chat workspace", error);
-      addNotification(
-        error instanceof Error ? error.message : "Failed to create a new chat.",
-        "error",
-      );
+      useAppStore
+        .getState()
+        .addNotification(
+          error instanceof Error ? error.message : "Failed to create a new chat.",
+          "error",
+        );
     } finally {
       createWorkspaceLockRef.current = false;
     }
   };
 
-  // S11 fix: Zustand store methods are stable references; run initialization once on mount only
-  /* eslint-disable react-hooks/exhaustive-deps */
-  // biome-ignore lint/correctness/useExhaustiveDependencies: Zustand methods are stable singletons
+  // Run WebSocket initialization and process-usage visibility polling once on mount.
   useEffect(() => {
-    connectWs();
+    useAppStore.getState().connectWs();
     const usageTimer = window.setInterval(() => {
       if (document.hidden) return;
-      if (isGeneratingRef.current) return;
-      const status = useAppStore.getState().serverStatus;
-      if (status !== "running") return;
-      void refreshProcessUsage();
+      const state = useAppStore.getState();
+      if (state.isGenerating || state.serverStatus !== "running") return;
+      void state.refreshProcessUsage();
     }, 30_000);
     const refreshWhenVisible = () => {
       if (document.hidden) return;
-      const status = useAppStore.getState().serverStatus;
-      if (status !== "running") return;
-      void refreshProcessUsage();
+      const state = useAppStore.getState();
+      if (state.serverStatus !== "running") return;
+      void state.refreshProcessUsage();
     };
     document.addEventListener("visibilitychange", refreshWhenVisible);
     return () => {
@@ -142,7 +343,6 @@ export default function App() {
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
   }, []);
-  /* eslint-enable react-hooks/exhaustive-deps */
 
   useEffect(() => {
     const theme = settings?.theme || "system";
@@ -207,7 +407,7 @@ export default function App() {
       queryClient.invalidateQueries({ queryKey: queryKeys.presetsInference() });
       queryClient.invalidateQueries({ queryKey: queryKeys.presetsSystem() });
       queryClient.invalidateQueries({ queryKey: queryKeys.loras() });
-      void refreshContextUsage();
+      void useAppStore.getState().refreshContextUsage();
     };
     const handleChatsInvalidate = () => {
       queryClient.invalidateQueries({ queryKey: ["chats"] });
@@ -218,22 +418,7 @@ export default function App() {
       window.removeEventListener("llamaforge:presets-invalidate", handlePresetsInvalidate);
       window.removeEventListener("llamaforge:chats-invalidate", handleChatsInvalidate);
     };
-  }, [queryClient, refreshContextUsage]);
-
-  /**
-   * Selects the currently active right-side panel content.
-   *
-   * @returns The React element to render in the right-side panel.
-   */
-  const renderRightPanel = () => {
-    if (rightPanelView === "settings") return <SettingsPanel />;
-    if (rightPanelView === "inferencePreset") return <InferencePresetEditor />;
-    if (rightPanelView === "loadPreset") return <LoadPresetEditor />;
-    if (rightPanelView === "systemPreset") return <SystemPresetEditor />;
-    if (rightPanelView === "modelLibrary") return <ModelLibraryPanel />;
-    if (rightPanelView === null) return <HardwareInfo />;
-    return null;
-  };
+  }, [queryClient]);
 
   return (
     <div className="flex h-screen bg-[var(--color-bg)] text-[var(--color-text-primary)] font-sans antialiased overflow-hidden">
@@ -262,10 +447,7 @@ export default function App() {
 
         <div className="flex-grow" />
 
-        <div
-          className={`w-3 h-3 rounded-full ${isConnected ? "bg-[var(--color-success)]" : "bg-[var(--color-error)]"}`}
-          title={isConnected ? "Connected to core" : "Disconnected"}
-        />
+        <ConnectionDot />
 
         <button
           type="button"
@@ -284,85 +466,18 @@ export default function App() {
         </button>
       </div>
 
-      {activeTab === "chat" && <ChatSidebar />}
+      {activeTab === "chat" && (
+        <Suspense fallback={null}>
+          <ChatSidebar />
+        </Suspense>
+      )}
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 min-h-0 flex flex-col relative h-full">
-        <header className="h-14 border-b border-[var(--color-border)] flex items-center px-4 bg-[var(--color-surface)] justify-between shrink-0">
-          <div className="flex items-center gap-4">
-            <h1 className="font-semibold">
-              {activeTab === "models" ? "Model Registry" : "Chat Workspace"}
-            </h1>
-          </div>
-          <div className="flex items-center space-x-4 text-sm font-mono text-[var(--color-text-secondary)]">
-            <span>
-              Status:{" "}
-              <span
-                className={
-                  serverStatus === "running"
-                    ? "text-[var(--color-success)]"
-                    : "text-[var(--color-warning)]"
-                }>
-                {serverStatus}
-              </span>
-            </span>
-            {serverStatus === "running" && (
-              <button
-                type="button"
-                disabled={unloadDisabled}
-                title={
-                  unloadDisabled
-                    ? "Stop generation before unloading the active model"
-                    : "Unload active model"
-                }
-                onClick={() => {
-                  if (unloadDisabled) return;
-                  void unloadModel();
-                }}
-                className="rounded-xl border border-[var(--color-error)] text-[var(--color-error)] px-3 py-1 hover:bg-[var(--color-error)] hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-[var(--color-error)]">
-                Unload Model
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => (isConnected ? disconnectWs() : connectWs())}
-              className="rounded-xl border border-[var(--color-border)] px-3 py-1 text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-elevated)] transition-colors">
-              {isConnected ? "Disconnect" : "Reconnect"}
-            </button>
-          </div>
-        </header>
+        <AppHeader activeTab={activeTab} />
 
         <main className="flex-1 min-w-0 min-h-0 overflow-hidden relative flex flex-col">
-          {errorMessage ? (
-            <div className="shrink-0 relative z-20 p-4 bg-[var(--color-error)] text-white flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-md">
-              <div className="flex-1 min-w-0">
-                <div className="text-sm font-medium max-h-40 overflow-y-auto whitespace-pre-wrap break-words">
-                  {errorMessage}
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                {errorActionLabel && errorAction ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      clearError();
-                      void Promise.resolve()
-                        .then(() => errorAction())
-                        .catch(() => {});
-                    }}
-                    className="px-3 py-1.5 rounded-xl bg-white text-[var(--color-error)] text-xs font-semibold hover:bg-white/90 transition-colors">
-                    {errorActionLabel}
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  onClick={clearError}
-                  className="text-xs uppercase tracking-widest font-semibold underline underline-offset-2">
-                  Dismiss
-                </button>
-              </div>
-            </div>
-          ) : null}
+          <ErrorBanner />
 
           <div className="min-w-0 min-h-0 flex-1 flex flex-col">
             <Outlet />
@@ -374,58 +489,12 @@ export default function App() {
           ) : null}
           <StatusBar />
 
-          <div className="fixed right-4 bottom-4 z-50 flex flex-col gap-3">
-            {notifications.map((notification) => {
-              const base =
-                notification.type === "success"
-                  ? "border-[var(--color-success)] bg-[var(--color-surface-elevated)]"
-                  : notification.type === "info"
-                    ? "border-[var(--color-accent)] bg-[var(--color-surface-elevated)]"
-                    : "border-[var(--color-error)] bg-[var(--color-surface-elevated)]";
-              const text =
-                notification.type === "success"
-                  ? "text-[var(--color-success)]"
-                  : notification.type === "info"
-                    ? "text-[var(--color-text-primary)]"
-                    : "text-[var(--color-error)]";
-
-              return (
-                <div
-                  key={notification.id}
-                  className={`w-[320px] rounded-2xl border shadow-xl overflow-hidden ${base} ${text}`}>
-                  <div className="flex items-center justify-between px-4 py-3 gap-2">
-                    <span className="text-sm leading-snug">{notification.message}</span>
-                    <button
-                      type="button"
-                      onClick={() => removeNotification(notification.id)}
-                      className="text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] text-sm">
-                      ×
-                    </button>
-                  </div>
-                  {notification.actionLabel && notification.action ? (
-                    <div className="border-t border-[var(--color-border)] px-4 py-3 bg-[var(--color-bg)]">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          removeNotification(notification.id);
-                          void Promise.resolve()
-                            .then(() => notification.action?.())
-                            .catch(() => {});
-                        }}
-                        className="w-full rounded-xl bg-[var(--color-accent)] px-3 py-2 text-sm font-semibold text-white hover:bg-[var(--color-accent-dim)] transition-colors">
-                        {notification.actionLabel}
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
+          <ToastContainer />
         </main>
       </div>
 
       {/* Hardware / Right Panel */}
-      <Suspense fallback={null}>{renderRightPanel()}</Suspense>
+      <RightPanelSlot rightPanelView={rightPanelView} />
       <ModelLoadOverlay />
     </div>
   );

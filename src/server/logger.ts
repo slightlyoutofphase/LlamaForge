@@ -5,7 +5,7 @@
 
 import { formatLogArgument } from "../shared/logFormat";
 import type { AppSettings } from "../shared/types";
-import { getActiveGenerationChatIds } from "./generationRegistry";
+import { hasActiveGenerations } from "./generationRegistry";
 import { broadcastLog } from "./wsHub";
 
 type LogLevel = AppSettings["logLevel"];
@@ -185,7 +185,7 @@ export function logAccess(message: string): void {
   }
 
   console.debug(message);
-  if (getActiveGenerationChatIds().size > 0) {
+  if (hasActiveGenerations()) {
     return;
   }
   broadcastLog("debug", message);

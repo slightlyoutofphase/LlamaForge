@@ -11,7 +11,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { isValidToolName, toStoredToolDefinition } from "../shared/toolModule";
-import type { AvailableTool, LlamaForgeTool } from "../shared/types";
+import type { AvailableTool, LlamaForgeTool, ToolDefinition } from "../shared/types";
 import calculateTool from "./builtinTools/calculate";
 import getDatetimeTool from "./builtinTools/get_datetime";
 import { logWarn } from "./logger";
@@ -25,6 +25,11 @@ const builtinTools: LlamaForgeTool[] = [getDatetimeTool, calculateTool];
 const builtinToolsByName = new Map<string, LlamaForgeTool>(
   builtinTools.map((tool) => [tool.name, tool]),
 );
+const builtinToolDefinitionsByName = new Map<string, ToolDefinition>(
+  builtinTools
+    .filter((tool) => isLlamaForgeTool(tool))
+    .map((tool) => [tool.name, toStoredToolDefinition(tool)]),
+);
 
 let userToolDirectoryOverride: string[] | null = null;
 
@@ -34,8 +39,25 @@ type CachedUserToolFile = {
   tool: LlamaForgeTool | null;
 };
 
+type CachedUserToolDirectory = {
+  mtimeMs: number;
+  resolvedDirectory: string;
+  entries: Array<{ filePath: string; resolvedPath: string; fileName: string }>;
+};
+
 const userToolFileCache = new Map<string, CachedUserToolFile>();
+const userToolDirectoryCache = new Map<string, CachedUserToolDirectory>();
 const MAX_USER_TOOL_CACHE_ENTRIES = 500;
+
+/**
+ * Returns the stored schema definition for a built-in tool without touching the filesystem.
+ *
+ * @param name - Tool function name.
+ * @returns Stored {@link ToolDefinition} when `name` is a built-in tool, or `undefined`.
+ */
+export function getBuiltinToolDefinition(name: string): ToolDefinition | undefined {
+  return builtinToolDefinitionsByName.get(name);
+}
 
 /**
  * Overrides the user-tool search path for tests.
@@ -50,6 +72,7 @@ const MAX_USER_TOOL_CACHE_ENTRIES = 500;
 export function __setUserToolDirectories(directories: string[] | null): void {
   userToolDirectoryOverride = directories;
   userToolFileCache.clear();
+  userToolDirectoryCache.clear();
 }
 
 /**
@@ -170,36 +193,91 @@ async function listToolFiles(directory: string): Promise<string[]> {
 }
 
 /**
- * Dynamically imports a user tool TypeScript file and validates its default export.
+ * Resolves the sorted list of contained `*.ts` tool files for a user-tools directory,
+ * caching the directory listing and hoisted `realpath` resolution by directory `mtimeMs`.
  *
- * @param filePath - Absolute path to a `.ts` file inside a tools directory.
- * @param directory - The tools directory the file was listed from.
+ * @param directory - Absolute tools folder.
+ * @returns Resolved file entries verified to reside inside `directory`.
+ */
+async function resolveDirectoryToolEntries(
+  directory: string,
+): Promise<Array<{ filePath: string; resolvedPath: string; fileName: string }>> {
+  let dirStats: import("node:fs").Stats;
+  try {
+    dirStats = await fs.stat(directory);
+  } catch (error: unknown) {
+    userToolDirectoryCache.delete(directory);
+    const code =
+      error && typeof error === "object" && "code" in error
+        ? String((error as { code: unknown }).code)
+        : undefined;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      logWarn("Failed to read user tools directory", { directory, error: errorMessage(error) });
+    }
+    return [];
+  }
+  if (!dirStats.isDirectory()) {
+    userToolDirectoryCache.delete(directory);
+    return [];
+  }
+
+  const cachedDir = userToolDirectoryCache.get(directory);
+  if (cachedDir && cachedDir.mtimeMs === dirStats.mtimeMs) {
+    return cachedDir.entries;
+  }
+
+  const [resolvedDirectory, files] = await Promise.all([
+    fs.realpath(directory).catch(() => directory),
+    listToolFiles(directory),
+  ]);
+
+  const resolvedList = await Promise.all(
+    files.map(async (filePath) => {
+      let resolvedPath: string;
+      try {
+        resolvedPath = await fs.realpath(filePath);
+      } catch (error: unknown) {
+        logWarn("Skipping user tool that could not be resolved", {
+          filePath,
+          error: errorMessage(error),
+        });
+        return null;
+      }
+      if (!isPathInside(resolvedDirectory, resolvedPath)) {
+        logWarn("Skipping user tool outside its tools directory", { filePath: resolvedPath });
+        return null;
+      }
+      return {
+        filePath,
+        resolvedPath,
+        fileName: path.basename(filePath),
+      };
+    }),
+  );
+
+  const entries = resolvedList.filter(
+    (entry): entry is { filePath: string; resolvedPath: string; fileName: string } =>
+      entry !== null,
+  );
+  userToolDirectoryCache.set(directory, {
+    mtimeMs: dirStats.mtimeMs,
+    resolvedDirectory,
+    entries,
+  });
+  return entries;
+}
+
+/**
+ * Dynamically imports a pre-resolved user tool TypeScript file and validates its default export,
+ * reusing cached imports when the file's `mtimeMs` and byte size have not changed.
+ *
+ * @param resolvedPath - Realpath-verified `.ts` file inside a tools directory.
  * @returns The loaded tool, or `null` when the file is invalid.
  */
-async function loadUserToolFile(
-  filePath: string,
-  directory: string,
-): Promise<LlamaForgeTool | null> {
-  let resolvedPath: string;
-  try {
-    resolvedPath = await fs.realpath(filePath);
-  } catch (error: unknown) {
-    logWarn("Skipping user tool that could not be resolved", {
-      filePath,
-      error: errorMessage(error),
-    });
-    return null;
-  }
-
-  const resolvedDirectory = await fs.realpath(directory).catch(() => directory);
-  if (!isPathInside(resolvedDirectory, resolvedPath)) {
-    logWarn("Skipping user tool outside its tools directory", { filePath: resolvedPath });
-    return null;
-  }
-
+async function loadResolvedUserToolFile(resolvedPath: string): Promise<LlamaForgeTool | null> {
   let stats: import("node:fs").Stats;
   try {
-    stats = await fs.stat(resolvedPath);
+    stats = await Bun.file(resolvedPath).stat();
   } catch (error: unknown) {
     logWarn("Skipping user tool that could not be stat'd", {
       filePath: resolvedPath,
@@ -290,22 +368,27 @@ async function loadToolCatalog(): Promise<Map<string, LoadedTool>> {
   }
 
   for (const directory of getUserToolDirectories()) {
-    const files = await listToolFiles(directory);
-    for (const filePath of files) {
-      const tool = await loadUserToolFile(filePath, directory);
-      if (!tool) continue;
+    const entries = await resolveDirectoryToolEntries(directory);
+    if (entries.length === 0) continue;
+    const loadedTools = await Promise.all(
+      entries.map((entry) => loadResolvedUserToolFile(entry.resolvedPath)),
+    );
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const tool = loadedTools[i];
+      if (!entry || !tool) continue;
       const existing = catalog.get(tool.name);
       if (existing?.source === "builtin") {
         logWarn("User tool is ignored because a built-in tool already uses that name", {
           name: tool.name,
-          filePath,
+          filePath: entry.filePath,
         });
         continue;
       }
       catalog.set(tool.name, {
         tool,
         source: "user",
-        fileName: path.basename(filePath),
+        fileName: entry.fileName,
       });
     }
   }

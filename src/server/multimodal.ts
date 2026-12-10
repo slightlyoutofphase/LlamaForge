@@ -42,7 +42,7 @@ type ResolvedAttachmentText = {
   truncated: boolean;
 };
 
-const _attachmentTextCache = new Map<string, ResolvedAttachmentText>();
+const _attachmentTextCache = new Map<string, ResolvedAttachmentText | null>();
 const _ATTACHMENT_CACHE_MAX_SIZE = 50;
 const MAX_PDF_EXTRACTION_BYTES = 50 * 1024 * 1024;
 const MAX_TEXT_READ_BYTES = 10 * 1024 * 1024;
@@ -50,14 +50,40 @@ const MAX_FTYP_SCAN_BYTES = 4096;
 const SAFE_STORAGE_SEGMENT = /^[a-zA-Z0-9_-]+$/;
 const SAFE_EXTENSION_PATTERN = /^\.[a-zA-Z0-9_-]{1,16}$/;
 
+let cachedAttachmentsRootPath = "";
+let cachedRealAttachmentsRoot: string | null = null;
+
+/**
+ * Looks up a cached attachment text extraction result with LRU promotion.
+ * Returns `undefined` on cache miss and `null` on a negatively-cached binary file.
+ *
+ * @param key - Resolved absolute attachment path.
+ * @returns Cached extraction payload, `null` sentinel, or `undefined` on miss.
+ */
+function getCachedAttachmentText(key: string): ResolvedAttachmentText | null | undefined {
+  if (!_attachmentTextCache.has(key)) return undefined;
+  const value = _attachmentTextCache.get(key) ?? null;
+  _attachmentTextCache.delete(key);
+  _attachmentTextCache.set(key, value);
+  return value;
+}
+
+/**
+ * Stores an attachment text extraction result (or `null` negative sentinel) using LRU eviction.
+ *
+ * @param key - Resolved absolute attachment path.
+ * @param value - Extracted text payload or `null` for non-UTF-8 binary files.
+ * @returns The stored value.
+ */
 function rememberAttachmentText(
   key: string,
-  value: ResolvedAttachmentText,
-): ResolvedAttachmentText {
+  value: ResolvedAttachmentText | null,
+): ResolvedAttachmentText | null {
+  _attachmentTextCache.delete(key);
   _attachmentTextCache.set(key, value);
   if (_attachmentTextCache.size > _ATTACHMENT_CACHE_MAX_SIZE) {
     const firstKey = _attachmentTextCache.keys().next().value;
-    if (firstKey) _attachmentTextCache.delete(firstKey);
+    if (firstKey !== undefined) _attachmentTextCache.delete(firstKey);
   }
   return value;
 }
@@ -210,12 +236,13 @@ interface PdfTextDocument {
   numPages: number;
   getPage: (pageNumber: number) => Promise<{
     getTextContent: () => Promise<{ items: readonly { str?: string }[] }>;
+    cleanup?: (() => void) | undefined;
   }>;
   destroy?: (() => void | Promise<void>) | undefined;
 }
 
 /**
- * Extracts text from a PDF and always releases the pdf.js document.
+ * Extracts text from a PDF and always releases both per-page resources and the pdf.js document.
  *
  * @param data - PDF bytes.
  * @returns Concatenated page text.
@@ -227,10 +254,14 @@ async function extractPdfText(data: Uint8Array): Promise<string> {
     let fullText = "";
     for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber++) {
       const page = await doc.getPage(pageNumber);
-      const content = await page.getTextContent();
-      fullText += `${content.items
-        .map((item) => (typeof item.str === "string" ? item.str : ""))
-        .join(" ")}\n`;
+      try {
+        const content = await page.getTextContent();
+        fullText += `${content.items
+          .map((item) => (typeof item.str === "string" ? item.str : ""))
+          .join(" ")}\n`;
+      } finally {
+        page.cleanup?.();
+      }
       if (fullText.length > MAX_EXTRACTED_TEXT_CHARS_PER_ATTACHMENT) {
         break;
       }
@@ -344,7 +375,14 @@ export function resolveStoredAttachmentPath(relativePath: string): string | null
   }
 
   try {
-    const realAttachmentsRoot = realpathSync(attachmentsRoot);
+    let realAttachmentsRoot: string;
+    if (cachedAttachmentsRootPath === attachmentsRoot && cachedRealAttachmentsRoot !== null) {
+      realAttachmentsRoot = cachedRealAttachmentsRoot;
+    } else {
+      realAttachmentsRoot = realpathSync(attachmentsRoot);
+      cachedAttachmentsRootPath = attachmentsRoot;
+      cachedRealAttachmentsRoot = realAttachmentsRoot;
+    }
     let probe = absPath;
     while (probe !== attachmentsRoot && probe !== path.dirname(probe)) {
       try {
@@ -363,19 +401,6 @@ export function resolveStoredAttachmentPath(relativePath: string): string | null
   }
 
   return absPath;
-}
-
-/**
- * Converts a stored attachment path into the `file://` URL form accepted by
- * llama-server when `--media-path` is anchored to `.llamaforge/attachments/`.
- *
- * @param relativePath - Persisted attachment path relative to `.llamaforge`.
- * @returns A `file://` URL relative to `.llamaforge/attachments/`, or `null` when unsafe.
- */
-function toLocalMediaUrl(relativePath: string): string | null {
-  const absPath = resolveStoredAttachmentPath(relativePath);
-  if (!absPath) return null;
-  return toMediaPathUrlFromAbsolute(absPath);
 }
 
 /**
@@ -416,7 +441,13 @@ export interface ProcessedAttachment extends Attachment {
  * @returns Normalized extraction text together with truncation metadata.
  */
 function clampExtractedText(text: string): ResolvedAttachmentText {
-  const normalized = text.replace(/\r\n/g, "\n").replace(/\0/g, "");
+  let normalized = text;
+  if (normalized.includes("\r")) {
+    normalized = normalized.replace(/\r\n/g, "\n");
+  }
+  if (normalized.includes("\0")) {
+    normalized = normalized.replace(/\0/g, "");
+  }
   const originalLength = normalized.length;
   if (originalLength <= MAX_EXTRACTED_TEXT_CHARS_PER_ATTACHMENT) {
     return {
@@ -570,13 +601,31 @@ export function mergeExtractedAttachmentText(
 }
 
 /**
+ * Input payload accepted by {@link processUpload}: a raw `ArrayBuffer`, a `Blob`/`File`
+ * (streamed directly to disk without materializing large media files in RAM), or a
+ * test double exposing `arrayBuffer()`.
+ */
+export type UploadInputData =
+  | ArrayBuffer
+  | Blob
+  | {
+      arrayBuffer: () => Promise<ArrayBuffer>;
+      size?: number | undefined;
+      slice?: ((start?: number, end?: number) => Blob) | undefined;
+    };
+
+/**
  * Saves an uploaded file to the local attachments directory and extracts its content.
+ *
+ * When given a `Blob` or `File`, only the leading 4 KiB are inspected for magic-byte
+ * MIME detection and the file is streamed directly to disk via `Bun.write` without
+ * materializing large images, audio clips, or videos into an `ArrayBuffer`.
  *
  * @param chatId - The ID of the parent chat.
  * @param messageId - The ID of the message this attachment belongs to.
  * @param fileName - Original filename.
- * @param mimeType - Document MIME type.
- * @param buffer - File contents.
+ * @param suppliedMimeType - Client-supplied MIME type.
+ * @param data - File contents (`ArrayBuffer` or `Blob`/`File`).
  * @returns A promise resolving to the {@link ProcessedAttachment}.
  * @throws {Error} If the file cannot be persisted or the attachment metadata cannot be stored.
  */
@@ -585,13 +634,34 @@ export async function processUpload(
   messageId: string,
   fileName: string,
   suppliedMimeType: string,
-  buffer: ArrayBuffer,
+  data: UploadInputData,
 ): Promise<ProcessedAttachment> {
   if (!SAFE_STORAGE_SEGMENT.test(chatId) || !SAFE_STORAGE_SEGMENT.test(messageId)) {
     throw new Error("Invalid chatId or messageId for attachment upload.");
   }
-  const bytes = new Uint8Array(buffer);
-  const mimeType = detectMimeFromMagic(bytes, suppliedMimeType);
+
+  let arrayBufferRef: ArrayBuffer | null = null;
+  let magicBytes: Uint8Array;
+  let byteLength: number;
+  if (data instanceof ArrayBuffer) {
+    arrayBufferRef = data;
+    byteLength = data.byteLength;
+    magicBytes = new Uint8Array(data, 0, Math.min(byteLength, MAX_FTYP_SCAN_BYTES));
+  } else if (data instanceof Blob) {
+    byteLength = data.size;
+    const prefixBlob =
+      byteLength > MAX_FTYP_SCAN_BYTES && typeof data.slice === "function"
+        ? data.slice(0, MAX_FTYP_SCAN_BYTES)
+        : data;
+    magicBytes = new Uint8Array(await prefixBlob.arrayBuffer());
+  } else {
+    const buffer = await data.arrayBuffer();
+    arrayBufferRef = buffer;
+    byteLength = buffer.byteLength;
+    magicBytes = new Uint8Array(buffer, 0, Math.min(byteLength, MAX_FTYP_SCAN_BYTES));
+  }
+
+  const mimeType = detectMimeFromMagic(magicBytes, suppliedMimeType);
   const appData = resolveAppDataPath("attachments", chatId, messageId);
   await fs.mkdir(appData, { recursive: true });
 
@@ -600,7 +670,7 @@ export async function processUpload(
   const safeName = Bun.randomUUIDv7() + ext;
   const filePath = path.join(appData, safeName);
 
-  await Bun.write(filePath, buffer);
+  await Bun.write(filePath, arrayBufferRef ?? (data as Blob));
 
   const relPath = path.relative(getAppDataDir(), filePath).split(path.sep).join("/");
 
@@ -616,17 +686,21 @@ export async function processUpload(
   // Convert/extract based on mime type
   if (mimeType === "application/pdf") {
     // M8 fix: skip extraction for very large PDFs to prevent OOM
-    if (buffer.byteLength > MAX_PDF_EXTRACTION_BYTES) {
+    if (byteLength > MAX_PDF_EXTRACTION_BYTES) {
       logWarn(
-        `[multimodal] PDF exceeds ${MAX_PDF_EXTRACTION_BYTES / (1024 * 1024)}MB limit for text extraction, skipping: ${fileName} (${(buffer.byteLength / (1024 * 1024)).toFixed(1)}MB)`,
+        `[multimodal] PDF exceeds ${MAX_PDF_EXTRACTION_BYTES / (1024 * 1024)}MB limit for text extraction, skipping: ${fileName} (${(byteLength / (1024 * 1024)).toFixed(1)}MB)`,
       );
       assignExtractedText(
         attachment,
-        `[PDF text extraction skipped: file size (${(buffer.byteLength / (1024 * 1024)).toFixed(1)}MB) exceeds the ${MAX_PDF_EXTRACTION_BYTES / (1024 * 1024)}MB extraction limit]`,
+        `[PDF text extraction skipped: file size (${(byteLength / (1024 * 1024)).toFixed(1)}MB) exceeds the ${MAX_PDF_EXTRACTION_BYTES / (1024 * 1024)}MB extraction limit]`,
       );
     } else {
       try {
-        assignExtractedText(attachment, await extractPdfText(new Uint8Array(buffer)));
+        const pdfBytes =
+          arrayBufferRef !== null
+            ? new Uint8Array(arrayBufferRef)
+            : new Uint8Array(await (data as Blob).arrayBuffer());
+        assignExtractedText(attachment, await extractPdfText(pdfBytes));
       } catch (e) {
         logWarn("PDF extraction failed", e);
         assignExtractedText(
@@ -640,8 +714,21 @@ export async function processUpload(
     !mimeType.startsWith("audio/") &&
     !mimeType.startsWith("video/")
   ) {
-    const truncatedAtRead = bytes.byteLength > MAX_TEXT_READ_BYTES;
-    const textSlice = truncatedAtRead ? bytes.subarray(0, MAX_TEXT_READ_BYTES) : bytes;
+    const truncatedAtRead = byteLength > MAX_TEXT_READ_BYTES;
+    let textSlice: Uint8Array;
+    if (arrayBufferRef !== null) {
+      const fullBytes = new Uint8Array(arrayBufferRef);
+      textSlice = truncatedAtRead ? fullBytes.subarray(0, MAX_TEXT_READ_BYTES) : fullBytes;
+    } else {
+      const blob = data as Blob;
+      const sliced =
+        truncatedAtRead && typeof blob.slice === "function"
+          ? blob.slice(0, MAX_TEXT_READ_BYTES)
+          : blob;
+      const bytes = new Uint8Array(await sliced.arrayBuffer());
+      textSlice =
+        bytes.byteLength > MAX_TEXT_READ_BYTES ? bytes.subarray(0, MAX_TEXT_READ_BYTES) : bytes;
+    }
     const decoded = decodeUtf8Text(textSlice, truncatedAtRead);
     if (decoded !== null) {
       assignExtractedText(attachment, decoded);
@@ -662,19 +749,20 @@ export async function processUpload(
 
   // Save to DB, rolling back the written file if persistence fails.
   try {
-    const stmt = getDb().prepare(
-      "INSERT INTO attachments (id, message_id, mime_type, file_path, file_name, vir_budget, created_at, text_truncated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    );
-    stmt.run(
-      attachment.id,
-      attachment.messageId,
-      attachment.mimeType,
-      attachment.filePath,
-      attachment.fileName,
-      attachment.virBudget || null,
-      attachment.createdAt,
-      attachment.textTruncated ? 1 : 0,
-    );
+    getDb()
+      .query(
+        "INSERT INTO attachments (id, message_id, mime_type, file_path, file_name, vir_budget, created_at, text_truncated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        attachment.id,
+        attachment.messageId,
+        attachment.mimeType,
+        attachment.filePath,
+        attachment.fileName,
+        attachment.virBudget || null,
+        attachment.createdAt,
+        attachment.textTruncated ? 1 : 0,
+      );
   } catch (dbErr) {
     await Bun.file(filePath)
       .delete()
@@ -688,6 +776,13 @@ export async function processUpload(
       originalLength: attachment.extractedTextOriginalLength ?? attachment.extractedText.length,
       truncated: Boolean(attachment.extractedTextWasTruncated),
     });
+  } else if (
+    !attachment.mimeType.startsWith("image/") &&
+    !attachment.mimeType.startsWith("audio/") &&
+    !attachment.mimeType.startsWith("video/") &&
+    attachment.mimeType !== "application/pdf"
+  ) {
+    rememberAttachmentText(path.resolve(filePath), null);
   }
 
   return attachment;
@@ -789,7 +884,7 @@ function persistVideoSoundtrackAttachment(video: Attachment, audioAbs: string): 
     return attachment;
   }
 
-  db.prepare(
+  db.query(
     "INSERT INTO attachments (id, message_id, mime_type, file_path, file_name, vir_budget, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
   ).run(
     attachment.id,
@@ -815,32 +910,66 @@ function persistVideoSoundtrackAttachment(video: Attachment, audioAbs: string): 
  * @param includeVideoAudio - Whether the loaded model should receive the wav.
  * @returns No return value.
  */
+/** Maximum concurrent ffmpeg soundtrack extractions when a transcript contains multiple videos. */
+const VIDEO_AUDIO_EXTRACT_CONCURRENCY = 2;
+
 export async function attachPendingVideoSoundtracks(
   messages: readonly ChatMessage[],
   includeVideoAudio: boolean,
 ): Promise<void> {
   if (!includeVideoAudio) return;
+
+  const jobs: Array<{
+    attachments: Attachment[];
+    video: Attachment;
+    absolutePath: string;
+    audioAbsolute: string | null;
+  }> = [];
+
   for (const message of messages) {
     const attachments = message.attachments;
     if (!attachments) continue;
-    const toAppend: Attachment[] = [];
-    for (const video of [...attachments]) {
+    const seenExpectedRel = new Set<string>();
+    for (const video of attachments) {
       if (!video.mimeType.startsWith("video/")) continue;
-      if (findExistingSoundtrack(attachments, video) || findExistingSoundtrack(toAppend, video)) {
-        continue;
+      if (findExistingSoundtrack(attachments, video)) continue;
+      const expectedRel = expectedSoundtrackRelativePath(video.filePath);
+      if (expectedRel) {
+        if (seenExpectedRel.has(expectedRel)) continue;
+        seenExpectedRel.add(expectedRel);
       }
       const absolutePath = resolveStoredAttachmentPath(video.filePath);
       if (!absolutePath) continue;
-      try {
-        const audioAbsolute = await resolveVideoAudioSidecarImpl(absolutePath);
-        if (!audioAbsolute) continue;
-        toAppend.push(persistVideoSoundtrackAttachment(video, audioAbsolute));
-      } catch (err: unknown) {
-        logWarn(`Failed resolving extracted audio for video: ${video.filePath}`, err);
-      }
+      jobs.push({ attachments, video, absolutePath, audioAbsolute: null });
     }
-    if (toAppend.length > 0) {
-      attachments.push(...toAppend);
+  }
+
+  if (jobs.length === 0) return;
+
+  let nextIdx = 0;
+  const workerCount = Math.min(VIDEO_AUDIO_EXTRACT_CONCURRENCY, jobs.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= jobs.length) break;
+        const job = jobs[idx];
+        if (!job) continue;
+        try {
+          job.audioAbsolute = await resolveVideoAudioSidecarImpl(job.absolutePath);
+        } catch (err: unknown) {
+          logWarn(`Failed resolving extracted audio for video: ${job.video.filePath}`, err);
+        }
+      }
+    }),
+  );
+
+  for (const job of jobs) {
+    if (!job.audioAbsolute) continue;
+    try {
+      job.attachments.push(persistVideoSoundtrackAttachment(job.video, job.audioAbsolute));
+    } catch (err: unknown) {
+      logWarn(`Failed persisting extracted audio for video: ${job.video.filePath}`, err);
     }
   }
 }
@@ -891,7 +1020,7 @@ export async function buildAttachmentMediaParts(
   const absPath = resolveStoredAttachmentPath(attachment.filePath);
   if (!absPath || !(await Bun.file(absPath).exists())) return [];
 
-  const url = toLocalMediaUrl(attachment.filePath);
+  const url = toMediaPathUrlFromAbsolute(absPath);
   if (!url) return [];
 
   if (isAudio) return [{ type: "input_audio", input_audio: { url } }];
@@ -958,6 +1087,8 @@ export async function buildContentParts(
     return includeVideoAudio;
   }
 
+  const hasAnyEmbeddedMarkers =
+    text.includes("<attached_file ") || text.includes("--- Attached file: ");
   const remainingEmbeddedMarkers = new Map<string, number>();
 
   /**
@@ -968,6 +1099,7 @@ export async function buildContentParts(
    * @returns `true` when an unconsumed embedded marker exists in `text` for this attachment.
    */
   const alreadyEmbeddedAttachmentText = (attachment: Attachment): boolean => {
+    if (!hasAnyEmbeddedMarkers) return false;
     const markers = [
       `<attached_file name="${escapeXmlAttribute(attachment.fileName)}"`,
       `--- Attached file: ${attachment.fileName} ---`,
@@ -1014,9 +1146,9 @@ export async function buildContentParts(
     if (attachment.mimeType === "application/pdf") {
       const absPath = resolveStoredAttachmentPath(attachment.filePath);
       if (!absPath) return undefined;
-      // S8 fix: check in-memory cache before re-parsing
-      const cached = _attachmentTextCache.get(absPath);
-      if (cached !== undefined) return cached;
+      // S8 fix: check in-memory LRU cache before re-parsing
+      const cached = getCachedAttachmentText(absPath);
+      if (cached !== undefined) return cached ?? undefined;
       // M8 fix: check file size before extraction to prevent OOM
       try {
         const fileSize = Bun.file(absPath).size;
@@ -1041,104 +1173,105 @@ export async function buildContentParts(
       }
     }
 
-    if (
-      !attachment.mimeType.startsWith("image/") &&
-      !attachment.mimeType.startsWith("audio/") &&
-      !attachment.mimeType.startsWith("video/")
-    ) {
-      const absPath = resolveStoredAttachmentPath(attachment.filePath);
-      if (!absPath) return undefined;
-      const cached = _attachmentTextCache.get(absPath);
-      if (cached !== undefined) return cached;
-      try {
-        const { bytes, truncatedAtRead } = await readStoredFileBytes(absPath, MAX_TEXT_READ_BYTES);
-        const decoded = decodeUtf8Text(bytes, truncatedAtRead);
-        if (decoded === null) return undefined;
-        const clamped = clampExtractedText(decoded);
-        const extracted = truncatedAtRead ? { ...clamped, truncated: true } : clamped;
-        return rememberAttachmentText(absPath, extracted);
-      } catch (e) {
-        logWarn(`Failed reading attachment file: ${attachment.filePath}`, e);
+    const absPath = resolveStoredAttachmentPath(attachment.filePath);
+    if (!absPath) return undefined;
+    const cached = getCachedAttachmentText(absPath);
+    if (cached !== undefined) return cached ?? undefined;
+    try {
+      const { bytes, truncatedAtRead } = await readStoredFileBytes(absPath, MAX_TEXT_READ_BYTES);
+      const decoded = decodeUtf8Text(bytes, truncatedAtRead);
+      if (decoded === null) {
+        rememberAttachmentText(absPath, null);
+        return undefined;
       }
+      const clamped = clampExtractedText(decoded);
+      const extracted = truncatedAtRead ? { ...clamped, truncated: true } : clamped;
+      rememberAttachmentText(absPath, extracted);
+      return extracted;
+    } catch (e) {
+      logWarn(`Failed reading attachment file: ${attachment.filePath}`, e);
     }
     return undefined;
   }
 
   // Append extracted text attachments to prompt text, but avoid doubling text already embedded in the stored message.
   for (const a of attachments) {
-    const extracted = await resolveAttachmentText(a);
-    if (extracted && !alreadyEmbeddedAttachmentText(a)) {
-      extractedTextAttachments.push({
-        ...a,
-        extractedText: extracted.text,
-        extractedTextOriginalLength: extracted.originalLength,
-        extractedTextWasTruncated: extracted.truncated,
-      });
+    const isImage = a.mimeType.startsWith("image/");
+    const isAudio = a.mimeType.startsWith("audio/");
+    const isVideo = a.mimeType.startsWith("video/");
+
+    if (!isImage && !isAudio && !isVideo) {
+      if (hasAnyEmbeddedMarkers && alreadyEmbeddedAttachmentText(a)) {
+        continue;
+      }
+      const extracted = await resolveAttachmentText(a);
+      if (extracted) {
+        extractedTextAttachments.push({
+          ...a,
+          extractedText: extracted.text,
+          extractedTextOriginalLength: extracted.originalLength,
+          extractedTextWasTruncated: extracted.truncated,
+        });
+      }
       continue;
     }
 
-    if (
-      a.mimeType.startsWith("image/") ||
-      a.mimeType.startsWith("audio/") ||
-      a.mimeType.startsWith("video/")
-    ) {
-      try {
-        const absPath = resolveStoredAttachmentPath(a.filePath);
-        if (!absPath) {
-          logWarn(`Invalid attachment path: ${a.filePath}`);
-          continue;
-        }
-        if (!(await Bun.file(absPath).exists())) {
-          logWarn(`Attachment file missing: ${absPath}`);
-          continue;
-        }
+    try {
+      if (isImage && metadata && !metadata.hasVisionEncoder) continue;
+      if (isAudio && metadata && !metadata.hasAudioEncoder) continue;
+      if (isVideo && metadata && !metadata.hasVisionEncoder) continue;
+      if (isAudio && isExtractedVideoAudioAttachment(a) && !(await shouldIncludeVideoAudio())) {
+        continue;
+      }
 
-        if (a.mimeType.startsWith("image/") && metadata && !metadata.hasVisionEncoder) continue;
-        if (a.mimeType.startsWith("audio/") && metadata && !metadata.hasAudioEncoder) continue;
-        if (a.mimeType.startsWith("video/") && metadata && !metadata.hasVisionEncoder) continue;
-        if (isExtractedVideoAudioAttachment(a) && !(await shouldIncludeVideoAudio())) continue;
+      const absPath = resolveStoredAttachmentPath(a.filePath);
+      if (!absPath) {
+        logWarn(`Invalid attachment path: ${a.filePath}`);
+        continue;
+      }
+      if (!(await Bun.file(absPath).exists())) {
+        logWarn(`Attachment file missing: ${absPath}`);
+        continue;
+      }
 
-        const url = toLocalMediaUrl(a.filePath);
-        if (!url) {
-          logWarn(`Invalid attachment media URL path: ${a.filePath}`);
-          continue;
-        }
-        const isAudio = a.mimeType.startsWith("audio/");
-        const isVideo = a.mimeType.startsWith("video/");
-        if (isAudio && isExtractedVideoAudioAttachment(a)) {
-          if (emittedSoundtrackPaths.has(a.filePath)) continue;
-          logInfo(`Pushing extracted video audio URL path: ${url}`);
-          pushExtractedAudio({ type: "input_audio", input_audio: { url } }, a.filePath);
-          continue;
-        }
-        const mediaPart: ChatContentPart = isAudio
-          ? { type: "input_audio", input_audio: { url } }
-          : isVideo
-            ? { type: "input_video", input_video: { url } }
-            : { type: "image_url", image_url: { url } };
-        if (mediaPart.type === "input_video" && (await shouldIncludeVideoAudio())) {
-          const existing = findExistingSoundtrack(attachments, a);
-          if (existing && !emittedSoundtrackPaths.has(existing.filePath)) {
-            const existingAbs = resolveStoredAttachmentPath(existing.filePath);
-            const audioUrl = existingAbs ? toLocalMediaUrl(existing.filePath) : null;
-            if (!existingAbs || !audioUrl) {
-              logWarn(`Invalid extracted video audio path: ${existing.filePath}`);
-            } else if (!(await Bun.file(existingAbs).exists())) {
-              logWarn(`Extracted video audio file missing: ${existingAbs}`);
-            } else {
-              logInfo(`Pushing extracted video audio URL path: ${audioUrl}`);
-              pushExtractedAudio(
-                { type: "input_audio", input_audio: { url: audioUrl } },
-                existing.filePath,
-              );
-            }
+      const url = toMediaPathUrlFromAbsolute(absPath);
+      if (!url) {
+        logWarn(`Invalid attachment media URL path: ${a.filePath}`);
+        continue;
+      }
+      if (isAudio && isExtractedVideoAudioAttachment(a)) {
+        if (emittedSoundtrackPaths.has(a.filePath)) continue;
+        logInfo(`Pushing extracted video audio URL path: ${url}`);
+        pushExtractedAudio({ type: "input_audio", input_audio: { url } }, a.filePath);
+        continue;
+      }
+      const mediaPart: ChatContentPart = isAudio
+        ? { type: "input_audio", input_audio: { url } }
+        : isVideo
+          ? { type: "input_video", input_video: { url } }
+          : { type: "image_url", image_url: { url } };
+      if (mediaPart.type === "input_video" && (await shouldIncludeVideoAudio())) {
+        const existing = findExistingSoundtrack(attachments, a);
+        if (existing && !emittedSoundtrackPaths.has(existing.filePath)) {
+          const existingAbs = resolveStoredAttachmentPath(existing.filePath);
+          const audioUrl = existingAbs ? toMediaPathUrlFromAbsolute(existingAbs) : null;
+          if (!existingAbs || !audioUrl) {
+            logWarn(`Invalid extracted video audio path: ${existing.filePath}`);
+          } else if (!(await Bun.file(existingAbs).exists())) {
+            logWarn(`Extracted video audio file missing: ${existingAbs}`);
+          } else {
+            logInfo(`Pushing extracted video audio URL path: ${audioUrl}`);
+            pushExtractedAudio(
+              { type: "input_audio", input_audio: { url: audioUrl } },
+              existing.filePath,
+            );
           }
         }
-        logInfo(`Pushing media URL path: ${url}`);
-        parts.push(mediaPart);
-      } catch (e) {
-        logWarn(`Failed resolving attachment file: ${a.filePath}`, e);
       }
+      logInfo(`Pushing media URL path: ${url}`);
+      parts.push(mediaPart);
+    } catch (e) {
+      logWarn(`Failed resolving attachment file: ${a.filePath}`, e);
     }
   }
 

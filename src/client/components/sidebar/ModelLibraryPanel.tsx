@@ -3,8 +3,8 @@
  * Provides the model library panel for browsing and loading GGUF models.
  */
 
-import { modelOptionLabel, presetMenuLabels } from "../../../shared/presetNames";
-import { loadPresetsForModel, pickLoadPresetForModel } from "../../../shared/presetScope";
+import { modelOptionLabels, presetMenuLabels } from "../../../shared/presetNames";
+import { indexLoadPresetsByModel, pickLoadPresetForModel } from "../../../shared/presetScope";
 import { metadataHasToolCalling } from "../../../shared/templateCapabilities";
 import type { LoadPreset } from "../../../shared/types";
 import { clsx } from "clsx";
@@ -20,7 +20,7 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { useLoadPresets, useSettings } from "../../queries";
 import { useAppStore } from "../../store";
 import { useUiStore } from "../../uiStore";
@@ -33,7 +33,7 @@ import { MultimodalGuardModal } from "./MultimodalGuardModal";
  *
  * @returns The rendered React element.
  */
-export function ModelLibraryPanel() {
+export const ModelLibraryPanel = memo(function ModelLibraryPanel() {
   const models = useAppStore((s) => s.models);
   const unloadModel = useAppStore((s) => s.unloadModel);
   const loadedModel = useAppStore((s) => s.loadedModel);
@@ -43,7 +43,7 @@ export function ModelLibraryPanel() {
   const rescanModels = useAppStore((s) => s.rescanModels);
   const setRightPanelView = useUiStore((s) => s.setRightPanelView);
   const { data: loadPresets, isPending: loadPresetsPending } = useLoadPresets();
-  const { data: settings } = useSettings();
+  const { data: modelsPath } = useSettings((s) => s.modelsPath);
   const [search, setSearch] = useState("");
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const { guardModal, isCreatingChat, requestModelLoad, handleStartNewChat, dismissGuardModal } =
@@ -55,17 +55,31 @@ export function ModelLibraryPanel() {
     () => models.filter((model) => !model.metadata?.isDraftModel && !model.metadata?.isLoraAdapter),
     [models],
   );
-  const modelCards = useMemo(
-    () =>
-      catalog.map((model) => {
-        const label = modelOptionLabel(model, catalog);
-        const modelPresets = loadPresetsForModel(loadPresets ?? [], model.primaryPath);
-        const presetLabels = presetMenuLabels(modelPresets);
-        const searchable = `${label} ${model.modelName} ${model.primaryPath}`.toLowerCase();
-        return { model, label, modelPresets, presetLabels, searchable };
-      }),
-    [catalog, loadPresets],
-  );
+  const modelCards = useMemo(() => {
+    const labelsByPath = modelOptionLabels(catalog);
+    const presetIndex = indexLoadPresetsByModel(loadPresets ?? []);
+    const globalPresetLabels = presetMenuLabels(presetIndex.globalPresets);
+    return catalog.map((model) => {
+      const label = labelsByPath.get(model.primaryPath) ?? model.modelName;
+      const modelPresets = presetIndex.forModel(model.primaryPath);
+      const presetLabels =
+        modelPresets === presetIndex.globalPresets
+          ? globalPresetLabels
+          : presetMenuLabels(modelPresets);
+      const searchable = `${label} ${model.modelName} ${model.primaryPath}`.toLowerCase();
+      const hasToolCalling = metadataHasToolCalling(model.metadata);
+      const hasMtp = `${label} ${model.modelName}`.toLowerCase().includes("mtp");
+      return {
+        model,
+        label,
+        modelPresets,
+        presetLabels,
+        searchable,
+        hasToolCalling,
+        hasMtp,
+      };
+    });
+  }, [catalog, loadPresets]);
   const filteredModels = useMemo(() => {
     const query = search.toLowerCase();
     if (!query) return modelCards;
@@ -163,148 +177,150 @@ export function ModelLibraryPanel() {
             <p className="text-sm">No models found in the registry.</p>
           </div>
         ) : (
-          filteredModels.map(({ model, label, modelPresets, presetLabels }) => {
-            const isLoaded = loadedModel?.primaryPath === model.primaryPath;
-            const isSelected = selectedPath === model.primaryPath;
+          filteredModels.map(
+            ({ model, label, modelPresets, presetLabels, hasToolCalling, hasMtp }) => {
+              const isLoaded = loadedModel?.primaryPath === model.primaryPath;
+              const isSelected = selectedPath === model.primaryPath;
 
-            return (
-              <div key={model.primaryPath} className="space-y-2">
-                <button
-                  type="button"
-                  className={clsx(
-                    "w-full min-w-0 text-left group relative border rounded-2xl p-4 transition-all hover:shadow-md cursor-pointer",
-                    isLoaded
-                      ? "border-[var(--color-accent)] bg-[var(--color-accent)]/5 shadow-inner"
-                      : "border-[var(--color-border)] bg-[var(--color-bg)] hover:border-[var(--color-text-muted)]",
-                    isSelected && !isLoaded && "ring-2 ring-[var(--color-accent)]/30",
-                  )}
-                  onClick={() => setSelectedPath(isSelected ? null : model.primaryPath)}>
-                  <div className="flex items-start justify-between mb-2">
-                    <div className="flex items-center gap-2">
-                      <div
-                        className={clsx(
-                          "p-2 rounded-lg transition-colors",
-                          isLoaded
-                            ? "bg-[var(--color-accent)] text-white"
-                            : "bg-[var(--color-surface-elevated)] text-[var(--color-text-muted)] group-hover:text-[var(--color-text-primary)]",
-                        )}>
-                        <Cpu size={20} />
-                      </div>
-                      <div>
-                        <h3 className="font-semibold text-[var(--color-text-primary)] leading-tight break-words max-w-full">
-                          {label}
-                        </h3>
-                        <div className="flex items-center gap-2 mt-1 flex-wrap min-w-0">
-                          <div className="flex items-center gap-1.5 text-[10px] text-[var(--color-text-muted)] font-mono min-w-0 truncate">
-                            <span className="bg-[var(--color-surface-elevated)] px-1.5 py-0.5 rounded border border-[var(--color-border)] max-w-full truncate">
-                              {model.metadata?.architecture || "Unknown Arch"}
-                            </span>
-                            <span className="max-w-full truncate">
-                              {model.metadata?.fileSizeBytes
-                                ? `${(model.metadata.fileSizeBytes / 1024 / 1024 / 1024).toFixed(2)} GB`
-                                : "Unknown Size"}
-                            </span>
-                          </div>
-                          {model.metadata?.hasVisionEncoder && (
-                            <span className="bg-blue-500/10 text-blue-500 text-[9px] font-bold px-1.5 py-0.5 rounded border border-blue-500/20 uppercase tracking-wider max-w-full break-words">
-                              Vision
-                            </span>
-                          )}
-                          {model.metadata?.hasAudioEncoder && (
-                            <span className="bg-purple-500/10 text-purple-500 text-[9px] font-bold px-1.5 py-0.5 rounded border border-purple-500/20 uppercase tracking-wider max-w-full break-words">
-                              Audio
-                            </span>
-                          )}
-                          {metadataHasToolCalling(model.metadata) && (
-                            <span className="bg-amber-500/10 text-amber-500 text-[9px] font-bold px-1.5 py-0.5 rounded border border-amber-500/20 uppercase tracking-wider max-w-full break-words">
-                              Tools
-                            </span>
-                          )}
-                          {`${label} ${model.modelName}`.toLowerCase().includes("mtp") && (
-                            <span className="bg-green-500/10 text-green-500 text-[9px] font-bold px-1.5 py-0.5 rounded border border-green-500/20 uppercase tracking-wider max-w-full break-words">
-                              MTP
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                    {isLoaded && (
-                      <div className="bg-[var(--color-success)] text-white p-1 rounded-full animate-in fade-in zoom-in duration-300">
-                        <Check size={12} />
-                      </div>
+              return (
+                <div key={model.primaryPath} className="space-y-2">
+                  <button
+                    type="button"
+                    className={clsx(
+                      "w-full min-w-0 text-left group relative border rounded-2xl p-4 transition-all hover:shadow-md cursor-pointer",
+                      isLoaded
+                        ? "border-[var(--color-accent)] bg-[var(--color-accent)]/5 shadow-inner"
+                        : "border-[var(--color-border)] bg-[var(--color-bg)] hover:border-[var(--color-text-muted)]",
+                      isSelected && !isLoaded && "ring-2 ring-[var(--color-accent)]/30",
                     )}
-                  </div>
-
-                  <div
-                    className="text-[10px] text-[var(--color-text-muted)] font-mono break-all whitespace-pre-wrap"
-                    title={model.primaryPath}>
-                    {model.primaryPath}
-                  </div>
-                </button>
-
-                {isSelected && (
-                  <div className="bg-[var(--color-surface-elevated)] border border-[var(--color-border)] rounded-2xl p-4 shadow-sm animate-in slide-in-from-top-2 duration-200 space-y-4">
-                    <div className="grid grid-cols-2 gap-x-4 gap-y-2">
-                      <div className="flex items-center gap-2 text-[10px] font-bold text-[var(--color-text-muted)] uppercase tracking-wider">
-                        <Activity size={12} /> Context Limit
-                      </div>
-                      <div className="text-xs font-mono text-right">
-                        {model.metadata?.contextLength?.toLocaleString() || "Unknown"} tokens
-                      </div>
-
-                      <div className="flex items-center gap-2 text-[10px] font-bold text-[var(--color-text-muted)] uppercase tracking-wider">
-                        <Layers size={12} /> Attention Heads
-                      </div>
-                      <div className="text-xs font-mono text-right">
-                        {model.metadata?.attentionHeadCount || "Unknown"}
-                      </div>
-                    </div>
-
-                    <div className="space-y-2 pt-2 border-t border-[var(--color-border)]">
-                      <div className="flex items-center justify-between">
-                        <div className="text-[10px] font-bold text-[var(--color-text-muted)] uppercase tracking-wider">
-                          Load with Preset
+                    onClick={() => setSelectedPath(isSelected ? null : model.primaryPath)}>
+                    <div className="flex items-start justify-between mb-2">
+                      <div className="flex items-center gap-2">
+                        <div
+                          className={clsx(
+                            "p-2 rounded-lg transition-colors",
+                            isLoaded
+                              ? "bg-[var(--color-accent)] text-white"
+                              : "bg-[var(--color-surface-elevated)] text-[var(--color-text-muted)] group-hover:text-[var(--color-text-primary)]",
+                          )}>
+                          <Cpu size={20} />
                         </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setRightPanelView(
-                              "loadPreset",
-                              pickLoadPresetForModel(loadPresets ?? [], model.primaryPath)?.id,
-                            )
-                          }
-                          className="text-[10px] text-[var(--color-accent)] hover:underline font-bold">
-                          MANAGE PRESETS
-                        </button>
+                        <div>
+                          <h3 className="font-semibold text-[var(--color-text-primary)] leading-tight break-words max-w-full">
+                            {label}
+                          </h3>
+                          <div className="flex items-center gap-2 mt-1 flex-wrap min-w-0">
+                            <div className="flex items-center gap-1.5 text-[10px] text-[var(--color-text-muted)] font-mono min-w-0 truncate">
+                              <span className="bg-[var(--color-surface-elevated)] px-1.5 py-0.5 rounded border border-[var(--color-border)] max-w-full truncate">
+                                {model.metadata?.architecture || "Unknown Arch"}
+                              </span>
+                              <span className="max-w-full truncate">
+                                {model.metadata?.fileSizeBytes
+                                  ? `${(model.metadata.fileSizeBytes / 1024 / 1024 / 1024).toFixed(2)} GB`
+                                  : "Unknown Size"}
+                              </span>
+                            </div>
+                            {model.metadata?.hasVisionEncoder && (
+                              <span className="bg-blue-500/10 text-blue-500 text-[9px] font-bold px-1.5 py-0.5 rounded border border-blue-500/20 uppercase tracking-wider max-w-full break-words">
+                                Vision
+                              </span>
+                            )}
+                            {model.metadata?.hasAudioEncoder && (
+                              <span className="bg-purple-500/10 text-purple-500 text-[9px] font-bold px-1.5 py-0.5 rounded border border-purple-500/20 uppercase tracking-wider max-w-full break-words">
+                                Audio
+                              </span>
+                            )}
+                            {hasToolCalling && (
+                              <span className="bg-amber-500/10 text-amber-500 text-[9px] font-bold px-1.5 py-0.5 rounded border border-amber-500/20 uppercase tracking-wider max-w-full break-words">
+                                Tools
+                              </span>
+                            )}
+                            {hasMtp && (
+                              <span className="bg-green-500/10 text-green-500 text-[9px] font-bold px-1.5 py-0.5 rounded border border-green-500/20 uppercase tracking-wider max-w-full break-words">
+                                MTP
+                              </span>
+                            )}
+                          </div>
+                        </div>
                       </div>
-                      {loadPresetsPending ? (
-                        <p className="text-xs text-[var(--color-text-muted)]">Loading presets…</p>
-                      ) : (
-                        <div className="flex flex-wrap gap-2">
-                          {modelPresets.map((p) => (
-                            <button
-                              key={p.id}
-                              type="button"
-                              disabled={requestInFlight || serverStatus !== "idle" || isLoaded}
-                              onClick={() => handleLoad(p)}
-                              className="bg-[var(--color-bg)] border border-[var(--color-border)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] text-xs px-3 py-1.5 rounded-lg transition-all flex items-center gap-1.5 disabled:opacity-50">
-                              <Settings size={12} />
-                              {presetLabels.get(p.id) ?? p.name}
-                            </button>
-                          ))}
+                      {isLoaded && (
+                        <div className="bg-[var(--color-success)] text-white p-1 rounded-full animate-in fade-in zoom-in duration-300">
+                          <Check size={12} />
                         </div>
                       )}
                     </div>
-                  </div>
-                )}
-              </div>
-            );
-          })
+
+                    <div
+                      className="text-[10px] text-[var(--color-text-muted)] font-mono break-all whitespace-pre-wrap"
+                      title={model.primaryPath}>
+                      {model.primaryPath}
+                    </div>
+                  </button>
+
+                  {isSelected && (
+                    <div className="bg-[var(--color-surface-elevated)] border border-[var(--color-border)] rounded-2xl p-4 shadow-sm animate-in slide-in-from-top-2 duration-200 space-y-4">
+                      <div className="grid grid-cols-2 gap-x-4 gap-y-2">
+                        <div className="flex items-center gap-2 text-[10px] font-bold text-[var(--color-text-muted)] uppercase tracking-wider">
+                          <Activity size={12} /> Context Limit
+                        </div>
+                        <div className="text-xs font-mono text-right">
+                          {model.metadata?.contextLength?.toLocaleString() || "Unknown"} tokens
+                        </div>
+
+                        <div className="flex items-center gap-2 text-[10px] font-bold text-[var(--color-text-muted)] uppercase tracking-wider">
+                          <Layers size={12} /> Attention Heads
+                        </div>
+                        <div className="text-xs font-mono text-right">
+                          {model.metadata?.attentionHeadCount || "Unknown"}
+                        </div>
+                      </div>
+
+                      <div className="space-y-2 pt-2 border-t border-[var(--color-border)]">
+                        <div className="flex items-center justify-between">
+                          <div className="text-[10px] font-bold text-[var(--color-text-muted)] uppercase tracking-wider">
+                            Load with Preset
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRightPanelView(
+                                "loadPreset",
+                                pickLoadPresetForModel(modelPresets, model.primaryPath)?.id,
+                              )
+                            }
+                            className="text-[10px] text-[var(--color-accent)] hover:underline font-bold">
+                            MANAGE PRESETS
+                          </button>
+                        </div>
+                        {loadPresetsPending ? (
+                          <p className="text-xs text-[var(--color-text-muted)]">Loading presets…</p>
+                        ) : (
+                          <div className="flex flex-wrap gap-2">
+                            {modelPresets.map((p) => (
+                              <button
+                                key={p.id}
+                                type="button"
+                                disabled={requestInFlight || serverStatus !== "idle" || isLoaded}
+                                onClick={() => handleLoad(p)}
+                                className="bg-[var(--color-bg)] border border-[var(--color-border)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] text-xs px-3 py-1.5 rounded-lg transition-all flex items-center gap-1.5 disabled:opacity-50">
+                                <Settings size={12} />
+                                {presetLabels.get(p.id) ?? p.name}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            },
+          )
         )}
       </div>
 
       <div className="p-4 border-t border-[var(--color-border)] bg-[var(--color-surface-elevated)] text-[10px] text-[var(--color-text-muted)] italic">
-        Scanned from: {settings?.modelsPath || "the configured models directory"}
+        Scanned from: {modelsPath || "the configured models directory"}
       </div>
 
       {guardModal && (
@@ -318,4 +334,4 @@ export function ModelLibraryPanel() {
       )}
     </div>
   );
-}
+});

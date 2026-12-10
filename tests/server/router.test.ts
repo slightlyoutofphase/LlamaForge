@@ -1978,7 +1978,7 @@ describe("router", () => {
     }
   });
 
-  it("POST /api/hardware/optimize uses the injected hardware probe implementation", async () => {
+  it("POST /api/hardware/optimize uses the injected hardware probe and returns structured result", async () => {
     const chatRepoModule = await import("../../src/server/persistence/chatRepo.ts");
     const metaSpy = spyOn(chatRepoModule, "getMetadataForPath").mockResolvedValue(
       ggufDisplayMetadata({
@@ -1995,15 +1995,39 @@ describe("router", () => {
         new Request("http://localhost/api/hardware/optimize", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ modelPath: "/tmp/models/opt.gguf" }),
+          body: JSON.stringify({
+            modelPath: "/tmp/models/opt.gguf",
+            goal: "balanced",
+            targetContextSize: "auto",
+          }),
         }),
         noUpgradeServer,
       );
       expect(res?.status).toBe(200);
-      const body = (await res?.json()) as { gpuLayers?: number; threads?: number };
+      const body = (await res?.json()) as {
+        config: { gpuLayers?: number; threads?: number };
+        strategy: string;
+        goal: string;
+        budget: { ramTotalBytes: number };
+        explanations: Array<{ summary: string }>;
+      };
       // beforeAll injected 4 CPU threads and 0 GPUs; verify optimize used that probe.
-      expect(body.gpuLayers).toBe(0);
-      expect(body.threads).toBe(3);
+      expect(body.config.gpuLayers).toBe(0);
+      expect(body.config.threads).toBe(3);
+      expect(body.strategy).toBe("cpu_only");
+      expect(body.goal).toBe("balanced");
+      expect(body.budget.ramTotalBytes).toBeGreaterThan(0);
+      expect(body.explanations.length).toBeGreaterThan(0);
+
+      const badGoalRes = await router.fetch(
+        new Request("http://localhost/api/hardware/optimize", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ modelPath: "/tmp/models/opt.gguf", goal: "turbo" }),
+        }),
+        noUpgradeServer,
+      );
+      expect(badGoalRes?.status).toBe(400);
     } finally {
       metaSpy.mockRestore();
     }
@@ -2254,6 +2278,35 @@ describe("router", () => {
     } finally {
       proxySpy.mockRestore();
       statusSpy.mockRestore();
+    }
+  });
+
+  it("emits weak ETag and responds 304 Not Modified for cached production static assets", async () => {
+    const previousNodeEnv = Bun.env.NODE_ENV;
+    Bun.env.NODE_ENV = "production";
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "llamaforge-etag-"));
+    try {
+      await Bun.write(path.join(tempDir, "index.html"), "<html><body>cached</body></html>");
+      await Bun.write(path.join(tempDir, "app.js"), "console.log('hi');");
+      const router = createRouter({ staticRoot: tempDir });
+
+      const first = await router.fetch(new Request("http://localhost/app.js"), noUpgradeServer);
+      expect(first?.status).toBe(200);
+      const etag = first?.headers.get("etag");
+      expect(etag).toBeTruthy();
+      expect(etag?.startsWith('W/"')).toBe(true);
+
+      const second = await router.fetch(
+        new Request("http://localhost/app.js", {
+          headers: { "If-None-Match": etag ?? "" },
+        }),
+        noUpgradeServer,
+      );
+      expect(second?.status).toBe(304);
+      expect(await second?.text()).toBe("");
+    } finally {
+      setBunEnv("NODE_ENV", previousNodeEnv);
+      await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
 });

@@ -116,12 +116,12 @@ export async function getChatContextUsage(chatId: string): Promise<ChatContextUs
 
   let usedTokens = cachedOccupancy;
   if (usedTokens === undefined) {
-    const metricRows = db
+    const metricIter = db
       .query<{ metrics_json: string }, [string]>(
         "SELECT metrics_json FROM messages WHERE chat_id = ? AND role = 'assistant' AND metrics_json IS NOT NULL ORDER BY position DESC",
       )
-      .all(chatId);
-    for (const row of metricRows) {
+      .iterate(chatId);
+    for (const row of metricIter) {
       try {
         const parsed = JSON.parse(row.metrics_json) as MessageMetrics;
         const fromMetrics = occupancyFromMetrics(parsed);
@@ -133,8 +133,22 @@ export async function getChatContextUsage(chatId: string): Promise<ChatContextUs
         // Ignore malformed metrics_json and continue scanning older assistant rows.
       }
     }
+    if (usedTokens !== undefined && usedTokens > 0) {
+      recordChatOccupancy(chatId, usedTokens);
+    }
   }
   const usage = { usedTokens: usedTokens ?? 0, contextSize };
-  contextUsageCache = { key: cacheKey, usage };
+  const resolvedCacheKey =
+    cachedOccupancy === undefined && usedTokens !== undefined && usedTokens > 0
+      ? [
+          chatId,
+          String(summary?.total ?? 0),
+          summary?.lastId ?? "",
+          String(chatRow.updated_at),
+          String(contextSize),
+          String(Math.floor(usedTokens)),
+        ].join("\0")
+      : cacheKey;
+  contextUsageCache = { key: resolvedCacheKey, usage };
   return usage;
 }

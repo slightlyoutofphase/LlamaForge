@@ -11,9 +11,10 @@ import { modelOptionLabel, presetMenuLabels } from "@shared/presetNames.js";
 import { inferencePresetsForModel } from "@shared/presetScope.js";
 import { chatTemplateSupportsToolCalling, modelPathsMatch } from "@shared/templateCapabilities.js";
 import { parseToolCallsJson } from "@shared/toolCalls.js";
-import type { ChatMessage, RuntimeLoraAdapter } from "@shared/types.js";
+import type { ChatMessage, InferencePreset, RuntimeLoraAdapter } from "@shared/types.js";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams } from "@tanstack/react-router";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Check,
   ChevronDown,
@@ -27,7 +28,7 @@ import {
   SlidersHorizontal,
   Terminal,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { prefillAssistantMessage, switchMessageSwipe } from "../../api";
 import { request, responseErrorMessage } from "../../http";
 import { logError } from "../../logger";
@@ -44,11 +45,26 @@ import {
   useUpdateInferencePreset,
   useUpdateMessage,
 } from "../../queries";
-import { acceptInboundGeneration, useAppStore } from "../../store";
+import {
+  acceptInboundGeneration,
+  selectHistoricalMessages,
+  selectStreamingTailMessage,
+  useAppStore,
+} from "../../store";
 import { useUiStore } from "../../uiStore";
+import { createViewportRectObserver, measureVirtualItemHeight } from "../../virtualizerHelpers";
 import { NumberDraftInput } from "../DraftInputs";
 import { InputBar } from "./InputBar";
 import { MessageBubble } from "./MessageBubble";
+
+/** Minimum visible message count before switching the transcript to virtualized rendering. */
+const VIRTUALIZE_TRANSCRIPT_THRESHOLD = 30;
+
+/** Fallback viewport rectangle when the chat scroller has not been laid out yet. */
+const TRANSCRIPT_FALLBACK_RECT = { width: 800, height: 800 } as const;
+
+/** Viewport-safe rect observer shared across virtualized transcript instances. */
+const observeTranscriptRect = createViewportRectObserver(TRANSCRIPT_FALLBACK_RECT);
 
 /**
  * Walks backward past tool-result rows to find a user turn that still has no
@@ -273,6 +289,710 @@ function GenerationStatsBar() {
   );
 }
 
+/** Shared callbacks passed to every message bubble in the transcript. */
+interface TranscriptBubbleHandlers {
+  /** Visual bubble presentation mode. */
+  bubbleStyle: "bubble" | "flat" | "compact";
+  /** Message ID currently switching swipes, or `null` when idle. */
+  switchingSwipeMessageId: string | null;
+  /** Callback to edit a message. */
+  onEdit: (id: string, newContent: string) => void | Promise<void>;
+  /** Callback to branch from a message. */
+  onBranch: (id: string) => void;
+  /** Callback to regenerate from a message. */
+  onRegenerate: (id: string) => void;
+  /** Callback to continue an assistant message. */
+  onContinue: (id: string) => void;
+  /** Callback to delete a single message. */
+  onDeleteSingle: (id: string) => void;
+  /** Callback to delete a message and subsequent turns. */
+  onDelete: (id: string) => void;
+  /** Callback to navigate assistant swipes. */
+  onSwitchSwipe: (id: string, delta: -1 | 1) => void;
+}
+
+/**
+ * Isolated quick-tune sampling popover so dragging sliders or editing draft
+ * numbers only re-renders the popover instead of {@link ChatView} and the transcript.
+ *
+ * @param props - Active inference preset metadata and close/navigation callbacks.
+ * @returns The quick-tune sampling popover panel.
+ */
+const QuickTunePopover = memo(function QuickTunePopover({
+  activeInfPreset,
+  activeInfLabel,
+  onOpenFullEditor,
+}: {
+  activeInfPreset: InferencePreset;
+  activeInfLabel: string;
+  onOpenFullEditor: (presetId: string) => void;
+}) {
+  const updateInfPresetMut = useUpdateInferencePreset();
+  const [draft, setDraft] = useState(() => ({
+    temperature: activeInfPreset.temperature ?? 0.8,
+    minP: activeInfPreset.minP ?? 0.05,
+    topNSigma: activeInfPreset.topNSigma ?? -1,
+    thinkingEnabled: activeInfPreset.thinkingEnabled ?? true,
+    reasoningBudget: activeInfPreset.reasoningBudget ?? -1,
+  }));
+  const [status, setStatus] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraft({
+      temperature: activeInfPreset.temperature ?? 0.8,
+      minP: activeInfPreset.minP ?? 0.05,
+      topNSigma: activeInfPreset.topNSigma ?? -1,
+      thinkingEnabled: activeInfPreset.thinkingEnabled ?? true,
+      reasoningBudget: activeInfPreset.reasoningBudget ?? -1,
+    });
+    setStatus(null);
+    setError(null);
+  }, [activeInfPreset]);
+
+  return (
+    <div
+      data-testid="quick-tune-menu"
+      className="absolute right-4 top-full z-50 mt-1 w-80 max-w-[calc(100%-2rem)] rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-3 shadow-xl space-y-3 text-xs">
+      <div className="flex items-center justify-between border-b border-[var(--color-border)] pb-1.5 gap-2">
+        <span
+          className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-text-muted)] truncate"
+          title={activeInfLabel}>
+          Quick Tune · {activeInfLabel}
+        </span>
+        {status && (
+          <span className="text-[11px] text-[var(--color-success)] font-medium shrink-0">
+            {status}
+          </span>
+        )}
+      </div>
+
+      <div className="space-y-1">
+        <label htmlFor="quickTuneTemp" className="font-medium flex justify-between">
+          <span>Temperature</span>
+          <span className="font-mono text-[var(--color-text-muted)]">
+            {draft.temperature.toFixed(2)}
+          </span>
+        </label>
+        <input
+          id="quickTuneTemp"
+          type="range"
+          min="0"
+          max="2"
+          step="0.05"
+          value={draft.temperature}
+          onChange={(e) => {
+            setStatus(null);
+            setError(null);
+            setDraft((prev) => ({
+              ...prev,
+              temperature: parseFloat(e.target.value),
+            }));
+          }}
+          disabled={updateInfPresetMut.isPending}
+          className="w-full"
+        />
+      </div>
+
+      <div className="space-y-1">
+        <label htmlFor="quickTuneMinP" className="font-medium flex justify-between">
+          <span>Min-P</span>
+          <span className="font-mono text-[var(--color-text-muted)]">{draft.minP.toFixed(2)}</span>
+        </label>
+        <input
+          id="quickTuneMinP"
+          type="range"
+          min="0"
+          max="1"
+          step="0.01"
+          value={draft.minP}
+          onChange={(e) => {
+            setStatus(null);
+            setError(null);
+            setDraft((prev) => ({
+              ...prev,
+              minP: parseFloat(e.target.value),
+            }));
+          }}
+          disabled={updateInfPresetMut.isPending}
+          className="w-full"
+        />
+      </div>
+
+      <div className="grid grid-cols-2 gap-2">
+        <div className="space-y-1">
+          <label htmlFor="quickTuneTopNSigma" className="block font-medium">
+            Top-N-Sigma (-1=off)
+          </label>
+          <NumberDraftInput
+            id="quickTuneTopNSigma"
+            min={INFERENCE_PRESET_BOUNDS.topNSigma.min}
+            max={INFERENCE_PRESET_BOUNDS.topNSigma.max}
+            value={draft.topNSigma}
+            onCommit={(val) => {
+              setStatus(null);
+              setError(null);
+              setDraft((prev) => ({ ...prev, topNSigma: val ?? -1 }));
+            }}
+            disabled={updateInfPresetMut.isPending}
+            className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded px-2 py-1 font-mono text-xs"
+          />
+        </div>
+        <div className="space-y-1">
+          <label htmlFor="quickTuneBudget" className="block font-medium">
+            Think Budget (-1=∞)
+          </label>
+          <NumberDraftInput
+            id="quickTuneBudget"
+            integer
+            min={INFERENCE_PRESET_BOUNDS.reasoningBudget.min}
+            max={INFERENCE_PRESET_BOUNDS.reasoningBudget.max}
+            value={draft.reasoningBudget}
+            onCommit={(val) => {
+              setStatus(null);
+              setError(null);
+              setDraft((prev) => ({ ...prev, reasoningBudget: val ?? -1 }));
+            }}
+            disabled={updateInfPresetMut.isPending || !draft.thinkingEnabled}
+            className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded px-2 py-1 font-mono text-xs disabled:opacity-40"
+          />
+        </div>
+      </div>
+
+      <label className="flex items-center justify-between pt-1 cursor-pointer">
+        <span className="font-medium">Thinking / CoT (`enable_thinking`)</span>
+        <input
+          id="quickTuneThinking"
+          type="checkbox"
+          checked={draft.thinkingEnabled}
+          onChange={(e) => {
+            setStatus(null);
+            setError(null);
+            setDraft((prev) => ({ ...prev, thinkingEnabled: e.target.checked }));
+          }}
+          disabled={updateInfPresetMut.isPending}
+          className="accent-[var(--color-accent)]"
+        />
+      </label>
+
+      {error && <p className="text-[11px] text-red-400">{error}</p>}
+
+      <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[var(--color-border)]">
+        <button
+          type="button"
+          onClick={() => onOpenFullEditor(activeInfPreset.id)}
+          className="text-[11px] text-[var(--color-text-muted)] hover:text-[var(--color-accent)]">
+          Full Editor
+        </button>
+        <button
+          type="button"
+          disabled={updateInfPresetMut.isPending}
+          onClick={async () => {
+            setError(null);
+            setStatus(null);
+            try {
+              await updateInfPresetMut.mutateAsync({
+                id: activeInfPreset.id,
+                updates: {
+                  temperature: draft.temperature,
+                  minP: draft.minP,
+                  topNSigma: draft.topNSigma,
+                  thinkingEnabled: draft.thinkingEnabled,
+                  reasoningBudget: draft.reasoningBudget,
+                },
+              });
+              setStatus("Saved.");
+            } catch (err: unknown) {
+              setError(err instanceof Error ? err.message : "Failed to save sampling settings.");
+            }
+          }}
+          className="px-3 py-1 rounded bg-[var(--color-accent)] text-white font-semibold hover:opacity-90 disabled:opacity-50">
+          {updateInfPresetMut.isPending ? "Saving…" : "Apply"}
+        </button>
+      </div>
+    </div>
+  );
+});
+
+/**
+ * Isolated live LoRA adapter scale popover so dragging scale sliders does not
+ * re-render {@link ChatView} or reconcile the chat transcript.
+ *
+ * @param props - Active runtime adapters and generation lock flag.
+ * @returns The live LoRA scale popover panel.
+ */
+const LiveLoraPopover = memo(function LiveLoraPopover({
+  liveLoraAdapters,
+  isGenerating,
+}: {
+  liveLoraAdapters: readonly RuntimeLoraAdapter[];
+  isGenerating: boolean;
+}) {
+  const updateActiveLorasMut = useUpdateActiveLoraAdapters();
+  const [draftScales, setDraftScales] = useState<Record<number, number>>(() => {
+    const initial: Record<number, number> = {};
+    for (const adapter of liveLoraAdapters) {
+      initial[adapter.id] = adapter.scale;
+    }
+    return initial;
+  });
+  const [saveStatus, setSaveStatus] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const nextDrafts: Record<number, number> = {};
+    for (const adapter of liveLoraAdapters) {
+      nextDrafts[adapter.id] = adapter.scale;
+    }
+    setDraftScales(nextDrafts);
+    setSaveStatus(null);
+    setSaveError(null);
+  }, [liveLoraAdapters]);
+
+  return (
+    <div
+      data-testid="live-lora-menu"
+      className="absolute right-4 top-full z-50 mt-1 w-96 max-w-[calc(100%-2rem)] rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-3 shadow-xl space-y-3 text-xs">
+      <div className="flex items-center justify-between border-b border-[var(--color-border)] pb-1.5">
+        <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-text-muted)]">
+          Live LoRA Scales (No Reload)
+        </span>
+        {saveStatus && (
+          <span className="text-[11px] text-[var(--color-success)] font-medium">{saveStatus}</span>
+        )}
+      </div>
+      <div className="space-y-2.5 max-h-72 overflow-y-auto">
+        {liveLoraAdapters.map((adapter) => {
+          const draftScale = draftScales[adapter.id] ?? adapter.scale;
+          const sliderScale = Math.min(2, Math.max(-2, draftScale));
+          const shortName =
+            adapter.path
+              .split(/[/\\]/)
+              .pop()
+              ?.replace(/\.gguf$/i, "") || adapter.path;
+          const setDraft = (nextScale: number) => {
+            setSaveStatus(null);
+            setSaveError(null);
+            setDraftScales((prev) => ({ ...prev, [adapter.id]: nextScale }));
+          };
+          return (
+            <div
+              key={adapter.id}
+              className="p-2 rounded border border-[var(--color-border)] bg-[var(--color-bg)] space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor={`liveLoraScale-${adapter.id}`}
+                  className="font-medium truncate"
+                  title={adapter.path}>
+                  {shortName}
+                </label>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setDraft(0)}
+                    className="px-1.5 py-0.5 rounded border border-[var(--color-border)] text-[10px] font-mono hover:border-[var(--color-accent)]"
+                    title="Mute adapter (scale 0)">
+                    0
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDraft(1)}
+                    className="px-1.5 py-0.5 rounded border border-[var(--color-border)] text-[10px] font-mono hover:border-[var(--color-accent)]"
+                    title="Reset adapter scale to 1.0">
+                    1.0
+                  </button>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  aria-label={`Live LoRA scale slider for ${shortName}`}
+                  type="range"
+                  min="-2"
+                  max="2"
+                  step="0.05"
+                  value={sliderScale}
+                  onChange={(e) => setDraft(parseFloat(e.target.value))}
+                  disabled={isGenerating || updateActiveLorasMut.isPending}
+                  className="flex-1"
+                />
+                <NumberDraftInput
+                  id={`liveLoraScale-${adapter.id}`}
+                  min={LOAD_PRESET_BOUNDS.loraScale.min}
+                  max={LOAD_PRESET_BOUNDS.loraScale.max}
+                  value={draftScale}
+                  onCommit={(val) => setDraft(val ?? adapter.scale)}
+                  disabled={isGenerating || updateActiveLorasMut.isPending}
+                  className="w-16 bg-[var(--color-surface)] border border-[var(--color-border)] rounded px-1.5 py-0.5 font-mono text-xs text-right"
+                />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      {saveError && <p className="text-[11px] text-red-400">{saveError}</p>}
+      <div className="flex items-center justify-end gap-2 pt-1 border-t border-[var(--color-border)]">
+        <button
+          type="button"
+          disabled={isGenerating || updateActiveLorasMut.isPending}
+          onClick={async () => {
+            setSaveError(null);
+            setSaveStatus(null);
+            const updates = liveLoraAdapters.map((adapter) => ({
+              id: adapter.id,
+              scale: draftScales[adapter.id] ?? adapter.scale,
+            }));
+            try {
+              const latest = await updateActiveLorasMut.mutateAsync(updates);
+              useAppStore.setState((state) => {
+                if (!state.loadedConfig?.loraAdapters) return state;
+                return {
+                  loadedConfig: {
+                    ...state.loadedConfig,
+                    loraAdapters: state.loadedConfig.loraAdapters.map((cfg) => {
+                      const match = latest.find((item) => modelPathsMatch(item.path, cfg.path));
+                      return match ? { ...cfg, scale: match.scale } : cfg;
+                    }),
+                  },
+                };
+              });
+              setSaveStatus("Applied.");
+            } catch (err: unknown) {
+              setSaveError(err instanceof Error ? err.message : "Failed to apply LoRA scales.");
+            }
+          }}
+          className="px-3 py-1 rounded bg-[var(--color-accent)] text-white font-semibold hover:opacity-90 disabled:opacity-50">
+          {updateActiveLorasMut.isPending ? "Applying…" : "Apply Scales"}
+        </button>
+      </div>
+    </div>
+  );
+});
+
+/**
+ * Virtualized renderer for long historical transcripts (`> 30` visible messages)
+ * powered by `@tanstack/react-virtual`.
+ *
+ * Uses `flow-root` wrappers so `MessageBubble` vertical margins are included in
+ * measured row heights without collapsing or clipping overlays.
+ *
+ * @param props - Historical visible messages, scroll container ref, and bubble handlers.
+ * @returns Virtualized message list container.
+ */
+const VirtualizedHistoricalList = memo(function VirtualizedHistoricalList({
+  visibleMessages,
+  scrollContainerRef,
+  toolResultsByCallId,
+  latestAssistantId,
+  hasStreamingTail,
+  isGenerating,
+  isWaitingForToolApproval,
+  pendingToolCallId,
+  handlers,
+}: {
+  visibleMessages: readonly ChatMessage[];
+  scrollContainerRef: RefObject<HTMLDivElement | null>;
+  toolResultsByCallId: ReadonlyMap<string, ChatMessage>;
+  latestAssistantId: string | null;
+  hasStreamingTail: boolean;
+  isGenerating: boolean;
+  isWaitingForToolApproval: boolean;
+  pendingToolCallId: string | null;
+  handlers: TranscriptBubbleHandlers;
+}) {
+  const virtualizer = useVirtualizer({
+    count: visibleMessages.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => 180,
+    overscan: 8,
+    initialRect: TRANSCRIPT_FALLBACK_RECT,
+    observeElementRect: observeTranscriptRect,
+    measureElement: measureVirtualItemHeight,
+    getItemKey: (index) => visibleMessages[index]?.id || index,
+  });
+
+  const virtualItems = virtualizer.getVirtualItems();
+
+  return (
+    <div
+      style={{
+        height: `${virtualizer.getTotalSize()}px`,
+        width: "100%",
+        position: "relative",
+      }}>
+      {virtualItems.map((virtualItem) => {
+        const msg = visibleMessages[virtualItem.index];
+        if (!msg) return null;
+        const isLatestAsst =
+          !hasStreamingTail && msg.role === "assistant" && msg.id === latestAssistantId;
+        const activePending =
+          isLatestAsst && isWaitingForToolApproval ? (pendingToolCallId ?? "__any__") : null;
+        const isRowStreaming =
+          !hasStreamingTail &&
+          isGenerating &&
+          virtualItem.index === visibleMessages.length - 1 &&
+          msg.role === "assistant";
+        const parsedToolCalls =
+          msg.role === "assistant" ? cachedAssistantToolCalls(msg.id, msg.toolCallsJson) : null;
+        return (
+          <div
+            key={virtualItem.key}
+            data-index={virtualItem.index}
+            ref={virtualizer.measureElement}
+            className="flow-root"
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              width: "100%",
+              transform: `translateY(${virtualItem.start}px)`,
+            }}>
+            <MessageBubble
+              bubbleStyle={handlers.bubbleStyle}
+              message={msg}
+              isStreaming={isRowStreaming}
+              parsedToolCalls={parsedToolCalls}
+              toolResultsByCallId={toolResultsByCallId}
+              isLatestAssistant={isLatestAsst}
+              activePendingToolCallId={activePending}
+              onEdit={handlers.onEdit}
+              onBranch={handlers.onBranch}
+              onRegenerate={handlers.onRegenerate}
+              onContinue={handlers.onContinue}
+              onDeleteSingle={handlers.onDeleteSingle}
+              onDelete={handlers.onDelete}
+              onSwitchSwipe={handlers.onSwitchSwipe}
+              isSwitchingSwipe={handlers.switchingSwipeMessageId === msg.id}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
+/**
+ * Isolated historical transcript list subscribed to {@link selectHistoricalMessages}.
+ *
+ * Because `historicalMessages` preserves referential identity across every streamed
+ * token frame, this entire list skips React reconciliation at 60fps while the
+ * tail assistant message streams in {@link StreamingTailRow}.
+ *
+ * @param props - Scroll container ref and stable message action handlers.
+ * @returns Rendered historical transcript rows and any orphaned tool-result cards.
+ */
+const HistoricalTranscriptList = memo(function HistoricalTranscriptList({
+  scrollContainerRef,
+  handlers,
+}: {
+  scrollContainerRef: RefObject<HTMLDivElement | null>;
+  handlers: TranscriptBubbleHandlers;
+}) {
+  const historicalMessages = useAppStore(selectHistoricalMessages);
+  const hasStreamingTail = useAppStore((s) => selectStreamingTailMessage(s) !== null);
+  const isGenerating = useAppStore((s) => s.isGenerating);
+  const isWaitingForToolApproval = useAppStore((s) => s.isWaitingForToolApproval);
+  const pendingToolCallId = useAppStore((s) => s.pendingToolCallId);
+
+  const visibleMessages = useMemo(
+    () => historicalMessages.filter((msg) => msg.role !== "tool"),
+    [historicalMessages],
+  );
+
+  const prevToolResultsRef = useRef<ReadonlyMap<string, ChatMessage>>(EMPTY_TOOL_RESULTS);
+  const toolResultsByCallId = useMemo(() => {
+    let next: Map<string, ChatMessage> | null = null;
+    for (const message of historicalMessages) {
+      if (message.role === "tool" && message.toolCallId) {
+        if (!next) next = new Map();
+        next.set(message.toolCallId, message);
+      }
+    }
+    if (!next) {
+      prevToolResultsRef.current = EMPTY_TOOL_RESULTS;
+      return EMPTY_TOOL_RESULTS;
+    }
+    const prev = prevToolResultsRef.current;
+    if (prev.size === next.size) {
+      let identical = true;
+      for (const [callId, msg] of next) {
+        if (prev.get(callId) !== msg) {
+          identical = false;
+          break;
+        }
+      }
+      if (identical) return prev;
+    }
+    prevToolResultsRef.current = next;
+    return next;
+  }, [historicalMessages]);
+
+  const latestAssistantId = useMemo(() => {
+    for (let i = historicalMessages.length - 1; i >= 0; i--) {
+      const candidate = historicalMessages[i];
+      if (candidate?.role === "assistant") {
+        return candidate.id;
+      }
+    }
+    return null;
+  }, [historicalMessages]);
+
+  const orphanedToolMessages = useMemo(() => {
+    let hasToolRows = false;
+    for (const message of historicalMessages) {
+      if (message.role === "tool") {
+        hasToolRows = true;
+        break;
+      }
+    }
+    if (!hasToolRows) return [];
+
+    const matchedIds = new Set<string>();
+    for (const message of historicalMessages) {
+      if (message.role !== "assistant" || !message.toolCallsJson) continue;
+      const calls = cachedAssistantToolCalls(message.id, message.toolCallsJson);
+      if (!calls) continue;
+      for (const tc of calls) {
+        if (tc?.id) matchedIds.add(tc.id);
+      }
+    }
+
+    return historicalMessages.filter(
+      (message) =>
+        message.role === "tool" && (!message.toolCallId || !matchedIds.has(message.toolCallId)),
+    );
+  }, [historicalMessages]);
+
+  return (
+    <>
+      {visibleMessages.length > VIRTUALIZE_TRANSCRIPT_THRESHOLD ? (
+        <VirtualizedHistoricalList
+          visibleMessages={visibleMessages}
+          scrollContainerRef={scrollContainerRef}
+          toolResultsByCallId={toolResultsByCallId}
+          latestAssistantId={latestAssistantId}
+          hasStreamingTail={hasStreamingTail}
+          isGenerating={isGenerating}
+          isWaitingForToolApproval={isWaitingForToolApproval}
+          pendingToolCallId={pendingToolCallId}
+          handlers={handlers}
+        />
+      ) : (
+        visibleMessages.map((msg, i, arr) => {
+          const isLatestAsst =
+            !hasStreamingTail && msg.role === "assistant" && msg.id === latestAssistantId;
+          const activePending =
+            isLatestAsst && isWaitingForToolApproval ? (pendingToolCallId ?? "__any__") : null;
+          const isRowStreaming =
+            !hasStreamingTail && isGenerating && i === arr.length - 1 && msg.role === "assistant";
+          const parsedToolCalls =
+            msg.role === "assistant" ? cachedAssistantToolCalls(msg.id, msg.toolCallsJson) : null;
+          return (
+            <div key={msg.id || i}>
+              <MessageBubble
+                bubbleStyle={handlers.bubbleStyle}
+                message={msg}
+                isStreaming={isRowStreaming}
+                parsedToolCalls={parsedToolCalls}
+                toolResultsByCallId={toolResultsByCallId}
+                isLatestAssistant={isLatestAsst}
+                activePendingToolCallId={activePending}
+                onEdit={handlers.onEdit}
+                onBranch={handlers.onBranch}
+                onRegenerate={handlers.onRegenerate}
+                onContinue={handlers.onContinue}
+                onDeleteSingle={handlers.onDeleteSingle}
+                onDelete={handlers.onDelete}
+                onSwitchSwipe={handlers.onSwitchSwipe}
+                isSwitchingSwipe={handlers.switchingSwipeMessageId === msg.id}
+              />
+            </div>
+          );
+        })
+      )}
+      {orphanedToolMessages.map((toolMsg) => (
+        <ToolResultInline key={toolMsg.id} message={toolMsg} />
+      ))}
+    </>
+  );
+});
+
+/**
+ * Isolated leaf rendering ONLY the active streaming assistant message at the
+ * tail of the transcript, plus throttled auto-scroll pinning during streaming.
+ *
+ * Keeps high-frequency token updates out of {@link ChatView} and
+ * {@link HistoricalTranscriptList}.
+ *
+ * @param props - Scroll helpers and stable message action handlers.
+ * @returns The streaming assistant bubble row, or `null` when idle.
+ */
+const StreamingTailRow = memo(function StreamingTailRow({
+  bottomRef,
+  isAutoScrollRef,
+  handlers,
+}: {
+  bottomRef: RefObject<HTMLDivElement | null>;
+  isAutoScrollRef: RefObject<boolean>;
+  handlers: TranscriptBubbleHandlers;
+}) {
+  const streamingTail = useAppStore(selectStreamingTailMessage);
+  const isGenerating = useAppStore((s) => s.isGenerating);
+  const isWaitingForToolApproval = useAppStore((s) => s.isWaitingForToolApproval);
+  const pendingToolCallId = useAppStore((s) => s.pendingToolCallId);
+  const lastScrollTimeRef = useRef<number>(0);
+  const scrollRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!streamingTail || !isGenerating || !isAutoScrollRef.current) return;
+    const now = Date.now();
+    if (now - lastScrollTimeRef.current <= 100 || scrollRafRef.current !== null) return;
+    lastScrollTimeRef.current = now;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      if (!isAutoScrollRef.current) return;
+      bottomRef.current?.scrollIntoView({ behavior: "instant" });
+    });
+  }, [bottomRef, isAutoScrollRef, isGenerating, streamingTail]);
+
+  if (!streamingTail) return null;
+
+  const activePending = isWaitingForToolApproval ? (pendingToolCallId ?? "__any__") : null;
+  const parsedToolCalls =
+    streamingTail.role === "assistant"
+      ? cachedAssistantToolCalls(streamingTail.id, streamingTail.toolCallsJson)
+      : null;
+  return (
+    <div>
+      <MessageBubble
+        bubbleStyle={handlers.bubbleStyle}
+        message={streamingTail}
+        isStreaming={isGenerating && streamingTail.role === "assistant"}
+        parsedToolCalls={parsedToolCalls}
+        toolResultsByCallId={EMPTY_TOOL_RESULTS}
+        isLatestAssistant={streamingTail.role === "assistant"}
+        activePendingToolCallId={activePending}
+        onEdit={handlers.onEdit}
+        onBranch={handlers.onBranch}
+        onRegenerate={handlers.onRegenerate}
+        onContinue={handlers.onContinue}
+        onDeleteSingle={handlers.onDeleteSingle}
+        onDelete={handlers.onDelete}
+        onSwitchSwipe={handlers.onSwitchSwipe}
+        isSwitchingSwipe={handlers.switchingSwipeMessageId === streamingTail.id}
+      />
+    </div>
+  );
+});
+
 /**
  * Main chat view container.
  * Handles scrolling, branching logic, regeneration, and preset switching chips.
@@ -282,11 +1002,11 @@ function GenerationStatsBar() {
 export function ChatView() {
   const queryClient = useQueryClient();
   const { chatId } = useParams({ from: "/chat/$chatId" });
-  const messages = useAppStore((s) => s.messages);
+  const messageCount = useAppStore((s) => s.messages.length);
+  const pendingPromptId = useAppStore((s) => getPendingPromptMessage(s.messages)?.id ?? null);
   const isGenerating = useAppStore((s) => s.isGenerating);
   const isSending = useAppStore((s) => s.isSending);
   const isWaitingForToolApproval = useAppStore((s) => s.isWaitingForToolApproval);
-  const pendingToolCallId = useAppStore((s) => s.pendingToolCallId);
   const serverStatus = useAppStore((s) => s.serverStatus);
   const currentChatId = useAppStore((s) => s.currentChatId);
   const currentChatMetadata = useAppStore((s) => s.currentChatMetadata);
@@ -321,39 +1041,21 @@ export function ChatView() {
   const pinnedScrollChatIdRef = useRef<string | null>(null);
   const loadingOlderLockRef = useRef(false);
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
-  const [isSwitchingSwipe, setIsSwitchingSwipe] = useState(false);
+  const [switchingSwipeMessageId, setSwitchingSwipeMessageId] = useState<string | null>(null);
   const [isAutoScroll, setIsAutoScroll] = useState(true);
   const [showInfSwitch, setShowInfSwitch] = useState(false);
   const [showSysSwitch, setShowSysSwitch] = useState(false);
   const [showLoraPopover, setShowLoraPopover] = useState(false);
   const [showQuickTune, setShowQuickTune] = useState(false);
-  const [quickTuneDraft, setQuickTuneDraft] = useState<{
-    temperature: number;
-    minP: number;
-    topNSigma: number;
-    thinkingEnabled: boolean;
-    reasoningBudget: number;
-  }>({
-    temperature: 0.8,
-    minP: 0.05,
-    topNSigma: -1,
-    thinkingEnabled: true,
-    reasoningBudget: -1,
-  });
-  const [quickTuneStatus, setQuickTuneStatus] = useState<string | null>(null);
-  const [quickTuneError, setQuickTuneError] = useState<string | null>(null);
-  const [loraDraftScales, setLoraDraftScales] = useState<Record<number, number>>({});
-  const [loraSaveStatus, setLoraSaveStatus] = useState<string | null>(null);
-  const [loraSaveError, setLoraSaveError] = useState<string | null>(null);
   const headerMenuRef = useRef<HTMLDivElement>(null);
-  const pendingPrompt = useMemo(() => getPendingPromptMessage(messages), [messages]);
+  const isAutoScrollRef = useRef(true);
+  isAutoScrollRef.current = isAutoScroll;
   const configuredLoras = useMemo(
     () => (loadedConfig ? resolveEnabledLoraAdapters(loadedConfig) : []),
     [loadedConfig],
   );
   const hasRunningLoras = serverStatus === "running" && configuredLoras.length > 0;
   const { data: runtimeLoras } = useActiveLoraAdapters(hasRunningLoras);
-  const updateActiveLorasMut = useUpdateActiveLoraAdapters();
   const liveLoraAdapters: RuntimeLoraAdapter[] = useMemo(() => {
     if (runtimeLoras && runtimeLoras.length > 0) return runtimeLoras;
     return configuredLoras.map((adapter, id) => ({
@@ -362,17 +1064,6 @@ export function ChatView() {
       scale: adapter.scale,
     }));
   }, [configuredLoras, runtimeLoras]);
-
-  useEffect(() => {
-    if (!showLoraPopover) return;
-    const nextDrafts: Record<number, number> = {};
-    for (const adapter of liveLoraAdapters) {
-      nextDrafts[adapter.id] = adapter.scale;
-    }
-    setLoraDraftScales(nextDrafts);
-    setLoraSaveStatus(null);
-    setLoraSaveError(null);
-  }, [liveLoraAdapters, showLoraPopover]);
 
   useEffect(() => {
     if (!hasRunningLoras && showLoraPopover) {
@@ -420,12 +1111,11 @@ export function ChatView() {
   }, [showInfSwitch, showSysSwitch, showLoraPopover, showQuickTune]);
 
   const { data: infPresets } = useInferencePresets();
-  const { data: settings } = useSettings();
+  const { data: chatBubbleStyle } = useSettings((s) => s.chatBubbleStyle);
   const { data: sysPresets } = useSystemPresets();
 
   const { mutateAsync: branchChatAsync } = useBranchChat();
   const { mutate: persistChatUpdates } = useUpdateChat();
-  const updateInfPresetMut = useUpdateInferencePreset();
   const { mutateAsync: updateMessageAsync } = useUpdateMessage();
   const { mutateAsync: regenerateChatAsync } = useRegenerateChat();
   const { mutateAsync: continueChatAsync } = useContinueChat();
@@ -439,7 +1129,12 @@ export function ChatView() {
     }
   });
 
+  const didMountSelectedInfPresetsRef = useRef(false);
   useEffect(() => {
+    if (!didMountSelectedInfPresetsRef.current) {
+      didMountSelectedInfPresetsRef.current = true;
+      return;
+    }
     try {
       localStorage.setItem("lf_selectedInfPresets", JSON.stringify(selectedInfPresets));
     } catch {
@@ -476,87 +1171,11 @@ export function ChatView() {
     ? (infLabels.get(activeInfPreset.id) ?? activeInfPreset.name)
     : "Standard";
 
-  useEffect(() => {
-    if (!showQuickTune || !activeInfPreset) return;
-    setQuickTuneDraft({
-      temperature: activeInfPreset.temperature ?? 0.8,
-      minP: activeInfPreset.minP ?? 0.05,
-      topNSigma: activeInfPreset.topNSigma ?? -1,
-      thinkingEnabled: activeInfPreset.thinkingEnabled ?? true,
-      reasoningBudget: activeInfPreset.reasoningBudget ?? -1,
-    });
-    setQuickTuneStatus(null);
-    setQuickTuneError(null);
-  }, [activeInfPreset, showQuickTune]);
   const activeSysPreset = useMemo(
     () => sysPresets?.find((p) => p.id === currentChatMetadata?.systemPresetId),
     [currentChatMetadata?.systemPresetId, sysPresets],
   );
-  const bubbleStyle = settings?.chatBubbleStyle ?? "bubble";
-  const visibleMessages = useMemo(() => messages.filter((msg) => msg.role !== "tool"), [messages]);
-  const prevToolResultsRef = useRef<ReadonlyMap<string, ChatMessage>>(EMPTY_TOOL_RESULTS);
-  const toolResultsByCallId = useMemo(() => {
-    let next: Map<string, ChatMessage> | null = null;
-    for (const message of messages) {
-      if (message.role === "tool" && message.toolCallId) {
-        if (!next) next = new Map();
-        next.set(message.toolCallId, message);
-      }
-    }
-    if (!next) {
-      prevToolResultsRef.current = EMPTY_TOOL_RESULTS;
-      return EMPTY_TOOL_RESULTS;
-    }
-    const prev = prevToolResultsRef.current;
-    if (prev.size === next.size) {
-      let identical = true;
-      for (const [callId, msg] of next) {
-        if (prev.get(callId) !== msg) {
-          identical = false;
-          break;
-        }
-      }
-      if (identical) return prev;
-    }
-    prevToolResultsRef.current = next;
-    return next;
-  }, [messages]);
-  const latestAssistantId = useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const candidate = messages[i];
-      if (candidate?.role === "assistant") {
-        return candidate.id;
-      }
-    }
-    return null;
-  }, [messages]);
-  const parsedAssistantToolCalls = useMemo(() => {
-    const parsed = new Map<string, ReturnType<typeof parseToolCallsJson>>();
-    for (const message of messages) {
-      if (message.role !== "assistant") continue;
-      parsed.set(message.id, cachedAssistantToolCalls(message.id, message.toolCallsJson));
-    }
-    return parsed;
-  }, [messages]);
-  const matchedToolCallIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const calls of parsedAssistantToolCalls.values()) {
-      if (!calls) continue;
-      for (const tc of calls) {
-        if (tc?.id) ids.add(tc.id);
-      }
-    }
-    return ids;
-  }, [parsedAssistantToolCalls]);
-  const orphanedToolMessages = useMemo(
-    () =>
-      messages.filter(
-        (message) =>
-          message.role === "tool" &&
-          (!message.toolCallId || !matchedToolCallIds.has(message.toolCallId)),
-      ),
-    [matchedToolCallIds, messages],
-  );
+  const bubbleStyle = chatBubbleStyle ?? "bubble";
 
   useEffect(() => {
     // Reset auto-scroll and older-page UI lock whenever switching conversations.
@@ -633,10 +1252,10 @@ export function ChatView() {
     const { scrollTop, scrollHeight, clientHeight } = scrollContainerRef.current;
     // Auto-scroll if we are within 50px of the bottom
     const isAtBottom = scrollHeight - Math.ceil(scrollTop) - clientHeight < 50;
+    isAutoScrollRef.current = isAtBottom;
     setIsAutoScroll(isAtBottom);
   };
 
-  const lastScrollTimeRef = useRef<number>(0);
   const autoScrollRafRef = useRef<number | null>(null);
   const wasGeneratingForScrollRef = useRef<boolean>(isGenerating);
 
@@ -645,7 +1264,7 @@ export function ChatView() {
       pinnedScrollChatIdRef.current = null;
       return;
     }
-    if (messages.length === 0 || pinnedScrollChatIdRef.current === currentChatId) return;
+    if (messageCount === 0 || pinnedScrollChatIdRef.current === currentChatId) return;
     const container = scrollContainerRef.current;
     if (!container) return;
     pinnedScrollChatIdRef.current = currentChatId;
@@ -653,11 +1272,9 @@ export function ChatView() {
       if (pinnedScrollChatIdRef.current !== currentChatId) return;
       const node = scrollContainerRef.current;
       if (!node) return;
-      node.style.scrollBehavior = "auto";
       node.scrollTop = node.scrollHeight;
-      node.style.scrollBehavior = "";
     });
-  }, [currentChatId, messages.length]);
+  }, [currentChatId, messageCount]);
 
   /**
    * Loads older messages without jumping the viewport back to the top.
@@ -679,9 +1296,7 @@ export function ChatView() {
         if (useAppStore.getState().currentChatId !== chatIdAtStart) return;
         const node = scrollContainerRef.current;
         if (!node) return;
-        node.style.scrollBehavior = "auto";
         node.scrollTop = node.scrollHeight - previousHeight + previousTop;
-        node.style.scrollBehavior = "";
       });
     } finally {
       loadingOlderLockRef.current = false;
@@ -705,20 +1320,19 @@ export function ChatView() {
     };
   }, []);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: Only scroll during generation or right as it finishes
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Scroll when message count grows during generation or right as generation finishes
   useEffect(() => {
     const justFinished = wasGeneratingForScrollRef.current && !isGenerating;
     wasGeneratingForScrollRef.current = isGenerating;
     if (!isAutoScroll) return;
-    const now = Date.now();
-    const shouldScrollNow = justFinished || (isGenerating && now - lastScrollTimeRef.current > 100);
+    const shouldScrollNow = justFinished || isGenerating;
     if (!shouldScrollNow || autoScrollRafRef.current !== null) return;
-    lastScrollTimeRef.current = now;
     autoScrollRafRef.current = requestAnimationFrame(() => {
       autoScrollRafRef.current = null;
-      bottomRef.current?.scrollIntoView({ behavior: "auto" });
+      if (!isAutoScrollRef.current) return;
+      bottomRef.current?.scrollIntoView({ behavior: "instant" });
     });
-  }, [messages, isGenerating, isAutoScroll]);
+  }, [messageCount, isGenerating, isAutoScroll]);
 
   const handleEdit = useCallback(
     async (messageId: string, newContent: string) => {
@@ -1032,7 +1646,7 @@ export function ChatView() {
   const handleSwitchSwipe = useCallback(async (messageId: string, delta: -1 | 1) => {
     const { currentChatId: targetChatId, setError, refreshContextUsage } = useAppStore.getState();
     if (!targetChatId) return;
-    setIsSwitchingSwipe(true);
+    setSwitchingSwipeMessageId(messageId);
     try {
       const updated = await switchMessageSwipe(targetChatId, messageId, { delta });
       if (useAppStore.getState().currentChatId !== targetChatId) return;
@@ -1046,7 +1660,7 @@ export function ChatView() {
         setError(e instanceof Error ? e.message : "Failed to switch response swipe.");
       }
     } finally {
-      setIsSwitchingSwipe(false);
+      setSwitchingSwipeMessageId((current) => (current === messageId ? null : current));
     }
   }, []);
 
@@ -1137,6 +1751,39 @@ export function ChatView() {
       }
     }
   }, []);
+
+  const transcriptHandlers = useMemo<TranscriptBubbleHandlers>(
+    () => ({
+      bubbleStyle,
+      switchingSwipeMessageId,
+      onEdit: handleEdit,
+      onBranch: handleBranch,
+      onRegenerate: handleRegenerate,
+      onContinue: handleContinue,
+      onDeleteSingle: handleDeleteSingle,
+      onDelete: handleDelete,
+      onSwitchSwipe: handleSwitchSwipe,
+    }),
+    [
+      bubbleStyle,
+      handleBranch,
+      handleContinue,
+      handleDelete,
+      handleDeleteSingle,
+      handleEdit,
+      handleRegenerate,
+      handleSwitchSwipe,
+      switchingSwipeMessageId,
+    ],
+  );
+
+  const handleOpenQuickTuneFullEditor = useCallback(
+    (presetId: string) => {
+      setRightPanelView("inferencePreset", presetId);
+      setShowQuickTune(false);
+    },
+    [setRightPanelView],
+  );
 
   /**
    * Applies a new inference or system preset to the current chat.
@@ -1242,20 +1889,14 @@ export function ChatView() {
           {loadedModel && (
             <div className="flex shrink-0 gap-1">
               {loadedConfig?.loadMmproj !== false && loadedModel.metadata?.hasVisionEncoder && (
-                <div
-                  className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse"
-                  title="Vision Capable"
-                />
+                <div className="w-1.5 h-1.5 rounded-full bg-blue-500" title="Vision Capable" />
               )}
               {loadedConfig?.loadMmproj !== false && loadedModel.metadata?.hasAudioEncoder && (
-                <div
-                  className="w-1.5 h-1.5 rounded-full bg-purple-500 animate-pulse"
-                  title="Audio Capable"
-                />
+                <div className="w-1.5 h-1.5 rounded-full bg-purple-500" title="Audio Capable" />
               )}
               {toolsCapable && (
                 <div
-                  className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"
+                  className="w-1.5 h-1.5 rounded-full bg-amber-500"
                   title="Tool Calling Capable"
                 />
               )}
@@ -1409,297 +2050,15 @@ export function ChatView() {
         )}
 
         {showQuickTune && activeInfPreset && (
-          <div
-            data-testid="quick-tune-menu"
-            className="absolute right-4 top-full z-50 mt-1 w-80 max-w-[calc(100%-2rem)] rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-3 shadow-xl space-y-3 text-xs">
-            <div className="flex items-center justify-between border-b border-[var(--color-border)] pb-1.5 gap-2">
-              <span
-                className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-text-muted)] truncate"
-                title={activeInfLabel}>
-                Quick Tune · {activeInfLabel}
-              </span>
-              {quickTuneStatus && (
-                <span className="text-[11px] text-[var(--color-success)] font-medium shrink-0">
-                  {quickTuneStatus}
-                </span>
-              )}
-            </div>
-
-            <div className="space-y-1">
-              <label htmlFor="quickTuneTemp" className="font-medium flex justify-between">
-                <span>Temperature</span>
-                <span className="font-mono text-[var(--color-text-muted)]">
-                  {quickTuneDraft.temperature.toFixed(2)}
-                </span>
-              </label>
-              <input
-                id="quickTuneTemp"
-                type="range"
-                min="0"
-                max="2"
-                step="0.05"
-                value={quickTuneDraft.temperature}
-                onChange={(e) => {
-                  setQuickTuneStatus(null);
-                  setQuickTuneError(null);
-                  setQuickTuneDraft((prev) => ({
-                    ...prev,
-                    temperature: parseFloat(e.target.value),
-                  }));
-                }}
-                disabled={updateInfPresetMut.isPending}
-                className="w-full"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label htmlFor="quickTuneMinP" className="font-medium flex justify-between">
-                <span>Min-P</span>
-                <span className="font-mono text-[var(--color-text-muted)]">
-                  {quickTuneDraft.minP.toFixed(2)}
-                </span>
-              </label>
-              <input
-                id="quickTuneMinP"
-                type="range"
-                min="0"
-                max="1"
-                step="0.01"
-                value={quickTuneDraft.minP}
-                onChange={(e) => {
-                  setQuickTuneStatus(null);
-                  setQuickTuneError(null);
-                  setQuickTuneDraft((prev) => ({
-                    ...prev,
-                    minP: parseFloat(e.target.value),
-                  }));
-                }}
-                disabled={updateInfPresetMut.isPending}
-                className="w-full"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <div className="space-y-1">
-                <label htmlFor="quickTuneTopNSigma" className="block font-medium">
-                  Top-N-Sigma (-1=off)
-                </label>
-                <NumberDraftInput
-                  id="quickTuneTopNSigma"
-                  min={INFERENCE_PRESET_BOUNDS.topNSigma.min}
-                  max={INFERENCE_PRESET_BOUNDS.topNSigma.max}
-                  value={quickTuneDraft.topNSigma}
-                  onCommit={(val) => {
-                    setQuickTuneStatus(null);
-                    setQuickTuneError(null);
-                    setQuickTuneDraft((prev) => ({ ...prev, topNSigma: val ?? -1 }));
-                  }}
-                  disabled={updateInfPresetMut.isPending}
-                  className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded px-2 py-1 font-mono text-xs"
-                />
-              </div>
-              <div className="space-y-1">
-                <label htmlFor="quickTuneBudget" className="block font-medium">
-                  Think Budget (-1=∞)
-                </label>
-                <NumberDraftInput
-                  id="quickTuneBudget"
-                  integer
-                  min={INFERENCE_PRESET_BOUNDS.reasoningBudget.min}
-                  max={INFERENCE_PRESET_BOUNDS.reasoningBudget.max}
-                  value={quickTuneDraft.reasoningBudget}
-                  onCommit={(val) => {
-                    setQuickTuneStatus(null);
-                    setQuickTuneError(null);
-                    setQuickTuneDraft((prev) => ({ ...prev, reasoningBudget: val ?? -1 }));
-                  }}
-                  disabled={updateInfPresetMut.isPending || !quickTuneDraft.thinkingEnabled}
-                  className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded px-2 py-1 font-mono text-xs disabled:opacity-40"
-                />
-              </div>
-            </div>
-
-            <label className="flex items-center justify-between pt-1 cursor-pointer">
-              <span className="font-medium">Thinking / CoT (`enable_thinking`)</span>
-              <input
-                id="quickTuneThinking"
-                type="checkbox"
-                checked={quickTuneDraft.thinkingEnabled}
-                onChange={(e) => {
-                  setQuickTuneStatus(null);
-                  setQuickTuneError(null);
-                  setQuickTuneDraft((prev) => ({ ...prev, thinkingEnabled: e.target.checked }));
-                }}
-                disabled={updateInfPresetMut.isPending}
-                className="accent-[var(--color-accent)]"
-              />
-            </label>
-
-            {quickTuneError && <p className="text-[11px] text-red-400">{quickTuneError}</p>}
-
-            <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[var(--color-border)]">
-              <button
-                type="button"
-                onClick={() => {
-                  setRightPanelView("inferencePreset", activeInfPreset.id);
-                  setShowQuickTune(false);
-                }}
-                className="text-[11px] text-[var(--color-text-muted)] hover:text-[var(--color-accent)]">
-                Full Editor
-              </button>
-              <button
-                type="button"
-                disabled={updateInfPresetMut.isPending}
-                onClick={async () => {
-                  setQuickTuneError(null);
-                  setQuickTuneStatus(null);
-                  try {
-                    await updateInfPresetMut.mutateAsync({
-                      id: activeInfPreset.id,
-                      updates: {
-                        temperature: quickTuneDraft.temperature,
-                        minP: quickTuneDraft.minP,
-                        topNSigma: quickTuneDraft.topNSigma,
-                        thinkingEnabled: quickTuneDraft.thinkingEnabled,
-                        reasoningBudget: quickTuneDraft.reasoningBudget,
-                      },
-                    });
-                    setQuickTuneStatus("Saved.");
-                  } catch (err: unknown) {
-                    setQuickTuneError(
-                      err instanceof Error ? err.message : "Failed to save sampling settings.",
-                    );
-                  }
-                }}
-                className="px-3 py-1 rounded bg-[var(--color-accent)] text-white font-semibold hover:opacity-90 disabled:opacity-50">
-                {updateInfPresetMut.isPending ? "Saving…" : "Apply"}
-              </button>
-            </div>
-          </div>
+          <QuickTunePopover
+            activeInfPreset={activeInfPreset}
+            activeInfLabel={activeInfLabel}
+            onOpenFullEditor={handleOpenQuickTuneFullEditor}
+          />
         )}
 
         {showLoraPopover && hasRunningLoras && (
-          <div
-            data-testid="live-lora-menu"
-            className="absolute right-4 top-full z-50 mt-1 w-96 max-w-[calc(100%-2rem)] rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-3 shadow-xl space-y-3 text-xs">
-            <div className="flex items-center justify-between border-b border-[var(--color-border)] pb-1.5">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-text-muted)]">
-                Live LoRA Scales (No Reload)
-              </span>
-              {loraSaveStatus && (
-                <span className="text-[11px] text-[var(--color-success)] font-medium">
-                  {loraSaveStatus}
-                </span>
-              )}
-            </div>
-            <div className="space-y-2.5 max-h-72 overflow-y-auto">
-              {liveLoraAdapters.map((adapter) => {
-                const draftScale = loraDraftScales[adapter.id] ?? adapter.scale;
-                const sliderScale = Math.min(2, Math.max(-2, draftScale));
-                const shortName =
-                  adapter.path
-                    .split(/[/\\]/)
-                    .pop()
-                    ?.replace(/\.gguf$/i, "") || adapter.path;
-                const setDraft = (nextScale: number) => {
-                  setLoraSaveStatus(null);
-                  setLoraSaveError(null);
-                  setLoraDraftScales((prev) => ({ ...prev, [adapter.id]: nextScale }));
-                };
-                return (
-                  <div
-                    key={adapter.id}
-                    className="p-2 rounded border border-[var(--color-border)] bg-[var(--color-bg)] space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <label
-                        htmlFor={`liveLoraScale-${adapter.id}`}
-                        className="font-medium truncate"
-                        title={adapter.path}>
-                        {shortName}
-                      </label>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => setDraft(0)}
-                          className="px-1.5 py-0.5 rounded border border-[var(--color-border)] text-[10px] font-mono hover:border-[var(--color-accent)]"
-                          title="Mute adapter (scale 0)">
-                          0
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDraft(1)}
-                          className="px-1.5 py-0.5 rounded border border-[var(--color-border)] text-[10px] font-mono hover:border-[var(--color-accent)]"
-                          title="Reset adapter scale to 1.0">
-                          1.0
-                        </button>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        aria-label={`Live LoRA scale slider for ${shortName}`}
-                        type="range"
-                        min="-2"
-                        max="2"
-                        step="0.05"
-                        value={sliderScale}
-                        onChange={(e) => setDraft(parseFloat(e.target.value))}
-                        disabled={isGenerating || updateActiveLorasMut.isPending}
-                        className="flex-1"
-                      />
-                      <NumberDraftInput
-                        id={`liveLoraScale-${adapter.id}`}
-                        min={LOAD_PRESET_BOUNDS.loraScale.min}
-                        max={LOAD_PRESET_BOUNDS.loraScale.max}
-                        value={draftScale}
-                        onCommit={(val) => setDraft(val ?? adapter.scale)}
-                        disabled={isGenerating || updateActiveLorasMut.isPending}
-                        className="w-16 bg-[var(--color-surface)] border border-[var(--color-border)] rounded px-1.5 py-0.5 font-mono text-xs text-right"
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-            {loraSaveError && <p className="text-[11px] text-red-400">{loraSaveError}</p>}
-            <div className="flex items-center justify-end gap-2 pt-1 border-t border-[var(--color-border)]">
-              <button
-                type="button"
-                disabled={isGenerating || updateActiveLorasMut.isPending}
-                onClick={async () => {
-                  setLoraSaveError(null);
-                  setLoraSaveStatus(null);
-                  const updates = liveLoraAdapters.map((adapter) => ({
-                    id: adapter.id,
-                    scale: loraDraftScales[adapter.id] ?? adapter.scale,
-                  }));
-                  try {
-                    const latest = await updateActiveLorasMut.mutateAsync(updates);
-                    useAppStore.setState((state) => {
-                      if (!state.loadedConfig?.loraAdapters) return state;
-                      return {
-                        loadedConfig: {
-                          ...state.loadedConfig,
-                          loraAdapters: state.loadedConfig.loraAdapters.map((cfg) => {
-                            const match = latest.find((item) =>
-                              modelPathsMatch(item.path, cfg.path),
-                            );
-                            return match ? { ...cfg, scale: match.scale } : cfg;
-                          }),
-                        },
-                      };
-                    });
-                    setLoraSaveStatus("Applied.");
-                  } catch (err: unknown) {
-                    setLoraSaveError(
-                      err instanceof Error ? err.message : "Failed to apply LoRA scales.",
-                    );
-                  }
-                }}
-                className="px-3 py-1 rounded bg-[var(--color-accent)] text-white font-semibold hover:opacity-90 disabled:opacity-50">
-                {updateActiveLorasMut.isPending ? "Applying…" : "Apply Scales"}
-              </button>
-            </div>
-          </div>
+          <LiveLoraPopover liveLoraAdapters={liveLoraAdapters} isGenerating={isGenerating} />
         )}
       </div>
 
@@ -1707,8 +2066,8 @@ export function ChatView() {
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
-        className="flex-1 min-h-0 overflow-y-auto p-6 scroll-smooth">
-        {messages.length === 0 ? (
+        className="flex-1 min-h-0 overflow-y-auto p-6">
+        {messageCount === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-[var(--color-text-muted)] space-y-6 animate-in fade-in zoom-in duration-700">
             <div className="text-5xl font-bold tracking-tighter text-[var(--color-text-primary)]">
               LlamaForge
@@ -1747,7 +2106,7 @@ export function ChatView() {
         ) : (
           <div className="max-w-4xl mx-auto flex flex-col justify-end min-h-full">
             {/* M10 fix: show a "Load More" button when there are older messages not yet loaded */}
-            {totalMessages > messages.length && (
+            {totalMessages > messageCount && (
               <div className="flex justify-center py-4">
                 <button
                   type="button"
@@ -1756,43 +2115,24 @@ export function ChatView() {
                   className="px-4 py-2 text-xs font-semibold rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] text-[var(--color-text-secondary)] hover:bg-[var(--color-accent)] hover:text-white hover:border-[var(--color-accent)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
                   {isLoadingOlder
                     ? "Loading older messages…"
-                    : `Load ${Math.min(500, totalMessages - messages.length)} older messages`}
+                    : `Load ${Math.min(500, totalMessages - messageCount)} older messages`}
                   <span className="ml-2 text-[var(--color-text-muted)]">
-                    ({messages.length} / {totalMessages})
+                    ({messageCount} / {totalMessages})
                   </span>
                 </button>
               </div>
             )}
             {/* Matched tool results are rendered inside their assistant ToolCard; only orphaned tool rows use ToolResultInline. */}
-            {visibleMessages.map((msg, i, arr) => {
-              const isLatestAsst = msg.role === "assistant" && msg.id === latestAssistantId;
-              const activePending =
-                isLatestAsst && isWaitingForToolApproval ? (pendingToolCallId ?? "__any__") : null;
-              return (
-                <div key={msg.id || i}>
-                  <MessageBubble
-                    bubbleStyle={bubbleStyle}
-                    message={msg}
-                    isStreaming={isGenerating && i === arr.length - 1 && msg.role === "assistant"}
-                    toolResultsByCallId={toolResultsByCallId}
-                    isLatestAssistant={isLatestAsst}
-                    activePendingToolCallId={activePending}
-                    onEdit={handleEdit}
-                    onBranch={handleBranch}
-                    onRegenerate={handleRegenerate}
-                    onContinue={handleContinue}
-                    onDeleteSingle={handleDeleteSingle}
-                    onDelete={handleDelete}
-                    onSwitchSwipe={handleSwitchSwipe}
-                    isSwitchingSwipe={isSwitchingSwipe}
-                  />
-                </div>
-              );
-            })}
-            {orphanedToolMessages.map((toolMsg) => (
-              <ToolResultInline key={toolMsg.id} message={toolMsg} />
-            ))}
-            {requestInFlight && pendingPrompt && (
+            <HistoricalTranscriptList
+              scrollContainerRef={scrollContainerRef}
+              handlers={transcriptHandlers}
+            />
+            <StreamingTailRow
+              bottomRef={bottomRef}
+              isAutoScrollRef={isAutoScrollRef}
+              handlers={transcriptHandlers}
+            />
+            {requestInFlight && pendingPromptId && (
               <div className="flex px-5 py-4 animate-pulse">
                 <div className="flex gap-1 text-[var(--color-accent)] opacity-70">
                   <span
@@ -1807,13 +2147,13 @@ export function ChatView() {
                 </div>
               </div>
             )}
-            {!requestInFlight && pendingPrompt && (
+            {!requestInFlight && pendingPromptId && (
               <div className="flex justify-start px-1 py-2">
                 <button
                   type="button"
                   data-testid="generate-response"
                   disabled={!active}
-                  onClick={() => handleRegenerate(pendingPrompt.id)}
+                  onClick={() => handleRegenerate(pendingPromptId)}
                   title="Generate a model response to this message"
                   className="flex items-center gap-2 px-3 py-1.5 text-xs font-semibold rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] text-[var(--color-text-secondary)] hover:bg-[var(--color-accent)] hover:text-white hover:border-[var(--color-accent)] transition-colors disabled:opacity-50 disabled:pointer-events-none">
                   <RefreshCw size={14} />

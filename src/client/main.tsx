@@ -10,8 +10,6 @@ import { createRoot } from "react-dom/client";
 import { logError } from "./logger";
 import { queryClient } from "./queryClient";
 import { router } from "./routes/index";
-import "katex/dist/katex.min.css";
-import "highlight.js/styles/github-dark.css";
 import "./index.css";
 
 const rootElement = document.getElementById("root");

@@ -14,44 +14,44 @@ import { defineConfig, loadEnv } from "vite";
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, ".", "");
 
-  const manualChunks = (id: string) => {
-    if (!id.includes("node_modules")) return undefined;
-    if (
-      id.includes("@uiw/react-codemirror") ||
-      id.includes("@codemirror") ||
-      id.includes("codemirror")
-    ) {
-      return "codemirror";
-    }
-    if (
-      id.includes("react-markdown") ||
-      id.includes("remark-") ||
-      id.includes("rehype-") ||
-      id.includes("highlight.js") ||
-      id.includes("katex")
-    ) {
-      return "markdown";
-    }
-    if (id.includes("@tanstack")) {
-      return "tanstack";
-    }
-    return "vendor";
-  };
-
   return {
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
-        "@": path.resolve(__dirname, "."),
-        "@shared": path.resolve(__dirname, "./src/shared"),
+        "@": path.resolve(import.meta.dirname, "."),
+        "@shared": path.resolve(import.meta.dirname, "./src/shared"),
       },
     },
     build: {
       outDir: "dist/client",
       emptyOutDir: true,
-      rollupOptions: {
+      rolldownOptions: {
         output: {
-          manualChunks,
+          codeSplitting: {
+            groups: [
+              {
+                name: "react",
+                test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+                priority: 30,
+              },
+              {
+                name: "tanstack",
+                test: /[\\/]node_modules[\\/]@tanstack[\\/]/,
+                priority: 25,
+                includeDependenciesRecursively: false,
+              },
+              {
+                name: "codemirror",
+                test: /[\\/]node_modules[\\/](@uiw[\\/]react-codemirror|@codemirror|@lezer|codemirror|style-mod|w3c-keyname|crelt)[\\/]/,
+                priority: 20,
+              },
+              {
+                name: "markdown",
+                test: /[\\/]node_modules[\\/](react-markdown|remark-|rehype-|highlight\.js|lowlight|katex)[\\/]/,
+                priority: 20,
+              },
+            ],
+          },
         },
       },
     },

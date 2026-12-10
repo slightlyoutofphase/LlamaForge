@@ -28,11 +28,39 @@ const TEXT_LIMIT_MESSAGE = "Calculation result exceeds the 100,000 character lim
 
 const MATRIX_FORMATS: ReadonlySet<string> = new Set(["dense", "sparse"]);
 
+/**
+ * Symbolic, parser-session, and documentation factories that are disabled inside
+ * the calculator sandbox and never needed by `math.evaluate`, excluded from
+ * `create(...)` to cut worker cold-start time.
+ */
+const EXCLUDED_MATHJS_FACTORIES: ReadonlySet<string> = new Set([
+  "createSimplify",
+  "createSimplifyCore",
+  "createSimplifyConstant",
+  "createResolve",
+  "createDerivative",
+  "createRationalize",
+  "createLeafCount",
+  "createHelp",
+  "createHelpClass",
+  "createChain",
+  "createChainClass",
+  "createReviver",
+  "createParser",
+  "createParserClass",
+  "createSymbolicEqual",
+  "createCreateUnit",
+]);
+
 if (!all) {
   throw new Error("mathjs factory map is unavailable.");
 }
 
-const math: MathJsInstance = create(all);
+const filteredFactories = Object.fromEntries(
+  Object.entries(all).filter(([key]) => !EXCLUDED_MATHJS_FACTORIES.has(key)),
+);
+
+const math: MathJsInstance = create(filteredFactories);
 
 /** How long the next evaluation should wait. Armed only by the parent test seam. */
 let nextDelayMs = 0;
@@ -609,6 +637,17 @@ function broadcastShape(left: readonly number[], right: readonly number[]): numb
 }
 
 /**
+ * Fast-path check for primitive scalar operands that can never have matrix or array dimensions.
+ *
+ * @param value - Operand passed to an arithmetic wrapper.
+ * @returns `true` for JS primitives (`number`, `bigint`, `boolean`, `string`).
+ */
+function isPrimitiveScalar(value: unknown): boolean {
+  const t = typeof value;
+  return t === "number" || t === "bigint" || t === "boolean" || t === "string";
+}
+
+/**
  * Rejects elementwise broadcasting operations (`add`, `subtract`, `dotMultiply`,
  * `dotDivide`, `dotPow`) whose broadcasted result would exceed the element cap.
  *
@@ -616,6 +655,14 @@ function broadcastShape(left: readonly number[], right: readonly number[]): numb
  * @throws When the broadcasted output exceeds {@link MAX_RESULT_ELEMENTS}.
  */
 function assertBroadcastAllowed(args: readonly unknown[]): void {
+  let allScalar = true;
+  for (let i = 0; i < args.length; i++) {
+    if (!isPrimitiveScalar(args[i])) {
+      allScalar = false;
+      break;
+    }
+  }
+  if (allScalar) return;
   let shape: number[] = [];
   for (const arg of args) {
     shape = broadcastShape(shape, operandShape(arg));
@@ -659,6 +706,14 @@ function multiplyPairShape(left: readonly number[], right: readonly number[]): n
  */
 function assertMultiplyAllowed(args: readonly unknown[]): void {
   if (args.length === 0) return;
+  let allScalar = true;
+  for (let i = 0; i < args.length; i++) {
+    if (!isPrimitiveScalar(args[i])) {
+      allScalar = false;
+      break;
+    }
+  }
+  if (allScalar) return;
   let currentShape = operandShape(args[0]);
   if (currentShape.length > 0) {
     assertElementCount(productOfDimensions(currentShape));
@@ -683,6 +738,7 @@ function assertMultiplyAllowed(args: readonly unknown[]): void {
  * @throws When the matrix division result would exceed {@link MAX_RESULT_ELEMENTS}.
  */
 function assertDivideAllowed(args: readonly unknown[]): void {
+  if (isPrimitiveScalar(args[0]) && isPrimitiveScalar(args[1])) return;
   const left = operandShape(args[0]);
   const right = operandShape(args[1]);
   if (left.length > 0) {

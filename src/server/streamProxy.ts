@@ -8,7 +8,7 @@
 import { createDefaultInferenceSampling } from "../shared/defaults";
 import { contextOccupancyTokens, readPromptCacheCounts } from "../shared/generationMetrics";
 import { resolveInferencePreset } from "../shared/inferencePresetResolve";
-import type { Attachment, ChatMessage, WsStopFrame } from "../shared/types";
+import type { Attachment, ChatMessage, WsStopFrame, WsTokenFrame } from "../shared/types";
 import { cancelActiveAutoname } from "./autoname";
 import {
   applyAssistantStreamDelta,
@@ -39,7 +39,7 @@ import {
 import { runToolCallLoop } from "./inference/toolLoop";
 import { getActiveThinkingTagOverride, getServerStatus } from "./llamaServer";
 import { logDebug, logError, logWarn } from "./logger";
-import { type ProcessedAttachment, processUpload } from "./multimodal";
+import { type ProcessedAttachment, processUpload, resolveStoredAttachmentPath } from "./multimodal";
 import { ContextOverflowError } from "./overflow";
 import {
   addMessage,
@@ -57,7 +57,7 @@ import {
   type PromptTool,
   withSystemPrompt,
 } from "./promptPayload";
-import { ensureSlotRestoredForChat, saveSlotCacheForChat } from "./slotCache";
+import { ensureSlotRestoredForChat, scheduleSlotCacheSaveForChat } from "./slotCache";
 import { cancelPendingApprovals } from "./tools";
 import { broadcast } from "./wsHub";
 
@@ -175,8 +175,8 @@ function buildAllowedToolNames(requestTools: readonly PromptTool[] | undefined):
  */
 function rollbackUserMessage(userMessageId: string): void {
   const db = getDb();
-  db.prepare("DELETE FROM attachments WHERE message_id = ?").run(userMessageId);
-  db.prepare("DELETE FROM messages WHERE id = ?").run(userMessageId);
+  db.query("DELETE FROM attachments WHERE message_id = ?").run(userMessageId);
+  db.query("DELETE FROM messages WHERE id = ?").run(userMessageId);
 }
 
 /**
@@ -348,15 +348,42 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
       userMessageInserted = true;
     }
 
+    const cleanupUploadedFiles = async (): Promise<void> => {
+      if (processedAttachments.length === 0) return;
+      await Promise.all(
+        processedAttachments.map(async (att) => {
+          const abs = resolveStoredAttachmentPath(att.filePath);
+          if (abs) {
+            await Bun.file(abs)
+              .delete()
+              .catch(() => {});
+          }
+        }),
+      );
+    };
+
     try {
-      for (const file of attachments) {
+      if (attachments.length > 0) {
         if (abortController.signal.aborted) {
           throw new Error("Generation cancelled.");
         }
-        const arr = await file.arrayBuffer();
-        processedAttachments.push(
-          await processUpload(chatId, userMessageId, file.name, file.type, arr),
+        const uploadResults = await Promise.allSettled(
+          attachments.map((file) =>
+            processUpload(chatId, userMessageId, file.name, file.type, file),
+          ),
         );
+        let firstError: unknown;
+        for (const result of uploadResults) {
+          if (result.status === "fulfilled") {
+            processedAttachments.push(result.value);
+          } else if (firstError === undefined) {
+            firstError = result.reason;
+          }
+        }
+        if (firstError !== undefined) {
+          await cleanupUploadedFiles();
+          throw firstError;
+        }
       }
     } catch (err) {
       if (userMessageInserted) {
@@ -375,6 +402,7 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
     }
 
     if (abortController.signal.aborted) {
+      await cleanupUploadedFiles();
       if (userMessageInserted) {
         rollbackUserMessage(userMessageId);
         userMessageInserted = false;
@@ -557,22 +585,58 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
       const timeoutSeconds = settings.requestTimeoutSeconds ?? 60;
       const timeoutMs = timeoutSeconds === 0 ? 0 : timeoutSeconds * 1000;
       let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
+      let lastActivityAt = 0;
 
       /**
-       * Arms the inactivity timeout after a chunk has arrived.
-       *
-       * The timer stays disarmed until the first SSE chunk so prompt evaluation
-       * silence is never misclassified as a stalled stream.
+       * Cancels any armed inactivity timer before awaiting non-stream phases
+       * (such as interactive tool approval) or cleaning up after termination.
        *
        * @returns No return value.
        */
-      const resetInactivityTimer = () => {
+      const clearInactivityTimer = () => {
+        if (inactivityTimer) {
+          clearTimeout(inactivityTimer);
+          inactivityTimer = undefined;
+        }
+      };
+
+      /**
+       * Schedules a single self-rescheduling inactivity deadline check so steady
+       * token streams avoid `clearTimeout`/`setTimeout` churn on every chunk.
+       *
+       * @param delayMs - Remaining milliseconds until the inactivity threshold expires.
+       * @returns No return value.
+       */
+      const scheduleInactivityCheck = (delayMs: number) => {
         if (timeoutMs <= 0) return;
-        if (inactivityTimer) clearTimeout(inactivityTimer);
         inactivityTimer = setTimeout(() => {
-          logWarn(`Generation inactivity timeout for generation ${generationId} (${timeoutMs}ms)`);
-          abortGeneration(generationId, "timeout");
-        }, timeoutMs);
+          inactivityTimer = undefined;
+          const elapsed = Date.now() - lastActivityAt;
+          if (elapsed >= timeoutMs) {
+            logWarn(
+              `Generation inactivity timeout for generation ${generationId} (${timeoutMs}ms)`,
+            );
+            abortGeneration(generationId, "timeout");
+          } else {
+            scheduleInactivityCheck(Math.max(1, timeoutMs - elapsed));
+          }
+        }, delayMs);
+      };
+
+      /**
+       * Records stream output activity and arms the inactivity timer once.
+       *
+       * The timer stays disarmed until the first SSE output chunk so prompt
+       * evaluation silence is never misclassified as a stalled stream.
+       *
+       * @returns No return value.
+       */
+      const markStreamActivity = () => {
+        if (timeoutMs <= 0) return;
+        lastActivityAt = Date.now();
+        if (!inactivityTimer) {
+          scheduleInactivityCheck(timeoutMs);
+        }
       };
 
       let res: Response;
@@ -664,7 +728,6 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
       try {
         while (true) {
           const { done, value } = await reader.read();
-          if (inactivityTimer) clearTimeout(inactivityTimer);
 
           const chunk = value ? decoder.decode(value, { stream: true }) : "";
           const flushed = done ? decoder.decode() : "";
@@ -674,6 +737,13 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
           }
 
           let shouldStop = false;
+          let pendingTokenFrame: WsTokenFrame | null = null;
+          const flushPendingTokenFrame = () => {
+            if (pendingTokenFrame !== null) {
+              broadcast(pendingTokenFrame);
+              pendingTokenFrame = null;
+            }
+          };
 
           for (const parsed of events) {
             const progress = parsed.prompt_progress;
@@ -694,6 +764,7 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
                   : 0;
               const now = Date.now();
               if (processed === 0 || processed >= total || now - lastProgressBroadcastAt >= 100) {
+                flushPendingTokenFrame();
                 lastProgressBroadcastAt = now;
                 broadcast({
                   type: "prompt_progress",
@@ -768,26 +839,58 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
                   parsed.timings.predicted_per_second > 0
                     ? parsed.timings.predicted_per_second
                     : undefined;
-                broadcast({
-                  type: "token",
-                  chatId,
-                  messageId: assistantMessageId,
-                  generationId,
-                  delta: contentDelta,
-                  thinkingDelta: thinkingDelta || undefined,
-                  ...(contentOffset !== undefined ? { contentOffset } : {}),
-                  ...(thinkingOffset !== undefined ? { thinkingOffset } : {}),
-                  ...(liveTokensCached !== undefined ? { tokensCached: liveTokensCached } : {}),
-                  promptTokens: livePromptTokens,
-                  contextSize: ctxSize,
-                  ...(livePredictedTokens !== undefined
-                    ? { predictedTokens: livePredictedTokens }
-                    : {}),
-                  ...(liveTokensPerSecond !== undefined
-                    ? { tokensPerSecond: liveTokensPerSecond }
-                    : {}),
-                  ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
-                });
+
+                if (pendingTokenFrame === null) {
+                  const frame: WsTokenFrame = {
+                    type: "token",
+                    chatId,
+                    messageId: assistantMessageId,
+                    generationId,
+                    delta: contentDelta,
+                    promptTokens: livePromptTokens,
+                    contextSize: ctxSize,
+                  };
+                  if (thinkingDelta) frame.thinkingDelta = thinkingDelta;
+                  if (contentOffset !== undefined) frame.contentOffset = contentOffset;
+                  if (thinkingOffset !== undefined) frame.thinkingOffset = thinkingOffset;
+                  if (liveTokensCached !== undefined) frame.tokensCached = liveTokensCached;
+                  if (livePredictedTokens !== undefined)
+                    frame.predictedTokens = livePredictedTokens;
+                  if (liveTokensPerSecond !== undefined) {
+                    frame.tokensPerSecond = liveTokensPerSecond;
+                  }
+                  if (thinkingDurationMs !== undefined) {
+                    frame.thinkingDurationMs = thinkingDurationMs;
+                  }
+                  pendingTokenFrame = frame;
+                } else {
+                  if (contentDelta) {
+                    if (pendingTokenFrame.contentOffset === undefined) {
+                      pendingTokenFrame.contentOffset = contentOffset;
+                    }
+                    pendingTokenFrame.delta += contentDelta;
+                  }
+                  if (thinkingDelta) {
+                    if (pendingTokenFrame.thinkingOffset === undefined) {
+                      pendingTokenFrame.thinkingOffset = thinkingOffset;
+                    }
+                    pendingTokenFrame.thinkingDelta =
+                      (pendingTokenFrame.thinkingDelta ?? "") + thinkingDelta;
+                  }
+                  pendingTokenFrame.promptTokens = livePromptTokens;
+                  if (liveTokensCached !== undefined) {
+                    pendingTokenFrame.tokensCached = liveTokensCached;
+                  }
+                  if (livePredictedTokens !== undefined) {
+                    pendingTokenFrame.predictedTokens = livePredictedTokens;
+                  }
+                  if (liveTokensPerSecond !== undefined) {
+                    pendingTokenFrame.tokensPerSecond = liveTokensPerSecond;
+                  }
+                  if (thinkingDurationMs !== undefined) {
+                    pendingTokenFrame.thinkingDurationMs = thinkingDurationMs;
+                  }
+                }
               }
 
               if (Date.now() - lastFlushTime > 1000) {
@@ -800,6 +903,8 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
             if (useTools && finishReason === "tool_calls") {
               const toolCalls = finalizeAccumulatedToolCalls(accumulatedToolCalls);
               if (toolCalls.length > 0) {
+                flushPendingTokenFrame();
+                clearInactivityTimer();
                 const toolTimings = parsed.timings || EMPTY_TIMINGS;
                 const loopOutcome = await runToolCallLoop({
                   chatId,
@@ -821,6 +926,8 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
             }
 
             if (finishReason) {
+              flushPendingTokenFrame();
+              clearInactivityTimer();
               const timings = parsed.timings || EMPTY_TIMINGS;
               let stopReason: WsStopFrame["stopReason"] = "eos";
               if (finishReason === "length") stopReason = "max_tokens";
@@ -844,7 +951,7 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
                   contextOccupancyTokens(timings),
                   promptTokensCount + (timings.predicted_n || 0),
                 );
-                void saveSlotCacheForChat({
+                scheduleSlotCacheSaveForChat({
                   chatId,
                   port: serverPort,
                   serverConfig: server.config ?? null,
@@ -856,9 +963,11 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
             }
           }
 
+          flushPendingTokenFrame();
+
           if (shouldStop || done) break;
           if (hasReceivedGenerationOutput) {
-            resetInactivityTimer();
+            markStreamActivity();
           }
         }
 
@@ -908,7 +1017,7 @@ export async function proxyCompletion(params: ProxyCompletionParams): Promise<st
           finalizer.finalizeInterrupted(message);
         }
       } finally {
-        if (inactivityTimer) clearTimeout(inactivityTimer);
+        clearInactivityTimer();
         await reader.cancel().catch(() => {});
         cancelPendingApprovals(chatId, "cancelled", generationId);
         activeGenerations.delete(generationId);

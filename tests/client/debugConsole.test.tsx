@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, mock } from "bun:test";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import * as React from "react";
 import { ConsoleLog } from "../../src/client/ConsoleLog";
+import { useLogStore } from "../../src/client/logStore";
 import { useAppStore } from "../../src/client/store";
 import { useUiStore } from "../../src/client/uiStore";
 
@@ -19,6 +20,7 @@ mock.module("react", () => ({
 describe("debugConsole", () => {
   afterEach(() => {
     cleanup();
+    useLogStore.setState({ logs: [], logStartSeq: 0 });
   });
 
   it("renders empty console state when visible", async () => {
@@ -30,7 +32,7 @@ describe("debugConsole", () => {
 
   it("virtualizes large log lists", async () => {
     useUiStore.setState({ isConsoleVisible: true });
-    useAppStore.setState({
+    useLogStore.setState({
       logs: Array.from({ length: 200 }, (_, index) => `[info] line-${index}`),
     });
 
@@ -60,7 +62,7 @@ describe("debugConsole", () => {
 
   it("follows new lines only while the viewport is at the bottom", async () => {
     useUiStore.setState({ isConsoleVisible: true });
-    useAppStore.setState({ logs: ["[info] one"] });
+    useLogStore.setState({ logs: ["[info] one"] });
     render(<ConsoleLog />);
 
     const viewport = document.querySelector(".overflow-y-auto");
@@ -82,7 +84,7 @@ describe("debugConsole", () => {
     fireEvent.scroll(viewport);
     assignments.length = 0;
     await act(async () => {
-      useAppStore.setState({ logs: ["[info] one", "[info] two"] });
+      useLogStore.setState({ logs: ["[info] one", "[info] two"] });
     });
     expect(assignments).toEqual([]);
 
@@ -90,14 +92,14 @@ describe("debugConsole", () => {
     fireEvent.scroll(viewport);
     assignments.length = 0;
     await act(async () => {
-      useAppStore.setState({ logs: ["[info] one", "[info] two", "[info] three"] });
+      useLogStore.setState({ logs: ["[info] one", "[info] two", "[info] three"] });
     });
     expect(assignments).toEqual([1000]);
   });
 
   it("clamps scrollTop when filtering shrinks a scrolled-up log list", async () => {
     useUiStore.setState({ isConsoleVisible: true });
-    useAppStore.setState({
+    useLogStore.setState({
       logs: [
         ...Array.from({ length: 199 }, (_, index) => `[info] filler-${index}`),
         "[error] needle-failure",

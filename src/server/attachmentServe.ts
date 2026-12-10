@@ -148,14 +148,19 @@ function isMultiByteRange(rangeHeader: string): boolean {
 export async function serveAttachmentFile(
   absPath: string,
   request: Request,
-  options?: { downloadName?: string | null | undefined },
+  options?: {
+    downloadName?: string | null | undefined;
+    resolveDownloadName?: (() => string | null) | undefined;
+  },
 ): Promise<Response> {
   const file = Bun.file(absPath);
   if (!(await file.exists())) {
     return new Response("Not Found", { status: 404 });
   }
 
-  const cleanedName = (options?.downloadName ?? "").replace(/["\r\n]/g, "").trim();
+  const rawDownloadName =
+    options?.downloadName !== undefined ? options.downloadName : options?.resolveDownloadName?.();
+  const cleanedName = (rawDownloadName ?? "").replace(/["\r\n]/g, "").trim();
   const fileName = cleanedName || path.basename(absPath);
   const mimeType = resolveAttachmentMime(absPath, file.type || "application/octet-stream");
   const size = file.size;

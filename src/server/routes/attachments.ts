@@ -92,11 +92,7 @@ export async function handleAttachmentRoutes(req: Request, url: URL): Promise<Re
     return badRequest("Invalid attachment path.");
   }
 
-  const file = Bun.file(absPath);
-  if (await file.exists()) {
-    return serveAttachmentFile(absPath, req, {
-      downloadName: lookupAttachmentFileName(attachPath),
-    });
-  }
-  return new Response("Not Found", { status: 404 });
+  return serveAttachmentFile(absPath, req, {
+    resolveDownloadName: () => lookupAttachmentFileName(attachPath),
+  });
 }

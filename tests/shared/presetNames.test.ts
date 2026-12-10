@@ -11,6 +11,7 @@ import {
   autoPresetName,
   duplicatePresetName,
   modelOptionLabel,
+  modelOptionLabels,
   preferredDefaultId,
   presetListLabel,
   presetMenuLabels,
@@ -151,5 +152,16 @@ describe("preset names", () => {
       resolveStoredPresetName("Default (from GGUF) for Aura", "Aura-Q4_K_S", ["Aura-Q8_0"]),
     ).toBe("Aura-Q4_K_S");
     expect(resolveStoredPresetName("Same", "Custom", ["Same"])).toBe("Same (2)");
+  });
+  it("batch-computes modelOptionLabels identically to modelOptionLabel across single, multi-quant, and colliding stems", () => {
+    const colliding = [
+      ...models,
+      { modelName: "Dup", primaryPath: "/a/same.gguf" },
+      { modelName: "Dup", primaryPath: "/b/same.gguf" },
+    ];
+    const batch = modelOptionLabels(colliding);
+    for (const model of colliding) {
+      expect(batch.get(model.primaryPath)).toBe(modelOptionLabel(model, colliding));
+    }
   });
 });

@@ -4,47 +4,24 @@
  * Handles markdown rendering, tool call cards, thinking blocks, and message action toolbars.
  */
 
+import "katex/dist/katex.min.css";
+import "highlight.js/styles/github-dark.css";
 import { Check, ChevronLeft, ChevronRight, FileText, Loader2, X } from "lucide-react";
-import React, { useEffect, useRef, useState } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
-import rehypeHighlight from "rehype-highlight";
-import rehypeKatex from "rehype-katex";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
+import React, { memo, useCallback, useEffect, useRef, useState } from "react";
 import { isExtractedVideoAudioAttachment } from "../../../shared/extractedAudio";
 import { isThinkingTraceLive } from "../../../shared/thinkingDisplay";
-import { parseToolCallsJson } from "../../../shared/toolCalls";
+import { type ParsedToolCall, parseToolCallsJson } from "../../../shared/toolCalls";
 import type { ChatMessage } from "../../../shared/types";
 import { useAppStore } from "../../store";
+import { SAFE_MARKDOWN_COMPONENTS, StreamingMarkdown, useThrottledValue } from "./markdownPipeline";
 import { MessageActions } from "./MessageActions";
 import { ResponseStatusBar } from "./ResponseStatusBar";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCard } from "./ToolCard";
 
-const REMARK_PLUGINS = [remarkGfm, remarkMath];
-const REHYPE_PLUGINS = [rehypeHighlight, rehypeKatex];
-const STREAMING_REHYPE_PLUGINS = [rehypeKatex];
-const STREAMING_MARKDOWN_INTERVAL_MS = 200;
+export { SAFE_MARKDOWN_COMPONENTS };
 
-/**
- * Custom Markdown element renderers that harden links and prevent offline
- * exfiltration via automatic external image fetches inside LLM output.
- */
-export const SAFE_MARKDOWN_COMPONENTS: Components = {
-  a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
-  img: ({ node: _node, src, alt, ...props }) => {
-    if (typeof src === "string" && src.startsWith("/api/attachments/")) {
-      return <img {...props} src={src} alt={alt ?? ""} referrerPolicy="no-referrer" />;
-    }
-    return (
-      <span
-        data-testid="blocked-external-image"
-        className="inline-block rounded border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-2 py-0.5 text-xs font-mono text-[var(--color-text-muted)]">
-        {alt ? `[External image blocked: ${alt}]` : "[External image blocked]"}
-      </span>
-    );
-  },
-};
+const STREAMING_MARKDOWN_INTERVAL_MS = 200;
 
 /**
  * Memoized assistant Markdown renderer so toggling unrelated bubble state
@@ -61,15 +38,9 @@ const AssistantMarkdownBody = React.memo(function AssistantMarkdownBody({
   content: string;
   isStreaming: boolean;
 }) {
-  const rehypePlugins = isStreaming ? STREAMING_REHYPE_PLUGINS : REHYPE_PLUGINS;
   return (
     <div className="prose max-w-none prose-p:leading-relaxed prose-pre:bg-[#11111b] prose-pre:border prose-pre:border-[var(--color-border)] prose-pre:rounded-xl">
-      <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={rehypePlugins}
-        components={SAFE_MARKDOWN_COMPONENTS}>
-        {content}
-      </ReactMarkdown>
+      <StreamingMarkdown content={content} isStreaming={isStreaming} highlight={true} />
       {isStreaming ? (
         <span
           aria-hidden="true"
@@ -81,43 +52,6 @@ const AssistantMarkdownBody = React.memo(function AssistantMarkdownBody({
     </div>
   );
 });
-
-/**
- * Returns `value` immediately, then at most once per `intervalMs` while `enabled` is set.
- *
- * Disabling the throttle publishes the latest value on the next render.
- *
- * @param value - Latest source value.
- * @param intervalMs - Minimum time between published updates while enabled.
- * @param enabled - When false, `value` is returned without delay.
- * @returns The value to render.
- */
-function useThrottledValue<T>(value: T, intervalMs: number, enabled: boolean): T {
-  const [shown, setShown] = useState(value);
-  const latest = useRef(value);
-  const lastFlush = useRef(0);
-  latest.current = value;
-
-  useEffect(() => {
-    if (!enabled) {
-      setShown(value);
-      return;
-    }
-    const elapsed = Date.now() - lastFlush.current;
-    if (lastFlush.current === 0 || elapsed >= intervalMs) {
-      lastFlush.current = Date.now();
-      setShown(value);
-      return;
-    }
-    const handle = setTimeout(() => {
-      lastFlush.current = Date.now();
-      setShown(latest.current);
-    }, intervalMs - elapsed);
-    return () => clearTimeout(handle);
-  }, [value, intervalMs, enabled]);
-
-  return enabled ? shown : value;
-}
 
 /**
  * Copies text using the clipboard API, falling back to a hidden textarea when
@@ -220,12 +154,13 @@ function hasSameAttachments(
  */
 function hasSameToolResults(
   toolCallsJson: string | undefined,
+  parsedToolCalls: readonly ParsedToolCall[] | null | undefined,
   prevMap: ReadonlyMap<string, ChatMessage> | undefined,
   nextMap: ReadonlyMap<string, ChatMessage> | undefined,
 ): boolean {
   if (prevMap === nextMap) return true;
   if (!toolCallsJson) return true;
-  const calls = parseToolCallsJson(toolCallsJson);
+  const calls = parsedToolCalls !== undefined ? parsedToolCalls : parseToolCallsJson(toolCallsJson);
   if (!calls || calls.length === 0) return true;
   return calls.every((call) => prevMap?.get(call.id) === nextMap?.get(call.id));
 }
@@ -272,9 +207,131 @@ export function resolveVideoAttachmentSrc(
  */
 export function resolveEditableMessageContent(message: ChatMessage): string {
   if (message.content.length > 0) return message.content;
-  if (message.thinkingContent?.trim()) return "";
+  if (message.thinkingContent && /\S/.test(message.thinkingContent)) return "";
   return message.rawContent || "";
 }
+
+/**
+ * Isolated video attachment player that subscribes to `isGenerating` only when a
+ * message actually carries a video attachment, keeping non-video bubbles free of
+ * store subscriptions.
+ *
+ * @param props - Attachment file path relative to the app data root.
+ * @returns Inline video element whose `src` is omitted during active generation.
+ */
+const VideoAttachment = memo(function VideoAttachment({ filePath }: { filePath: string }) {
+  const isGenerating = useAppStore((state) => state.isGenerating);
+  const videoSrc = resolveVideoAttachmentSrc(filePath, isGenerating);
+  return (
+    <video
+      {...(videoSrc ? { src: videoSrc } : {})}
+      controls
+      playsInline
+      preload="none"
+      data-testid="chat-video-attachment"
+      className="max-h-32 rounded-xl border border-[var(--color-border)] object-contain bg-black/20">
+      <track kind="captions" label="No captions available" />
+    </video>
+  );
+});
+
+/**
+ * Isolated footer leaf containing swipe controls and {@link MessageActions}.
+ *
+ * Subscribing to `isGenerating` and `isSyncingHistory` here prevents historical
+ * {@link MessageBubble} shells from re-rendering whenever generation starts or stops.
+ *
+ * @param props - Message identity, role, swipe metadata, and action callbacks.
+ * @returns The rendered footer toolbar row.
+ */
+const BubbleFooterActions = memo(function BubbleFooterActions({
+  messageId,
+  role,
+  swipeCount,
+  activeSwipeIndex,
+  isSwitchingSwipe,
+  onCopy,
+  onEdit,
+  onBranch,
+  onRegenerate,
+  onContinue,
+  onDeleteSingle,
+  onDelete,
+  onSwitchSwipe,
+}: {
+  messageId: string;
+  role: ChatMessage["role"];
+  swipeCount: number;
+  activeSwipeIndex: number;
+  isSwitchingSwipe: boolean;
+  onCopy: () => void;
+  onEdit: () => void;
+  onBranch: (id: string) => void;
+  onRegenerate: (id: string) => void;
+  onContinue: (id: string) => void;
+  onDeleteSingle?: ((id: string) => void) | undefined;
+  onDelete: (id: string) => void;
+  onSwitchSwipe?: ((id: string, delta: -1 | 1) => void) | undefined;
+}) {
+  const isGenerating = useAppStore((state) => state.isGenerating);
+  const isSyncingHistory = useAppStore((state) => state.isSyncingHistory);
+  const locked = isGenerating || isSyncingHistory || isSwitchingSwipe;
+
+  const handleBranch = useCallback(() => onBranch(messageId), [messageId, onBranch]);
+  const handleRegenerate = useCallback(() => onRegenerate(messageId), [messageId, onRegenerate]);
+  const handleContinue = useCallback(() => onContinue(messageId), [messageId, onContinue]);
+  const handleDeleteSingle = useCallback(
+    () => onDeleteSingle?.(messageId),
+    [messageId, onDeleteSingle],
+  );
+  const handleDelete = useCallback(() => onDelete(messageId), [messageId, onDelete]);
+
+  return (
+    <div
+      className={`mt-2 flex items-center gap-2 max-w-[85%] ${role === "user" ? "ml-auto justify-end" : "justify-start"}`}>
+      {role === "assistant" && swipeCount > 1 && onSwitchSwipe && (
+        <div
+          data-testid="swipe-controls"
+          className="inline-flex items-center gap-0.5 bg-[var(--color-bg)]/95 border border-[var(--color-border)] rounded-lg p-0.5 shadow-sm text-xs font-mono text-[var(--color-text-secondary)]">
+          <button
+            type="button"
+            aria-label="Previous response"
+            title="Previous response"
+            disabled={locked || activeSwipeIndex <= 0}
+            onClick={() => onSwitchSwipe(messageId, -1)}
+            className="p-1 rounded hover:bg-[var(--color-surface)] hover:text-[var(--color-text-primary)] disabled:opacity-30 disabled:pointer-events-none">
+            <ChevronLeft size={13} />
+          </button>
+          <span className="px-1.5 select-none">
+            {activeSwipeIndex + 1} / {swipeCount}
+          </span>
+          <button
+            type="button"
+            aria-label="Next response"
+            title="Next response"
+            disabled={locked || activeSwipeIndex >= swipeCount - 1}
+            onClick={() => onSwitchSwipe(messageId, 1)}
+            className="p-1 rounded hover:bg-[var(--color-surface)] hover:text-[var(--color-text-primary)] disabled:opacity-30 disabled:pointer-events-none">
+            <ChevronRight size={13} />
+          </button>
+        </div>
+      )}
+      <MessageActions
+        role={role}
+        locked={locked}
+        onCopy={onCopy}
+        onEdit={onEdit}
+        onBranch={handleBranch}
+        onRegenerate={
+          role === "assistant" || (role === "user" && !isGenerating) ? handleRegenerate : undefined
+        }
+        onContinue={role === "assistant" ? handleContinue : undefined}
+        onDeleteSingle={onDeleteSingle ? handleDeleteSingle : undefined}
+        onDelete={handleDelete}
+      />
+    </div>
+  );
+});
 
 /**
  * Isolated leaf indicator shown above an empty streaming assistant bubble while
@@ -313,6 +370,8 @@ interface MessageBubbleProps {
   bubbleStyle?: "bubble" | "flat" | "compact";
   /** Whether this message is currently being streamed/written by the assistant. */
   isStreaming?: boolean;
+  /** Pre-parsed assistant tool calls from the parent transcript cache, avoiding duplicate JSON.parse. */
+  parsedToolCalls?: readonly ParsedToolCall[] | null | undefined;
   /** Precomputed map from `toolCallId` to its tool-result message. */
   toolResultsByCallId?: ReadonlyMap<string, ChatMessage>;
   /** Whether this message is the latest assistant message in the chat. */
@@ -355,6 +414,7 @@ export const MessageBubble = React.memo(
     message,
     bubbleStyle = "bubble",
     isStreaming,
+    parsedToolCalls,
     toolResultsByCallId,
     isLatestAssistant,
     activePendingToolCallId,
@@ -367,20 +427,18 @@ export const MessageBubble = React.memo(
     onSwitchSwipe,
     isSwitchingSwipe = false,
   }: MessageBubbleProps) {
-    const approveToolCall = useAppStore((state) => state.approveToolCall);
-    const isGenerating = useAppStore((state) => state.isGenerating);
-    const isSyncingHistory = useAppStore((state) => state.isSyncingHistory);
     const [isEditing, setIsEditing] = useState(false);
     const [isSavingEdit, setIsSavingEdit] = useState(false);
     const [editContent, setEditContent] = useState(() => resolveEditableMessageContent(message));
 
     const toolCalls = React.useMemo(
-      () => parseToolCallsJson(message.toolCallsJson),
-      [message.toolCallsJson],
+      () =>
+        parsedToolCalls !== undefined ? parsedToolCalls : parseToolCallsJson(message.toolCallsJson),
+      [message.toolCallsJson, parsedToolCalls],
     );
 
     const textareaRef = useRef<HTMLTextAreaElement>(null);
-    const hasThinking = Boolean(message.thinkingContent?.trim());
+    const hasThinking = Boolean(message.thinkingContent && /\S/.test(message.thinkingContent));
     const renderedContent = message.content || (hasThinking ? "" : message.rawContent) || "";
     const markdownContent = useThrottledValue(
       renderedContent,
@@ -388,6 +446,21 @@ export const MessageBubble = React.memo(
       Boolean(isStreaming),
     );
     const metrics = message.metrics;
+    const messageRef = useRef(message);
+    messageRef.current = message;
+    const renderedContentRef = useRef(renderedContent);
+    renderedContentRef.current = renderedContent;
+    const toolCallsRef = useRef(toolCalls);
+    toolCallsRef.current = toolCalls;
+    const handleApproveToolCall = useCallback(
+      (id: string, args?: string) =>
+        useAppStore.getState().approveToolCall(message.id, id, true, args),
+      [message.id],
+    );
+    const handleRejectToolCall = useCallback(
+      (id: string) => useAppStore.getState().approveToolCall(message.id, id, false),
+      [message.id],
+    );
     const wrapperSpacingClass = bubbleStyle === "compact" ? "my-3" : "my-6";
     const bubbleClassName =
       bubbleStyle === "compact"
@@ -417,8 +490,8 @@ export const MessageBubble = React.memo(
      *
      * @returns No return value.
      */
-    const beginEditing = () => {
-      if (toolCalls && toolCalls.length > 0) {
+    const beginEditing = useCallback(() => {
+      if (toolCallsRef.current && toolCallsRef.current.length > 0) {
         if (
           !window.confirm(
             "WARNING: This message contains resolved tool calls. Editing it will invalidate downstream tool bindings. Continue?",
@@ -427,23 +500,24 @@ export const MessageBubble = React.memo(
           return;
         }
       }
-      setEditContent(resolveEditableMessageContent(message));
+      setEditContent(resolveEditableMessageContent(messageRef.current));
       setIsEditing(true);
-    };
+    }, []);
 
     /**
      * Copies the visible message content to the clipboard.
      *
      * @returns No return value.
      */
-    const handleCopy = async () => {
-      const copied = await copyTextToClipboard(renderedContent);
-      if (!copied) {
-        useAppStore
-          .getState()
-          .addNotification("Copy failed. Clipboard access is unavailable.", "error");
-      }
-    };
+    const handleCopy = useCallback(() => {
+      void copyTextToClipboard(renderedContentRef.current).then((copied) => {
+        if (!copied) {
+          useAppStore
+            .getState()
+            .addNotification("Copy failed. Clipboard access is unavailable.", "error");
+        }
+      });
+    }, []);
 
     /**
      * Persists an edited message when the edited content changed.
@@ -490,6 +564,8 @@ export const MessageBubble = React.memo(
                     key={att.id}
                     src={`/api/attachments/${encodeAttachmentPath(att.filePath)}`}
                     alt={att.fileName}
+                    loading="lazy"
+                    decoding="async"
                     className="max-h-32 rounded-xl border border-[var(--color-border)] object-contain bg-black/20"
                     referrerPolicy="no-referrer"
                   />
@@ -501,25 +577,14 @@ export const MessageBubble = React.memo(
                     key={att.id}
                     src={`/api/attachments/${encodeAttachmentPath(att.filePath)}`}
                     controls
+                    preload="none"
                     className="h-10 border border-[var(--color-border)] rounded-full">
                     <track kind="captions" />
                   </audio>
                 );
               }
               if (att.filePath && att.mimeType.startsWith("video/")) {
-                const videoSrc = resolveVideoAttachmentSrc(att.filePath, isGenerating);
-                return (
-                  <video
-                    key={att.id}
-                    {...(videoSrc ? { src: videoSrc } : {})}
-                    controls
-                    playsInline
-                    preload="none"
-                    data-testid="chat-video-attachment"
-                    className="max-h-32 rounded-xl border border-[var(--color-border)] object-contain bg-black/20">
-                    <track kind="captions" label="No captions available" />
-                  </video>
-                );
+                return <VideoAttachment key={att.id} filePath={att.filePath} />;
               }
               if (att.filePath) {
                 return (
@@ -604,6 +669,7 @@ export const MessageBubble = React.memo(
               !(toolCalls && toolCalls.length > 0) && <PrefillStatusIndicator />}
             {message.role === "assistant" && hasThinking && (
               <ThinkingBlock
+                messageId={message.id}
                 content={message.thinkingContent ?? ""}
                 isLive={isThinkingTraceLive(
                   !!isStreaming,
@@ -662,71 +728,28 @@ export const MessageBubble = React.memo(
                 resultMsg={precomputedResult}
                 isLatestAssistant={isLatestAssistant}
                 isPendingApproval={precomputedPending}
-                onApprove={(id, args) => approveToolCall(message.id, id, true, args)}
-                onReject={(id) => approveToolCall(message.id, id, false)}
+                onApprove={handleApproveToolCall}
+                onReject={handleRejectToolCall}
               />
             );
           })}
 
         {!isEditing && (
-          <div
-            className={`mt-2 flex items-center gap-2 max-w-[85%] ${message.role === "user" ? "ml-auto justify-end" : "justify-start"}`}>
-            {message.role === "assistant" &&
-              message.swipes &&
-              message.swipes.length > 1 &&
-              onSwitchSwipe && (
-                <div
-                  data-testid="swipe-controls"
-                  className="inline-flex items-center gap-0.5 bg-[var(--color-bg)]/95 border border-[var(--color-border)] rounded-lg p-0.5 shadow-sm text-xs font-mono text-[var(--color-text-secondary)]">
-                  <button
-                    type="button"
-                    aria-label="Previous response"
-                    title="Previous response"
-                    disabled={
-                      isGenerating ||
-                      isSyncingHistory ||
-                      isSwitchingSwipe ||
-                      (message.activeSwipeIndex ?? 0) <= 0
-                    }
-                    onClick={() => onSwitchSwipe(message.id, -1)}
-                    className="p-1 rounded hover:bg-[var(--color-surface)] hover:text-[var(--color-text-primary)] disabled:opacity-30 disabled:pointer-events-none">
-                    <ChevronLeft size={13} />
-                  </button>
-                  <span className="px-1.5 select-none">
-                    {(message.activeSwipeIndex ?? 0) + 1} / {message.swipes.length}
-                  </span>
-                  <button
-                    type="button"
-                    aria-label="Next response"
-                    title="Next response"
-                    disabled={
-                      isGenerating ||
-                      isSyncingHistory ||
-                      isSwitchingSwipe ||
-                      (message.activeSwipeIndex ?? 0) >= message.swipes.length - 1
-                    }
-                    onClick={() => onSwitchSwipe(message.id, 1)}
-                    className="p-1 rounded hover:bg-[var(--color-surface)] hover:text-[var(--color-text-primary)] disabled:opacity-30 disabled:pointer-events-none">
-                    <ChevronRight size={13} />
-                  </button>
-                </div>
-              )}
-            <MessageActions
-              role={message.role}
-              locked={isGenerating || isSyncingHistory || isSwitchingSwipe}
-              onCopy={handleCopy}
-              onEdit={beginEditing}
-              onBranch={() => onBranch(message.id)}
-              onRegenerate={
-                message.role === "assistant" || (message.role === "user" && !isGenerating)
-                  ? () => onRegenerate(message.id)
-                  : undefined
-              }
-              onContinue={message.role === "assistant" ? () => onContinue(message.id) : undefined}
-              onDeleteSingle={onDeleteSingle ? () => onDeleteSingle(message.id) : undefined}
-              onDelete={() => onDelete(message.id)}
-            />
-          </div>
+          <BubbleFooterActions
+            messageId={message.id}
+            role={message.role}
+            swipeCount={message.swipes?.length ?? 0}
+            activeSwipeIndex={message.activeSwipeIndex ?? 0}
+            isSwitchingSwipe={isSwitchingSwipe}
+            onCopy={handleCopy}
+            onEdit={beginEditing}
+            onBranch={onBranch}
+            onRegenerate={onRegenerate}
+            onContinue={onContinue}
+            onDeleteSingle={onDeleteSingle}
+            onDelete={onDelete}
+            onSwitchSwipe={onSwitchSwipe}
+          />
         )}
       </div>
     );
@@ -746,6 +769,7 @@ export const MessageBubble = React.memo(
       prev.message.swipes === next.message.swipes &&
       hasSameToolResults(
         next.message.toolCallsJson,
+        next.parsedToolCalls,
         prev.toolResultsByCallId,
         next.toolResultsByCallId,
       ) &&

@@ -8,9 +8,9 @@
  */
 
 import path from "node:path";
-import type { ModelEntry } from "../shared/types";
+import type { DiscoveredLoraAdapter, ModelEntry } from "../shared/types";
 import { logError, logInfo } from "./logger";
-import { populateMetadata, scanModels } from "./modelScanner";
+import { populateMetadata, scanLoraAdapters, scanModels } from "./modelScanner";
 import { getMetadataForPath } from "./persistence/chatRepo";
 import { ensureModelDefaultPresets } from "./persistence/presetRepo";
 import { broadcast } from "./wsHub";
@@ -58,6 +58,18 @@ export interface ModelRefreshCoordinator {
    * @returns Current model snapshot.
    */
   getModelsSnapshot(modelsPath: string, options?: GetModelsSnapshotOptions): Promise<ModelEntry[]>;
+  /**
+   * Returns discovered GGUF LoRA adapters for `modelsPath`, serving cached
+   * results captured during the main model scan when available.
+   *
+   * @param modelsPath - Root models directory.
+   * @param options - Optional refresh flags.
+   * @returns Discovered LoRA adapters sorted by display name.
+   */
+  getLorasSnapshot(
+    modelsPath: string,
+    options?: GetModelsSnapshotOptions,
+  ): Promise<DiscoveredLoraAdapter[]>;
 }
 
 /**
@@ -72,8 +84,11 @@ function normalizeModelsPathKey(modelsPath: string): string {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+const METADATA_HYDRATE_CONCURRENCY = 6;
+
 /**
- * Hydrates raw scanned model entries with any metadata already cached in persistence.
+ * Hydrates raw scanned model entries with any metadata already cached in persistence,
+ * skipping entries whose metadata was already attached during {@link scanModels}.
  *
  * @param rawModels - Raw model entries returned by the filesystem scan.
  * @returns Models enriched with cached metadata when available.
@@ -81,10 +96,50 @@ function normalizeModelsPathKey(modelsPath: string): string {
 async function readCachedModelMetadata(rawModels: ModelEntry[]): Promise<ModelEntry[]> {
   return Promise.all(
     rawModels.map(async (model) => {
+      if (model.metadata) return model;
       const cachedMetadata = await getMetadataForPath(model.primaryPath);
       return cachedMetadata ? { ...model, metadata: cachedMetadata } : model;
     }),
   );
+}
+
+/**
+ * Populates missing metadata on scanned model entries with bounded concurrency,
+ * skipping entries that {@link scanModels} already populated and cached.
+ *
+ * @param rawModels - Model entries returned by the filesystem scan.
+ * @returns Fully populated model entries in input order.
+ */
+async function populateMissingMetadata(rawModels: ModelEntry[]): Promise<ModelEntry[]> {
+  const results = new Array<ModelEntry>(rawModels.length);
+  const missingIndexes: number[] = [];
+  for (let i = 0; i < rawModels.length; i++) {
+    const model = rawModels[i];
+    if (!model) continue;
+    if (model.metadata) {
+      results[i] = model;
+    } else {
+      missingIndexes.push(i);
+    }
+  }
+  if (missingIndexes.length === 0) return results;
+
+  let nextCursor = 0;
+  const workerCount = Math.min(METADATA_HYDRATE_CONCURRENCY, missingIndexes.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const cursor = nextCursor++;
+        if (cursor >= missingIndexes.length) break;
+        const idx = missingIndexes[cursor];
+        if (idx === undefined) continue;
+        const model = rawModels[idx];
+        if (!model) continue;
+        results[idx] = await populateMetadata(model);
+      }
+    }),
+  );
+  return results;
 }
 
 /**
@@ -99,6 +154,7 @@ async function readCachedModelMetadata(rawModels: ModelEntry[]): Promise<ModelEn
  */
 export function createModelRefreshCoordinator(): ModelRefreshCoordinator {
   let cachedModels: { modelsPath: string; models: ModelEntry[] } | null = null;
+  let cachedLoras: { modelsPath: string; loras: DiscoveredLoraAdapter[] } | null = null;
   let refreshState: {
     modelsPath: string;
     promise: Promise<ModelEntry[]>;
@@ -116,13 +172,21 @@ export function createModelRefreshCoordinator(): ModelRefreshCoordinator {
     const emitBroadcast = options.emitBroadcast ?? withSideEffects;
 
     const refreshPromise = (async () => {
-      const rawModels = await scanModels(modelsPath);
+      let discoveredLoras: DiscoveredLoraAdapter[] | null = null;
+      const rawModels = await scanModels(modelsPath, {
+        onLorasDiscovered: (loras) => {
+          discoveredLoras = loras;
+        },
+      });
       const models = withSideEffects
-        ? await Promise.all(rawModels.map((model) => populateMetadata(model)))
+        ? await populateMissingMetadata(rawModels)
         : await readCachedModelMetadata(rawModels);
 
       if (generation === refreshGeneration) {
         cachedModels = { modelsPath: pathKey, models };
+        if (discoveredLoras !== null) {
+          cachedLoras = { modelsPath: pathKey, loras: discoveredLoras };
+        }
       }
 
       if (withSideEffects && generation === refreshGeneration) {
@@ -171,8 +235,27 @@ export function createModelRefreshCoordinator(): ModelRefreshCoordinator {
     });
   };
 
+  const getLorasSnapshot = async (
+    modelsPath: string,
+    options: GetModelsSnapshotOptions = {},
+  ): Promise<DiscoveredLoraAdapter[]> => {
+    const forceRefresh = options.forceRefresh ?? false;
+    const pathKey = normalizeModelsPathKey(modelsPath);
+    if (!forceRefresh && cachedLoras?.modelsPath === pathKey) {
+      return cachedLoras.loras;
+    }
+    await getModelsSnapshot(modelsPath, options);
+    if (cachedLoras?.modelsPath === pathKey) {
+      return cachedLoras.loras;
+    }
+    const loras = await scanLoraAdapters(modelsPath);
+    cachedLoras = { modelsPath: pathKey, loras };
+    return loras;
+  };
+
   return {
     refreshModels,
     getModelsSnapshot,
+    getLorasSnapshot,
   };
 }

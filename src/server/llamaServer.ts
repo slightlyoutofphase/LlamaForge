@@ -38,8 +38,9 @@ import {
   watchModelLoadProgress,
 } from "./modelLoadProgress";
 import { resetTokenCountCache } from "./overflow";
-import { getSlotCacheDir, resetActiveSlotState } from "./slotCache";
+import { flushPendingSlotCacheSave, getSlotCacheDir, resetActiveSlotState } from "./slotCache";
 import { attachChildProcessToParentLifetime } from "./windowsLifetime";
+import { cachedGgufMetadata } from "./persistence/chatRepo";
 import { getAppDataDir } from "./persistence/db";
 import { findFreePort } from "./utils/network";
 import { broadcastLoadProgress, broadcastLog, broadcastStatus } from "./wsHub";
@@ -208,15 +209,14 @@ function cancelActiveLogReaders(): void {
 }
 
 /**
- * Terminates a llama-server PID and its child processes.
- * Windows does not honor POSIX signals on `llama-server.exe`, so the process
- * tree is killed with `taskkill`.
+ * Synchronously terminates a llama-server PID and its child processes.
+ * Used exclusively by the synchronous process-exit hook where async I/O cannot run.
  *
  * @param pid - OS process id of the spawned llama-server, or `null` when unknown.
  * @param force - When true, use SIGKILL / `taskkill /F`.
  * @returns No return value.
  */
-function killProcessTree(pid: number | null, force: boolean): void {
+function killProcessTreeSync(pid: number | null, force: boolean): void {
   if (pid === null) {
     return;
   }
@@ -248,6 +248,65 @@ function killProcessTree(pid: number | null, force: boolean): void {
 }
 
 /**
+ * Asynchronously terminates a llama-server PID and its child processes without
+ * blocking the Bun event loop on Windows `taskkill`.
+ *
+ * @param pid - OS process id of the spawned llama-server, or `null` when unknown.
+ * @param force - When true, use SIGKILL / `taskkill /F`.
+ * @returns Promise resolving once the kill command has been delivered.
+ */
+async function killProcessTreeAsync(pid: number | null, force: boolean): Promise<void> {
+  if (pid === null) {
+    return;
+  }
+  if (process.platform === "win32") {
+    const cmd = force
+      ? ["taskkill", "/PID", String(pid), "/T", "/F"]
+      : ["taskkill", "/PID", String(pid), "/T"];
+    try {
+      const killer = spawn({
+        cmd,
+        stdout: "ignore",
+        stderr: "ignore",
+        windowsHide: true,
+      });
+      await waitForProcessExit(killer, 2000);
+    } catch {
+      // Fall back to synchronous spawn only if async spawn itself failed.
+      killProcessTreeSync(pid, force);
+    }
+    return;
+  }
+  killProcessTreeSync(pid, force);
+}
+
+/**
+ * Awaits a subprocess `exited` promise bounded by `timeoutMs`, cleaning up the
+ * timer immediately when the process exits early instead of polling on an interval.
+ *
+ * @param target - Subprocess whose exit should be awaited.
+ * @param timeoutMs - Maximum milliseconds to wait.
+ * @returns Promise resolving when the process exits or the timeout elapses.
+ */
+async function waitForProcessExit(
+  target: Pick<Subprocess, "exitCode" | "exited">,
+  timeoutMs: number,
+): Promise<void> {
+  if (target.exitCode !== null) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      target.exited.catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
  * Synchronously kills any still-tracked llama-server process tree and unlinks
  * any temporary chat-template file written for that process.
  * Used from process-exit hooks where async unload cannot run.
@@ -267,7 +326,7 @@ function killSpawnedServerSync(): void {
   if (activeServerPid === null) {
     return;
   }
-  killProcessTree(activeServerPid, true);
+  killProcessTreeSync(activeServerPid, true);
   activeServerPid = null;
 }
 
@@ -589,7 +648,8 @@ export function buildArgs(
 }
 
 /**
- * Reads architecture, chat template, and edge-model flags from one GGUF parse.
+ * Reads architecture, chat template, and edge-model flags from the SQLite GGUF
+ * cache when fresh, falling back to a single GGUF header parse on cache miss.
  *
  * @param modelPath - Absolute path to the model being spawned.
  * @returns Header fields, or `undefined` when the file cannot be parsed.
@@ -603,6 +663,25 @@ async function readModelHeader(modelPath: string): Promise<
   | undefined
 > {
   try {
+    try {
+      const stat = await Bun.file(modelPath).stat();
+      const cached = await cachedGgufMetadata(modelPath, stat.mtimeMs);
+      if (
+        cached &&
+        (cached.architecture.toLowerCase() !== "gemma4" ||
+          cached.perLayerInputEmbeddingLength !== undefined ||
+          cached.sharedKvLayers !== undefined ||
+          cached.tensorBreakdown !== undefined)
+      ) {
+        return {
+          architecture: cached.architecture,
+          chatTemplate: cached.chatTemplate ?? null,
+          isGemma4Edge: isGemma4EdgeModel(cached),
+        };
+      }
+    } catch {
+      // File may be synthetic in tests or DB uninitialized — fall through to direct parse.
+    }
     const metadata = await parseGgufMetadata(modelPath);
     return {
       architecture: metadata.architecture,
@@ -1457,28 +1536,23 @@ async function stopCurrentServerProcess(): Promise<void> {
 
   const target = proc;
   const pid = activeServerPid ?? target.pid ?? null;
+  if (currentStatus === "running" && target.exitCode === null) {
+    await flushPendingSlotCacheSave().catch(() => {});
+  }
   resetLoadedModelState();
   cancelActiveLogReaders();
 
   try {
     if (process.platform === "win32") {
-      killProcessTree(pid, true);
-      for (let i = 0; i < 40 && target.exitCode === null; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
+      await killProcessTreeAsync(pid, true);
+      await waitForProcessExit(target, 2000);
     } else {
-      killProcessTree(pid, false);
-      for (let i = 0; i < 60; i++) {
-        if (target.exitCode !== null) break;
-        await new Promise((resolve) => setTimeout(resolve, 250));
-      }
+      await killProcessTreeAsync(pid, false);
+      await waitForProcessExit(target, 15_000);
       if (target.exitCode === null) {
         logWarn("Forcing server termination");
-        killProcessTree(pid, true);
-        await Promise.race([
-          target.exited.catch(() => {}),
-          new Promise((resolve) => setTimeout(resolve, 2000)),
-        ]);
+        await killProcessTreeAsync(pid, true);
+        await waitForProcessExit(target, 2000);
       }
     }
   } finally {

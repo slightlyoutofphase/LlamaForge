@@ -230,6 +230,38 @@ export interface LoadModelRequest extends ModelLoadConfig {
 }
 
 /**
+ * Per-block tensor byte sizes extracted from a GGUF file's tensor table.
+ */
+export interface GgufLayerTensorBytes {
+  /** Attention, norm, router, and recurrent/SSM tensor bytes in this block. */
+  attentionBytes: number;
+  /** Dense FFN and shared-expert weight bytes in this block. */
+  denseFfnBytes: number;
+  /** Routed MoE expert tensor bytes (`*_exps`) in this block. */
+  moeExpertBytes: number;
+}
+
+/**
+ * Exact tensor payload breakdown measured from GGUF tensor headers (across all shards).
+ */
+export interface GgufTensorBreakdown {
+  /** Total tensor payload bytes measured across all tensors. */
+  totalBytes: number;
+  /** Non-block tensors: token embeddings, output head, final norm, and PLE tables. */
+  nonLayerBytes: number;
+  /** Per-layer input embedding (PLE) tensor bytes (subset of {@link nonLayerBytes}). */
+  perLayerEmbeddingBytes: number;
+  /** Aggregate attention, norm, and recurrent/SSM tensor bytes across all blocks. */
+  attentionBytes: number;
+  /** Aggregate dense FFN and shared-expert tensor bytes across all blocks. */
+  denseFfnBytes: number;
+  /** Aggregate routed MoE expert tensor bytes across all blocks. */
+  moeExpertBytes: number;
+  /** Optional per-block breakdown ordered `[0..blockCount-1]` for exact prefix offload math. */
+  perLayer?: GgufLayerTensorBytes[] | undefined;
+}
+
+/**
  * Metadata extracted from a GGUF file for display and optimization purposes.
  */
 export interface GgufDisplayMetadata {
@@ -251,6 +283,24 @@ export interface GgufDisplayMetadata {
   attentionKeyLength?: number | undefined;
   /** Per-head value dimension from `${arch}.attention.value_length`, when explicitly present. */
   attentionValueLength?: number | undefined;
+  /** Per-head SWA key dimension from `${arch}.attention.key_length_swa`, when explicitly present. */
+  attentionKeyLengthSwa?: number | undefined;
+  /** Per-head SWA value dimension from `${arch}.attention.value_length_swa`, when explicitly present. */
+  attentionValueLengthSwa?: number | undefined;
+  /** Sliding-window attention span in tokens from `${arch}.attention.sliding_window`, when positive. */
+  slidingWindowSize?: number | undefined;
+  /** Number of non-shared layers using full-context attention (allocating KV up to `n_ctx`). */
+  fullAttentionLayerCount?: number | undefined;
+  /** Number of non-shared layers using sliding-window attention (allocating bounded SWA KV). */
+  swaLayerCount?: number | undefined;
+  /** Total K elements per context token across all non-shared full-attention layers. */
+  kvFullKeyDimsPerToken?: number | undefined;
+  /** Total V elements per context token across all non-shared full-attention layers. */
+  kvFullValueDimsPerToken?: number | undefined;
+  /** Total K elements per SWA token across all non-shared sliding-window layers. */
+  kvSwaKeyDimsPerToken?: number | undefined;
+  /** Total V elements per SWA token across all non-shared sliding-window layers. */
+  kvSwaValueDimsPerToken?: number | undefined;
   /**
    * Per-layer input embedding width from `${arch}.embedding_length_per_layer_input`,
    * when positive (e.g. `256` on Gemma 4 E2B/E4B edge checkpoints).
@@ -271,6 +321,8 @@ export interface GgufDisplayMetadata {
   feedForwardLength: number | undefined;
   /** Quantization type string from GGUF metadata. */
   quantType: string | undefined;
+  /** Exact tensor byte breakdown measured from GGUF tensor headers, when available. */
+  tensorBreakdown?: GgufTensorBreakdown | undefined;
   /** Whether the model contains a vision encoder. */
   hasVisionEncoder: boolean;
   /** Whether the model contains an audio encoder. */
@@ -1018,6 +1070,8 @@ export interface Attachment {
   fileName: string;
   /** Optional visible resource budget for the attachment. */
   virBudget?: number | undefined;
+  /** Optional model/encoder cache key corresponding to `virBudget` (server-side prompt loading only). */
+  virKey?: string | undefined;
   /** Creation timestamp for the attachment record. */
   createdAt: number;
   /** True when extracted attachment text was cut to the prompt budget. */
@@ -1073,8 +1127,10 @@ export interface ChatSession {
 export interface GpuInfo {
   /** GPU device name. */
   name: string;
-  /** Video memory size in bytes. */
+  /** Total video memory size in bytes. */
   vramBytes: number;
+  /** Live free video memory in bytes, when reported by the GPU probe. */
+  freeVramBytes?: number | undefined;
   /** GPU backend platform. */
   backend: "cuda" | "metal" | "rocm" | "vulkan" | "cpu" | "unknown";
 }
@@ -1085,10 +1141,125 @@ export interface GpuInfo {
 export interface HardwareInfo {
   /** Total system RAM in bytes. */
   totalRamBytes: number;
-  /** Number of CPU threads available on the host. */
+  /** Live available system RAM in bytes, when probed. */
+  availableRamBytes?: number | undefined;
+  /** Number of logical CPU threads available on the host. */
   cpuThreads: number;
+  /** Number of physical CPU cores (excluding SMT/HT siblings), when probed. */
+  cpuPhysicalCores?: number | undefined;
+  /** Number of high-performance physical cores on hybrid CPUs, when probed. */
+  cpuPerformanceCores?: number | undefined;
   /** Detected GPU devices. */
   gpus: GpuInfo[];
+}
+
+/**
+ * User-selected tradeoff goal for the hardware auto-optimizer.
+ */
+export type OptimizationGoal = "balanced" | "max_context" | "max_speed";
+
+/**
+ * High-level placement strategy chosen by the hardware auto-optimizer.
+ */
+export type OptimizationStrategy =
+  | "full_gpu"
+  | "dense_n_cpu_ffn"
+  | "dense_auto_fit"
+  | "dense_partial_gpu"
+  | "moe_auto_fit"
+  | "moe_explicit_offload"
+  | "cpu_only";
+
+/**
+ * Request body accepted by `POST /api/hardware/optimize`.
+ */
+export interface HardwareOptimizeRequest {
+  /** Absolute path to the primary GGUF file. */
+  modelPath: string;
+  /** Optimization profile balancing speed, context length, and KV fidelity. */
+  goal?: OptimizationGoal | undefined;
+  /** Desired context length in tokens, or `"auto"` to solve automatically. */
+  targetContextSize?: number | "auto" | undefined;
+  /** Optional override for whether the companion multimodal projector should be loaded. */
+  loadMmproj?: boolean | undefined;
+  /** Current preset configuration used to factor in active companions and produce diffs. */
+  currentConfig?: Partial<ModelLoadConfig> | undefined;
+}
+
+/**
+ * Estimated VRAM and system RAM memory allocation for an optimized load configuration.
+ */
+export interface OptimizationMemoryBudget {
+  /** Available VRAM budget (bytes) across confirmed GPUs (`0` on CPU-only hosts). */
+  vramBudgetBytes: number;
+  /** Total installed VRAM (bytes) across confirmed GPUs. */
+  vramTotalBytes: number;
+  /** Estimated GPU-resident model weights (bytes). */
+  vramWeightsBytes: number;
+  /** Estimated GPU KV cache size at the suggested context length (bytes). */
+  vramKvCacheBytes: number;
+  /** Estimated GPU companion overhead (mmproj, LoRAs, draft model) in bytes. */
+  vramCompanionBytes: number;
+  /** Estimated GPU compute/activation scratch buffer (bytes). */
+  vramComputeBytes: number;
+  /** Reserved free VRAM safety margin (bytes). */
+  vramReserveBytes: number;
+  /** Total host system RAM (bytes). */
+  ramTotalBytes: number;
+  /** Available host system RAM (bytes). */
+  ramAvailableBytes: number;
+  /** Estimated CPU-resident model weights (bytes). */
+  ramWeightsBytes: number;
+  /** Estimated host RAM used by KV cache (when CPU-only or `--no-kv-offload`). */
+  ramKvCacheBytes: number;
+  /** Effective `--cache-ram` allocation in bytes. */
+  ramPromptCacheBytes: number;
+}
+
+/**
+ * Structured rationale entry explaining one optimized setting or tradeoff.
+ */
+export interface OptimizationExplanation {
+  /** Load config field explained by this item, or `"general"` for strategy/advisory notes. */
+  field: keyof ModelLoadConfig | "general";
+  /** Concise headline summarizing the decision. */
+  summary: string;
+  /** Optional deeper rationale citing hardware/model numbers. */
+  detail?: string | undefined;
+  /** Display category. */
+  kind: "change" | "tip" | "warning";
+}
+
+/**
+ * Optional concrete comparison showing what disabling `--mmproj` unlocks under VRAM pressure.
+ */
+export interface OptimizationMmprojTradeoff {
+  /** Companion projector size in bytes that would be reclaimed. */
+  mmprojBytes: number;
+  /** Human-readable description of the unlocked context or GPU offload improvement. */
+  summary: string;
+}
+
+/**
+ * Full response returned by `POST /api/hardware/optimize`.
+ */
+export interface HardwareOptimizationResult {
+  /** Suggested partial load configuration to apply onto the preset. */
+  config: Partial<ModelLoadConfig>;
+  /** Effective optimization goal used. */
+  goal: OptimizationGoal;
+  /** Placement strategy selected by the solver. */
+  strategy: OptimizationStrategy;
+  /** Estimated VRAM and host RAM budget breakdown. */
+  budget: OptimizationMemoryBudget;
+  /** Ordered explanations and warnings describing each recommendation. */
+  explanations: OptimizationExplanation[];
+  /** Live hardware snapshot used to compute this recommendation. */
+  hardware: HardwareInfo;
+  /** Whether exact GGUF tensor headers were measured (vs metadata heuristic fallback). */
+  usedExactTensorLayout: boolean;
+  /** Optional tradeoff hint when disabling `--mmproj` significantly improves VRAM headroom. */
+  mmprojTradeoff?: OptimizationMmprojTradeoff | undefined;
 }
 
 /**

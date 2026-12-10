@@ -26,12 +26,13 @@ export const MAX_ATTACHMENT_SIZE_BYTES = 10 * 1024 * 1024;
  * @returns JSON response object.
  */
 export function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "Content-Type": "application/json",
-    },
-  });
+  if (body === undefined) {
+    return new Response(undefined, {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  return Response.json(body, { status });
 }
 
 /**

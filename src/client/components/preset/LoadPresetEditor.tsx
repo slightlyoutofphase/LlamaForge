@@ -18,7 +18,16 @@ import {
   Zap,
 } from "lucide-react";
 import type React from "react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import {
   clampVideoFps,
   createDefaultLoadConfig,
@@ -78,9 +87,15 @@ import { planModelLoad } from "../../loadRequest";
 import { useAppStore } from "../../store";
 import { useUiStore } from "../../uiStore";
 import { useResolvedTheme } from "../../useResolvedTheme";
-import { HardwareOptimizationModal } from "./HardwareOptimizationModal";
 import { PresetEditorHeader } from "./PresetEditorHeader";
 import { usePresetEditorState } from "./usePresetEditorState";
+
+/** Lazily loaded hardware optimization dialog so it is excluded from initial LoadPresetEditor evaluation. */
+const HardwareOptimizationModal = lazy(() =>
+  import("./HardwareOptimizationModal").then((mod) => ({
+    default: mod.HardwareOptimizationModal,
+  })),
+);
 
 /** Stable CodeMirror extension list for the Jinja chat template editor. */
 const MARKDOWN_EXTENSIONS = [markdown()];
@@ -250,16 +265,23 @@ function isSpecModeAvailable(
 /**
  * Renders a collapsible section used to group preset editor controls.
  *
- * @param props - Accordion props including the title, child content, and default open state.
+ * When `renderBody` is supplied, the section body is evaluated and mounted lazily
+ * only while expanded, keeping heavy collapsed sections free of render/DOM cost.
+ * When `children` is supplied instead, the body stays mounted (hidden via CSS) so
+ * validation or background DOM queries remain intact across collapse toggles.
+ *
+ * @param props - Accordion props including title, content or lazy renderer, and default open state.
  * @returns The rendered accordion section.
  */
 function Accordion({
   title,
   children,
+  renderBody,
   defaultOpen = false,
 }: {
   title: string;
-  children: React.ReactNode;
+  children?: React.ReactNode;
+  renderBody?: () => React.ReactNode;
   defaultOpen?: boolean;
 }) {
   const [isOpen, setIsOpen] = useState(defaultOpen);
@@ -273,11 +295,59 @@ function Accordion({
         {title}
         {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
       </button>
-      <div className={isOpen ? "p-3 space-y-3" : "hidden"} hidden={!isOpen}>
-        {children}
-      </div>
+      {renderBody ? (
+        isOpen ? (
+          <div className="p-3 space-y-3">{renderBody()}</div>
+        ) : null
+      ) : (
+        <div className={isOpen ? "p-3 space-y-3" : "hidden"} hidden={!isOpen}>
+          {children}
+        </div>
+      )}
     </div>
   );
+}
+
+/**
+ * Isolated Save & Reload button leaf subscribed to `isGenerating` and
+ * `isWaitingForToolApproval` so streaming status flips never re-render the
+ * entire {@link LoadPresetEditor}.
+ *
+ * @param props - Disabled state, reloading flag, and click callback.
+ * @returns The Save & Reload action button.
+ */
+const SaveAndReloadButton = memo(function SaveAndReloadButton({
+  disabled,
+  isReloading,
+  onClick,
+}: {
+  disabled: boolean;
+  isReloading: boolean;
+  onClick: () => void;
+}) {
+  const isGenerating = useAppStore((s) => s.isGenerating);
+  const isWaitingForToolApproval = useAppStore((s) => s.isWaitingForToolApproval);
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled || isGenerating || isWaitingForToolApproval}
+      title="Save preset changes and reload the active model immediately"
+      className="shrink-0 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-[var(--color-accent)] text-[var(--color-accent)] hover:bg-[var(--color-accent)]/10 transition-colors font-medium text-xs disabled:opacity-50">
+      <RefreshCw size={14} className={isReloading ? "animate-spin" : ""} />
+      {isReloading ? "Reloading…" : "Save & Reload"}
+    </button>
+  );
+});
+
+/**
+ * Normalizes a filesystem path into a comparison key matching `modelPathsMatch`.
+ *
+ * @param filePath - Raw model or adapter path.
+ * @returns Lowercased slash-normalized trimmed key.
+ */
+function normalizedPathKey(filePath: string): string {
+  return filePath.trim().replace(/\\/g, "/").toLowerCase();
 }
 
 /**
@@ -294,8 +364,6 @@ export function LoadPresetEditor() {
   const loadedModel = useAppStore((s) => s.loadedModel);
   const loadedConfig = useAppStore((s) => s.loadedConfig);
   const serverStatus = useAppStore((s) => s.serverStatus);
-  const isGenerating = useAppStore((s) => s.isGenerating);
-  const isWaitingForToolApproval = useAppStore((s) => s.isWaitingForToolApproval);
   const { data: presets } = useLoadPresets();
   const { data: discoveredLoras = [] } = useDiscoveredLoras();
   const createMut = useCreateLoadPreset();
@@ -353,7 +421,7 @@ export function LoadPresetEditor() {
     setLocalState,
     saveMessage,
     saveError,
-    isDirty,
+    isDirtyNow,
     requestPresetChange,
     validateAndAllocateName,
     recordPendingSave,
@@ -367,40 +435,88 @@ export function LoadPresetEditor() {
     extraDirty: !fieldValid,
   });
 
+  const matchingModel = useMemo(
+    () =>
+      models.find(
+        (m) =>
+          m.primaryPath === localState?.modelPath ||
+          m.primaryPath === localState?.config?.modelPath,
+      ),
+    [localState?.config?.modelPath, localState?.modelPath, models],
+  );
+
+  const specAvailability = useMemo(
+    () => getSpeculativeDecodingAvailability(matchingModel, models),
+    [matchingModel, models],
+  );
+
+  const currentSpecType = localState?.config?.specType;
   useEffect(() => {
-    const config = localState?.config;
-    if (!config || localState?.isReadonly || models.length === 0) return;
-    const matching = models.find(
-      (m) => m.primaryPath === config.modelPath || m.primaryPath === localState.modelPath,
-    );
-    if (matching === undefined) return;
-    const availability = getSpeculativeDecodingAvailability(matching, models);
-    const currentType = config.specType ?? "off";
-    if (isSpecModeAvailable(currentType, availability)) return;
+    if (!localState?.config || localState.isReadonly || models.length === 0 || !matchingModel) {
+      return;
+    }
+    const currentType = currentSpecType ?? "off";
+    if (isSpecModeAvailable(currentType, specAvailability)) return;
     setLocalState((prev) =>
       prev?.config ? { ...prev, config: { ...prev.config, specType: "off" } } : prev,
     );
-  }, [localState?.config, localState?.isReadonly, localState?.modelPath, models, setLocalState]);
-
-  const templateCapabilities = useMemo(() => {
-    const matching = models.find(
-      (m) =>
-        m.primaryPath === localState?.modelPath || m.primaryPath === localState?.config?.modelPath,
-    );
-    return analyzeLoadPresetChatTemplate(
-      localState?.chatTemplateOverride,
-      matching?.metadata?.chatTemplate,
-    );
   }, [
-    localState?.chatTemplateOverride,
-    localState?.config?.modelPath,
-    localState?.modelPath,
-    models,
+    currentSpecType,
+    localState?.config,
+    localState?.isReadonly,
+    matchingModel,
+    models.length,
+    setLocalState,
+    specAvailability,
   ]);
+
+  const deferredChatTemplateOverride = useDeferredValue(localState?.chatTemplateOverride);
+  const templateCapabilities = useMemo(
+    () =>
+      analyzeLoadPresetChatTemplate(
+        deferredChatTemplateOverride,
+        matchingModel?.metadata?.chatTemplate,
+      ),
+    [deferredChatTemplateOverride, matchingModel?.metadata?.chatTemplate],
+  );
+
+  const discoveredLoraByPath = useMemo(() => {
+    const byPath = new Map<string, (typeof discoveredLoras)[number]>();
+    for (const item of discoveredLoras) {
+      byPath.set(normalizedPathKey(item.path), item);
+    }
+    return byPath;
+  }, [discoveredLoras]);
+
+  const modelArchLower = matchingModel?.metadata?.architecture?.toLowerCase();
+  const configuredLoraAdapters = localState?.config?.loraAdapters;
+  const availableDetectedLoras = useMemo(() => {
+    const attachedKeys = new Set<string>();
+    for (const existing of configuredLoraAdapters ?? []) {
+      const key = normalizedPathKey(existing.path);
+      if (key) attachedKeys.add(key);
+    }
+    return discoveredLoras
+      .filter((candidate) => !attachedKeys.has(normalizedPathKey(candidate.path)))
+      .slice()
+      .sort((a, b) => {
+        const aMatch =
+          Boolean(modelArchLower) &&
+          modelArchLower !== "unknown" &&
+          a.architecture.toLowerCase() === modelArchLower;
+        const bMatch =
+          Boolean(modelArchLower) &&
+          modelArchLower !== "unknown" &&
+          b.architecture.toLowerCase() === modelArchLower;
+        if (aMatch !== bMatch) return aMatch ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+  }, [configuredLoraAdapters, discoveredLoras, modelArchLower]);
 
   const isMutating = createMut.isPending || updateMut.isPending || deleteMut.isPending;
   const listedLabels = useMemo(() => presetMenuLabels(listedPresets), [listedPresets]);
   const copyLabels = useMemo(() => presetMenuLabels(copySources), [copySources]);
+  const handleCloseOptimization = useCallback(() => setShowOptimization(false), []);
 
   /**
    * Creates a new load preset seeded with baseline llama-server defaults.
@@ -408,7 +524,7 @@ export function LoadPresetEditor() {
    * @returns No return value.
    */
   const handleNew = () => {
-    if (isMutating || !confirmDiscardUnsaved(isDirty)) return;
+    if (isMutating || !confirmDiscardUnsaved(isDirtyNow())) return;
     const newPreset: LoadPreset = {
       id: crypto.randomUUID(),
       name: allocateUniqueName(
@@ -465,9 +581,6 @@ export function LoadPresetEditor() {
     );
   }
 
-  const matchingModel = models.find(
-    (m) => m.primaryPath === localState.modelPath || m.primaryPath === localState.config?.modelPath,
-  );
   const defaultTemplate = matchingModel?.metadata?.chatTemplate || "";
   const displayTemplate = localState.chatTemplateOverride ?? defaultTemplate;
 
@@ -508,7 +621,7 @@ export function LoadPresetEditor() {
       const floored = applyImageTokenBatchFloor(
         merged.batchSize,
         merged.microBatchSize,
-        merged.imageMaxTokens,
+        merged.loadMmproj === false ? undefined : merged.imageMaxTokens,
         matchingModel?.metadata?.architecture,
       );
       return {
@@ -588,8 +701,12 @@ export function LoadPresetEditor() {
         });
       }
     }
-    const preserveThinking = templateCapabilities?.hasPreserveThinking
-      ? (localState.preserveThinking ?? templateCapabilities.preserveThinkingDefault ?? false)
+    const liveTemplateCapabilities = analyzeLoadPresetChatTemplate(
+      localState.chatTemplateOverride,
+      matchingModel?.metadata?.chatTemplate,
+    );
+    const preserveThinking = liveTemplateCapabilities?.hasPreserveThinking
+      ? (localState.preserveThinking ?? liveTemplateCapabilities.preserveThinkingDefault ?? false)
       : false;
     const baseConfig =
       localState.config?.cpuMoe && (localState.config.nCpuMoe ?? 0) > 0
@@ -649,14 +766,16 @@ export function LoadPresetEditor() {
    * @returns A promise resolving once save and reload finish.
    */
   const handleSaveAndReload = async () => {
+    const { isGenerating: currentlyGenerating, isWaitingForToolApproval: awaitingApproval } =
+      useAppStore.getState();
     if (
       !localState.id ||
       !loadedModel ||
       isReadonly ||
       isMutating ||
       isReloading ||
-      isGenerating ||
-      isWaitingForToolApproval
+      currentlyGenerating ||
+      awaitingApproval
     ) {
       return;
     }
@@ -846,11 +965,15 @@ export function LoadPresetEditor() {
         </button>
 
         {showOptimization && (
-          <HardwareOptimizationModal
-            modelPath={config.modelPath}
-            onClose={() => setShowOptimization(false)}
-            onApply={handleApplyOptimization}
-          />
+          <Suspense fallback={null}>
+            <HardwareOptimizationModal
+              modelPath={config.modelPath}
+              currentConfig={config}
+              hasMmproj={Boolean(config.mmProjPath?.trim() || matchingModel?.mmProjPath)}
+              onClose={handleCloseOptimization}
+              onApply={handleApplyOptimization}
+            />
+          </Suspense>
         )}
 
         <Accordion title="Core Limits" defaultOpen>
@@ -1215,8 +1338,9 @@ export function LoadPresetEditor() {
           </div>
         </Accordion>
 
-        <Accordion title="MoE Offloading">
-          {(() => {
+        <Accordion
+          title="MoE Offloading"
+          renderBody={() => {
             const expertCount = matchingModel?.metadata?.expertCount;
             const expertUsedCount = matchingModel?.metadata?.expertUsedCount;
             const blockCount = matchingModel?.metadata?.blockCount;
@@ -1360,285 +1484,294 @@ export function LoadPresetEditor() {
                 </div>
               </div>
             );
-          })()}
-        </Accordion>
+          }}
+        />
 
-        <Accordion title="Batching">
-          <div className="space-y-2 text-xs">
-            <label htmlFor="batchSize" className="font-medium flex justify-between">
-              <span>Batch Size</span>
-            </label>
-            <NumberDraftInput
-              id="batchSize"
-              integer
-              min={LOAD_PRESET_BOUNDS.batchSize.min}
-              max={LOAD_PRESET_BOUNDS.batchSize.max}
-              value={config.batchSize ?? 2048}
-              onCommit={(value) => updateConfigField("batchSize", value ?? 2048)}
-              disabled={isReadonly}
-              className="w-full bg-[var(--color-bg)] px-2 py-1 border border-[var(--color-border)] rounded"
-            />
-            <label htmlFor="microBatchSize" className="font-medium flex justify-between mt-2">
-              <span>Micro Batch Size</span>
-            </label>
-            <NumberDraftInput
-              id="microBatchSize"
-              integer
-              min={LOAD_PRESET_BOUNDS.microBatchSize.min}
-              max={LOAD_PRESET_BOUNDS.microBatchSize.max}
-              value={config.microBatchSize ?? 512}
-              onCommit={(value) => updateConfigField("microBatchSize", value ?? 512)}
-              disabled={isReadonly}
-              className="w-full bg-[var(--color-bg)] px-2 py-1 border border-[var(--color-border)] rounded"
-            />
-            <label className="flex items-center gap-2 mt-2">
-              <input
-                type="checkbox"
-                checked={config.contBatching ?? true}
-                onChange={(e) => updateConfigField("contBatching", e.target.checked)}
-                disabled={isReadonly}
-                className="accent-[var(--color-accent)]"
-              />
-              <span className="font-medium">Continuous Batching</span>
-            </label>
-          </div>
-        </Accordion>
-
-        <Accordion title="Memory & KV Cache">
-          <div className="space-y-2 text-xs">
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={!!config.mlock}
-                onChange={(e) => updateConfigField("mlock", e.target.checked)}
-                disabled={isReadonly}
-                className="accent-[var(--color-accent)]"
-              />
-              <span className="font-medium">mlock (lock in RAM)</span>
-            </label>
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={!!config.noMmap}
-                onChange={(e) => updateConfigField("noMmap", e.target.checked)}
-                disabled={isReadonly}
-                className="accent-[var(--color-accent)]"
-              />
-              <span className="font-medium">no-mmap (do not memory-map)</span>
-            </label>
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={config.kvUnified ?? true}
-                onChange={(e) => updateConfigField("kvUnified", e.target.checked)}
-                disabled={isReadonly}
-                className="accent-[var(--color-accent)]"
-              />
-              <span className="font-medium">Unified KV Cache</span>
-            </label>
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={config.swaFull ?? false}
-                onChange={(e) => updateConfigField("swaFull", e.target.checked)}
-                disabled={isReadonly}
-                className="accent-[var(--color-accent)]"
-              />
-              <span className="font-medium">Full-size SWA</span>
-            </label>
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={config.noKvOffload ?? false}
-                onChange={(e) => updateConfigField("noKvOffload", e.target.checked)}
-                disabled={isReadonly}
-                className="accent-[var(--color-accent)]"
-              />
-              <span className="font-medium">Disable KV Offload</span>
-            </label>
-
-            <label htmlFor="flashAttn" className="block font-medium mt-2">
-              Flash Attention
-            </label>
-            <select
-              id="flashAttn"
-              value={config.flashAttn ?? "auto"}
-              onChange={(e) =>
-                updateConfigField("flashAttn", e.target.value as "on" | "off" | "auto")
-              }
-              disabled={isReadonly}
-              className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded">
-              <option value="on">on</option>
-              <option value="off">off</option>
-              <option value="auto">auto</option>
-            </select>
-
-            <label htmlFor="cacheReuse" className="block font-medium mt-2">
-              Cache Reuse (0 = default)
-            </label>
-            <NumberDraftInput
-              id="cacheReuse"
-              integer
-              min={LOAD_PRESET_BOUNDS.cacheReuse.min}
-              max={LOAD_PRESET_BOUNDS.cacheReuse.max}
-              value={config.cacheReuse ?? 0}
-              onCommit={(value) => updateConfigField("cacheReuse", value ?? 0)}
-              disabled={isReadonly}
-              className="w-full bg-[var(--color-bg)] px-2 py-1 border border-[var(--color-border)] rounded"
-            />
-
-            <label htmlFor="cacheRamMib" className="block font-medium mt-2">
-              RAM Prompt Cache MiB (--cache-ram)
-            </label>
-            <NumberDraftInput
-              id="cacheRamMib"
-              integer
-              allowEmpty
-              min={LOAD_PRESET_BOUNDS.cacheRamMib.min}
-              max={LOAD_PRESET_BOUNDS.cacheRamMib.max}
-              value={config.cacheRamMib}
-              onCommit={(value) => updateConfigField("cacheRamMib", value)}
-              disabled={isReadonly}
-              placeholder="Default (8192)"
-              className="w-full bg-[var(--color-bg)] px-2 py-1 border border-[var(--color-border)] rounded font-mono"
-            />
-            <p className="text-[11px] text-[var(--color-text-muted)]">
-              Max system RAM for prompt checkpoints (-1 = unlimited, 0 = disabled, blank = default
-              8192 MiB). Lowering this prevents pagefile swapping when running large MoE models.
-            </p>
-
-            <label className="flex items-center gap-2 mt-2">
-              <input
-                id="slotCacheEnabled"
-                type="checkbox"
-                checked={config.slotCacheEnabled === true}
-                onChange={(e) => updateConfigField("slotCacheEnabled", e.target.checked)}
-                disabled={isReadonly}
-                className="accent-[var(--color-accent)]"
-              />
-              <span className="font-medium">Disk KV Slot Cache (--slot-save-path)</span>
-            </label>
-            <p className="text-[11px] text-[var(--color-text-muted)]">
-              Off by default (matches llama-server). When enabled, saves slot 0 KV state to disk per
-              chat so switching chats or reloading the same model reuses pre-evaluated prompt
-              context instead of re-prefilling.
-            </p>
-
-            <label htmlFor="contextCheckpoints" className="block font-medium mt-2">
-              Context Checkpoints
-            </label>
-            <NumberDraftInput
-              id="contextCheckpoints"
-              integer
-              min={LOAD_PRESET_BOUNDS.contextCheckpoints.min}
-              max={LOAD_PRESET_BOUNDS.contextCheckpoints.max}
-              value={config.contextCheckpoints ?? 32}
-              onCommit={(value) => updateConfigField("contextCheckpoints", value ?? 32)}
-              disabled={isReadonly}
-              className="w-full bg-[var(--color-bg)] px-2 py-1 border border-[var(--color-border)] rounded"
-            />
-
-            <div className="mt-2 text-xs border-t border-[var(--color-border)] pt-2 space-y-2">
-              <label htmlFor="kvCacheK" className="block font-medium">
-                KV Cache Type (K)
+        <Accordion
+          title="Batching"
+          renderBody={() => (
+            <div className="space-y-2 text-xs">
+              <label htmlFor="batchSize" className="font-medium flex justify-between">
+                <span>Batch Size</span>
               </label>
-              <select
-                id="kvCacheK"
-                value={config.kvCacheTypeK ?? "f16"}
-                onChange={(e) =>
-                  updateConfigField(
-                    "kvCacheTypeK",
-                    e.target.value as ModelLoadConfig["kvCacheTypeK"],
-                  )
-                }
+              <NumberDraftInput
+                id="batchSize"
+                integer
+                min={LOAD_PRESET_BOUNDS.batchSize.min}
+                max={LOAD_PRESET_BOUNDS.batchSize.max}
+                value={config.batchSize ?? 2048}
+                onCommit={(value) => updateConfigField("batchSize", value ?? 2048)}
                 disabled={isReadonly}
-                className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded">
-                <option value="f16">f16</option>
-                <option value="f32">f32</option>
-                <option value="bf16">bf16</option>
-                <option value="q8_0">q8_0</option>
-                <option value="q5_1">q5_1</option>
-                <option value="q5_0">q5_0</option>
-                <option value="q4_1">q4_1</option>
-                <option value="q4_0">q4_0</option>
-                <option value="iq4_nl">iq4_nl</option>
-              </select>
-              <label htmlFor="kvCacheV" className="block font-medium">
-                KV Cache Type (V)
+                className="w-full bg-[var(--color-bg)] px-2 py-1 border border-[var(--color-border)] rounded"
+              />
+              <label htmlFor="microBatchSize" className="font-medium flex justify-between mt-2">
+                <span>Micro Batch Size</span>
               </label>
-              <select
-                id="kvCacheV"
-                value={config.kvCacheTypeV ?? "f16"}
-                onChange={(e) =>
-                  updateConfigField(
-                    "kvCacheTypeV",
-                    e.target.value as ModelLoadConfig["kvCacheTypeV"],
-                  )
-                }
+              <NumberDraftInput
+                id="microBatchSize"
+                integer
+                min={LOAD_PRESET_BOUNDS.microBatchSize.min}
+                max={LOAD_PRESET_BOUNDS.microBatchSize.max}
+                value={config.microBatchSize ?? 512}
+                onCommit={(value) => updateConfigField("microBatchSize", value ?? 512)}
                 disabled={isReadonly}
-                className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded">
-                <option value="f16">f16</option>
-                <option value="f32">f32</option>
-                <option value="bf16">bf16</option>
-                <option value="q8_0">q8_0</option>
-                <option value="q5_1">q5_1</option>
-                <option value="q5_0">q5_0</option>
-                <option value="q4_1">q4_1</option>
-                <option value="q4_0">q4_0</option>
-                <option value="iq4_nl">iq4_nl</option>
-              </select>
+                className="w-full bg-[var(--color-bg)] px-2 py-1 border border-[var(--color-border)] rounded"
+              />
+              <label className="flex items-center gap-2 mt-2">
+                <input
+                  type="checkbox"
+                  checked={config.contBatching ?? true}
+                  onChange={(e) => updateConfigField("contBatching", e.target.checked)}
+                  disabled={isReadonly}
+                  className="accent-[var(--color-accent)]"
+                />
+                <span className="font-medium">Continuous Batching</span>
+              </label>
             </div>
-          </div>
-        </Accordion>
+          )}
+        />
 
-        <Accordion title="RoPE Scaling">
-          <div className="space-y-2 text-xs">
-            <label htmlFor="ropeScaling" className="block font-medium">
-              RoPE Scaling
-            </label>
-            <select
-              id="ropeScaling"
-              value={config.ropeScaling ?? "none"}
-              onChange={(e) =>
-                updateConfigField("ropeScaling", e.target.value as "none" | "linear" | "yarn")
-              }
-              disabled={isReadonly}
-              className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded">
-              <option value="none">none</option>
-              <option value="linear">linear</option>
-              <option value="yarn">yarn</option>
-            </select>
-            <label htmlFor="ropeFreqBase" className="block font-medium mt-2">
-              RoPE Freq Base
-            </label>
-            <NumberDraftInput
-              id="ropeFreqBase"
-              min={LOAD_PRESET_BOUNDS.ropeFreqBase.min}
-              max={LOAD_PRESET_BOUNDS.ropeFreqBase.max}
-              value={config.ropeFreqBase || 0}
-              onCommit={(value) => updateConfigField("ropeFreqBase", value ?? 0)}
-              disabled={isReadonly}
-              className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded"
-            />
-            <label htmlFor="ropeFreqScale" className="block font-medium mt-2">
-              RoPE Freq Scale
-            </label>
-            <NumberDraftInput
-              id="ropeFreqScale"
-              min={LOAD_PRESET_BOUNDS.ropeFreqScale.min}
-              max={LOAD_PRESET_BOUNDS.ropeFreqScale.max}
-              value={config.ropeFreqScale ?? 0}
-              onCommit={(value) => updateConfigField("ropeFreqScale", value ?? 0)}
-              disabled={isReadonly}
-              className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded"
-            />
-          </div>
-        </Accordion>
+        <Accordion
+          title="Memory & KV Cache"
+          renderBody={() => (
+            <div className="space-y-2 text-xs">
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={!!config.mlock}
+                  onChange={(e) => updateConfigField("mlock", e.target.checked)}
+                  disabled={isReadonly}
+                  className="accent-[var(--color-accent)]"
+                />
+                <span className="font-medium">mlock (lock in RAM)</span>
+              </label>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={!!config.noMmap}
+                  onChange={(e) => updateConfigField("noMmap", e.target.checked)}
+                  disabled={isReadonly}
+                  className="accent-[var(--color-accent)]"
+                />
+                <span className="font-medium">no-mmap (do not memory-map)</span>
+              </label>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={config.kvUnified ?? true}
+                  onChange={(e) => updateConfigField("kvUnified", e.target.checked)}
+                  disabled={isReadonly}
+                  className="accent-[var(--color-accent)]"
+                />
+                <span className="font-medium">Unified KV Cache</span>
+              </label>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={config.swaFull ?? false}
+                  onChange={(e) => updateConfigField("swaFull", e.target.checked)}
+                  disabled={isReadonly}
+                  className="accent-[var(--color-accent)]"
+                />
+                <span className="font-medium">Full-size SWA</span>
+              </label>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={config.noKvOffload ?? false}
+                  onChange={(e) => updateConfigField("noKvOffload", e.target.checked)}
+                  disabled={isReadonly}
+                  className="accent-[var(--color-accent)]"
+                />
+                <span className="font-medium">Disable KV Offload</span>
+              </label>
+
+              <label htmlFor="flashAttn" className="block font-medium mt-2">
+                Flash Attention
+              </label>
+              <select
+                id="flashAttn"
+                value={config.flashAttn ?? "auto"}
+                onChange={(e) =>
+                  updateConfigField("flashAttn", e.target.value as "on" | "off" | "auto")
+                }
+                disabled={isReadonly}
+                className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded">
+                <option value="on">on</option>
+                <option value="off">off</option>
+                <option value="auto">auto</option>
+              </select>
+
+              <label htmlFor="cacheReuse" className="block font-medium mt-2">
+                Cache Reuse (0 = default)
+              </label>
+              <NumberDraftInput
+                id="cacheReuse"
+                integer
+                min={LOAD_PRESET_BOUNDS.cacheReuse.min}
+                max={LOAD_PRESET_BOUNDS.cacheReuse.max}
+                value={config.cacheReuse ?? 0}
+                onCommit={(value) => updateConfigField("cacheReuse", value ?? 0)}
+                disabled={isReadonly}
+                className="w-full bg-[var(--color-bg)] px-2 py-1 border border-[var(--color-border)] rounded"
+              />
+
+              <label htmlFor="cacheRamMib" className="block font-medium mt-2">
+                RAM Prompt Cache MiB (--cache-ram)
+              </label>
+              <NumberDraftInput
+                id="cacheRamMib"
+                integer
+                allowEmpty
+                min={LOAD_PRESET_BOUNDS.cacheRamMib.min}
+                max={LOAD_PRESET_BOUNDS.cacheRamMib.max}
+                value={config.cacheRamMib}
+                onCommit={(value) => updateConfigField("cacheRamMib", value)}
+                disabled={isReadonly}
+                placeholder="Default (8192)"
+                className="w-full bg-[var(--color-bg)] px-2 py-1 border border-[var(--color-border)] rounded font-mono"
+              />
+              <p className="text-[11px] text-[var(--color-text-muted)]">
+                Max system RAM for prompt checkpoints (-1 = unlimited, 0 = disabled, blank = default
+                8192 MiB). Lowering this prevents pagefile swapping when running large MoE models.
+              </p>
+
+              <label className="flex items-center gap-2 mt-2">
+                <input
+                  id="slotCacheEnabled"
+                  type="checkbox"
+                  checked={config.slotCacheEnabled === true}
+                  onChange={(e) => updateConfigField("slotCacheEnabled", e.target.checked)}
+                  disabled={isReadonly}
+                  className="accent-[var(--color-accent)]"
+                />
+                <span className="font-medium">Disk KV Slot Cache (--slot-save-path)</span>
+              </label>
+              <p className="text-[11px] text-[var(--color-text-muted)]">
+                Off by default (matches llama-server). When enabled, saves slot 0 KV state to disk
+                per chat so switching chats or reloading the same model reuses pre-evaluated prompt
+                context instead of re-prefilling.
+              </p>
+
+              <label htmlFor="contextCheckpoints" className="block font-medium mt-2">
+                Context Checkpoints
+              </label>
+              <NumberDraftInput
+                id="contextCheckpoints"
+                integer
+                min={LOAD_PRESET_BOUNDS.contextCheckpoints.min}
+                max={LOAD_PRESET_BOUNDS.contextCheckpoints.max}
+                value={config.contextCheckpoints ?? 32}
+                onCommit={(value) => updateConfigField("contextCheckpoints", value ?? 32)}
+                disabled={isReadonly}
+                className="w-full bg-[var(--color-bg)] px-2 py-1 border border-[var(--color-border)] rounded"
+              />
+
+              <div className="mt-2 text-xs border-t border-[var(--color-border)] pt-2 space-y-2">
+                <label htmlFor="kvCacheK" className="block font-medium">
+                  KV Cache Type (K)
+                </label>
+                <select
+                  id="kvCacheK"
+                  value={config.kvCacheTypeK ?? "f16"}
+                  onChange={(e) =>
+                    updateConfigField(
+                      "kvCacheTypeK",
+                      e.target.value as ModelLoadConfig["kvCacheTypeK"],
+                    )
+                  }
+                  disabled={isReadonly}
+                  className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded">
+                  <option value="f16">f16</option>
+                  <option value="f32">f32</option>
+                  <option value="bf16">bf16</option>
+                  <option value="q8_0">q8_0</option>
+                  <option value="q5_1">q5_1</option>
+                  <option value="q5_0">q5_0</option>
+                  <option value="q4_1">q4_1</option>
+                  <option value="q4_0">q4_0</option>
+                  <option value="iq4_nl">iq4_nl</option>
+                </select>
+                <label htmlFor="kvCacheV" className="block font-medium">
+                  KV Cache Type (V)
+                </label>
+                <select
+                  id="kvCacheV"
+                  value={config.kvCacheTypeV ?? "f16"}
+                  onChange={(e) =>
+                    updateConfigField(
+                      "kvCacheTypeV",
+                      e.target.value as ModelLoadConfig["kvCacheTypeV"],
+                    )
+                  }
+                  disabled={isReadonly}
+                  className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded">
+                  <option value="f16">f16</option>
+                  <option value="f32">f32</option>
+                  <option value="bf16">bf16</option>
+                  <option value="q8_0">q8_0</option>
+                  <option value="q5_1">q5_1</option>
+                  <option value="q5_0">q5_0</option>
+                  <option value="q4_1">q4_1</option>
+                  <option value="q4_0">q4_0</option>
+                  <option value="iq4_nl">iq4_nl</option>
+                </select>
+              </div>
+            </div>
+          )}
+        />
+
+        <Accordion
+          title="RoPE Scaling"
+          renderBody={() => (
+            <div className="space-y-2 text-xs">
+              <label htmlFor="ropeScaling" className="block font-medium">
+                RoPE Scaling
+              </label>
+              <select
+                id="ropeScaling"
+                value={config.ropeScaling ?? "none"}
+                onChange={(e) =>
+                  updateConfigField("ropeScaling", e.target.value as "none" | "linear" | "yarn")
+                }
+                disabled={isReadonly}
+                className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded">
+                <option value="none">none</option>
+                <option value="linear">linear</option>
+                <option value="yarn">yarn</option>
+              </select>
+              <label htmlFor="ropeFreqBase" className="block font-medium mt-2">
+                RoPE Freq Base
+              </label>
+              <NumberDraftInput
+                id="ropeFreqBase"
+                min={LOAD_PRESET_BOUNDS.ropeFreqBase.min}
+                max={LOAD_PRESET_BOUNDS.ropeFreqBase.max}
+                value={config.ropeFreqBase || 0}
+                onCommit={(value) => updateConfigField("ropeFreqBase", value ?? 0)}
+                disabled={isReadonly}
+                className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded"
+              />
+              <label htmlFor="ropeFreqScale" className="block font-medium mt-2">
+                RoPE Freq Scale
+              </label>
+              <NumberDraftInput
+                id="ropeFreqScale"
+                min={LOAD_PRESET_BOUNDS.ropeFreqScale.min}
+                max={LOAD_PRESET_BOUNDS.ropeFreqScale.max}
+                value={config.ropeFreqScale ?? 0}
+                onCommit={(value) => updateConfigField("ropeFreqScale", value ?? 0)}
+                disabled={isReadonly}
+                className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded"
+              />
+            </div>
+          )}
+        />
 
         <Accordion title="Speculative Decoding">
           <div className="space-y-2 text-xs">
             {(() => {
-              const availability = getSpeculativeDecodingAvailability(matchingModel, models);
+              const availability = specAvailability;
               const currentType = config.specType ?? "off";
               const isInvalidSpecialized = !isSpecModeAvailable(currentType, availability);
               const specializedOptions: {
@@ -1849,28 +1982,17 @@ export function LoadPresetEditor() {
           </div>
         </Accordion>
 
-        <Accordion title="LoRA Adapters">
-          {(() => {
+        <Accordion
+          title="LoRA Adapters"
+          renderBody={() => {
             const adapters = config.loraAdapters ?? [];
-            const modelArch = matchingModel?.metadata?.architecture?.toLowerCase();
-            const availableDetected = discoveredLoras
-              .filter(
-                (candidate) =>
-                  !adapters.some((existing) => modelPathsMatch(existing.path, candidate.path)),
-              )
-              .slice()
-              .sort((a, b) => {
-                const aMatch =
-                  Boolean(modelArch) &&
-                  modelArch !== "unknown" &&
-                  a.architecture.toLowerCase() === modelArch;
-                const bMatch =
-                  Boolean(modelArch) &&
-                  modelArch !== "unknown" &&
-                  b.architecture.toLowerCase() === modelArch;
-                if (aMatch !== bMatch) return aMatch ? -1 : 1;
-                return a.name.localeCompare(b.name);
-              });
+            const modelArch = modelArchLower;
+            const availableDetected = availableDetectedLoras;
+            const pathCounts = new Map<string, number>();
+            for (const row of adapters) {
+              const key = normalizedPathKey(row.path);
+              if (key) pathCounts.set(key, (pathCounts.get(key) ?? 0) + 1);
+            }
             const updateAdapters = (nextAdapters: LoraAdapterConfig[]) => {
               updateConfigField("loraAdapters", nextAdapters);
             };
@@ -1943,15 +2065,9 @@ export function LoadPresetEditor() {
                   <div className="space-y-2">
                     {adapters.map((adapter, idx) => {
                       const trimmedPath = adapter.path.trim();
-                      const discovered = trimmedPath
-                        ? discoveredLoras.find((item) => modelPathsMatch(item.path, trimmedPath))
-                        : undefined;
-                      const isDuplicate =
-                        trimmedPath.length > 0 &&
-                        adapters.some(
-                          (other, otherIdx) =>
-                            otherIdx !== idx && modelPathsMatch(other.path, trimmedPath),
-                        );
+                      const normKey = trimmedPath ? normalizedPathKey(trimmedPath) : "";
+                      const discovered = normKey ? discoveredLoraByPath.get(normKey) : undefined;
+                      const isDuplicate = normKey.length > 0 && (pathCounts.get(normKey) ?? 0) > 1;
                       const hasComma = trimmedPath.includes(",");
                       const archMismatch =
                         discovered &&
@@ -1973,7 +2089,7 @@ export function LoadPresetEditor() {
                       };
                       return (
                         <div
-                          key={`${adapter.path || "custom"}-${idx}`}
+                          key={`${localState.id ?? "preset"}-lora-${idx}`}
                           className="p-2 rounded border border-[var(--color-border)] bg-[var(--color-surface-elevated)] space-y-2">
                           <div className="flex items-center justify-between gap-2">
                             <label className="flex items-center gap-2 min-w-0">
@@ -2082,8 +2198,8 @@ export function LoadPresetEditor() {
                 </p>
               </div>
             );
-          })()}
-        </Accordion>
+          }}
+        />
 
         <Accordion title="Advanced (NUMA, Tensor Split)">
           <div className="space-y-2 text-xs">
@@ -2221,115 +2337,119 @@ export function LoadPresetEditor() {
           </p>
         </section>
 
-        <Accordion title="Thinking Tag Override">
-          <div className="space-y-2 text-xs">
-            <p className="text-[var(--color-text-muted)]">
-              Open and close tags split thinking out of the model stream. Enable Token is sent to
-              the chat template as <code>enable_token</code> when set; thinking on/off is still the
-              inference preset.
-            </p>
-            <div>
-              <label htmlFor="thinkingOpenTag" className="block font-medium mb-1">
-                Open Tag
-              </label>
-              <input
-                id="thinkingOpenTag"
-                type="text"
-                value={localState.thinkingTagOverride?.openTag ?? ""}
-                onChange={(e) =>
-                  updatePresetField("thinkingTagOverride", {
-                    openTag: e.target.value,
-                    closeTag:
-                      localState.thinkingTagOverride?.closeTag ??
-                      detectThinkingTagOverride(matchingModel?.metadata?.architecture).closeTag,
-                    enableToken: localState.thinkingTagOverride?.enableToken,
-                  })
-                }
-                disabled={isReadonly}
-                className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-2 py-1 outline-none font-mono text-sm"
-                placeholder={
-                  detectThinkingTagOverride(matchingModel?.metadata?.architecture).openTag
-                }
-              />
+        <Accordion
+          title="Thinking Tag Override"
+          renderBody={() => (
+            <div className="space-y-2 text-xs">
+              <p className="text-[var(--color-text-muted)]">
+                Open and close tags split thinking out of the model stream. Enable Token is sent to
+                the chat template as <code>enable_token</code> when set; thinking on/off is still
+                the inference preset.
+              </p>
+              <div>
+                <label htmlFor="thinkingOpenTag" className="block font-medium mb-1">
+                  Open Tag
+                </label>
+                <input
+                  id="thinkingOpenTag"
+                  type="text"
+                  value={localState.thinkingTagOverride?.openTag ?? ""}
+                  onChange={(e) =>
+                    updatePresetField("thinkingTagOverride", {
+                      openTag: e.target.value,
+                      closeTag:
+                        localState.thinkingTagOverride?.closeTag ??
+                        detectThinkingTagOverride(matchingModel?.metadata?.architecture).closeTag,
+                      enableToken: localState.thinkingTagOverride?.enableToken,
+                    })
+                  }
+                  disabled={isReadonly}
+                  className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-2 py-1 outline-none font-mono text-sm"
+                  placeholder={
+                    detectThinkingTagOverride(matchingModel?.metadata?.architecture).openTag
+                  }
+                />
+              </div>
+              <div>
+                <label htmlFor="thinkingCloseTag" className="block font-medium mb-1">
+                  Close Tag
+                </label>
+                <input
+                  id="thinkingCloseTag"
+                  type="text"
+                  value={localState.thinkingTagOverride?.closeTag ?? ""}
+                  onChange={(e) =>
+                    updatePresetField("thinkingTagOverride", {
+                      openTag:
+                        localState.thinkingTagOverride?.openTag ??
+                        detectThinkingTagOverride(matchingModel?.metadata?.architecture).openTag,
+                      closeTag: e.target.value,
+                      enableToken: localState.thinkingTagOverride?.enableToken,
+                    })
+                  }
+                  disabled={isReadonly}
+                  className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-2 py-1 outline-none font-mono text-sm"
+                  placeholder={
+                    detectThinkingTagOverride(matchingModel?.metadata?.architecture).closeTag
+                  }
+                />
+              </div>
+              <div>
+                <label htmlFor="thinkingEnableToken" className="block font-medium mb-1">
+                  Enable Token
+                </label>
+                <input
+                  id="thinkingEnableToken"
+                  type="text"
+                  value={localState.thinkingTagOverride?.enableToken ?? ""}
+                  onChange={(e) => {
+                    const archDefaults = detectThinkingTagOverride(
+                      matchingModel?.metadata?.architecture,
+                    );
+                    const nextEnableToken =
+                      e.target.value.length > 0
+                        ? e.target.value
+                        : archDefaults.enableToken !== undefined
+                          ? ""
+                          : undefined;
+                    updatePresetField("thinkingTagOverride", {
+                      openTag: localState.thinkingTagOverride?.openTag ?? archDefaults.openTag,
+                      closeTag: localState.thinkingTagOverride?.closeTag ?? archDefaults.closeTag,
+                      enableToken: nextEnableToken,
+                    });
+                  }}
+                  disabled={isReadonly}
+                  className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-2 py-1 outline-none font-mono text-sm"
+                  placeholder={
+                    detectThinkingTagOverride(matchingModel?.metadata?.architecture).enableToken ??
+                    "Optional"
+                  }
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--color-text-muted)]">
+                  Architecture: {matchingModel?.metadata?.architecture || "unknown"}
+                </span>
+                <button
+                  type="button"
+                  disabled={isReadonly}
+                  onClick={() =>
+                    updatePresetField(
+                      "thinkingTagOverride",
+                      detectThinkingTagOverride(matchingModel?.metadata?.architecture),
+                    )
+                  }
+                  className="text-xs text-[var(--color-text-muted)] hover:text-[var(--color-accent)] disabled:opacity-50">
+                  Detect from architecture
+                </button>
+              </div>
             </div>
-            <div>
-              <label htmlFor="thinkingCloseTag" className="block font-medium mb-1">
-                Close Tag
-              </label>
-              <input
-                id="thinkingCloseTag"
-                type="text"
-                value={localState.thinkingTagOverride?.closeTag ?? ""}
-                onChange={(e) =>
-                  updatePresetField("thinkingTagOverride", {
-                    openTag:
-                      localState.thinkingTagOverride?.openTag ??
-                      detectThinkingTagOverride(matchingModel?.metadata?.architecture).openTag,
-                    closeTag: e.target.value,
-                    enableToken: localState.thinkingTagOverride?.enableToken,
-                  })
-                }
-                disabled={isReadonly}
-                className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-2 py-1 outline-none font-mono text-sm"
-                placeholder={
-                  detectThinkingTagOverride(matchingModel?.metadata?.architecture).closeTag
-                }
-              />
-            </div>
-            <div>
-              <label htmlFor="thinkingEnableToken" className="block font-medium mb-1">
-                Enable Token
-              </label>
-              <input
-                id="thinkingEnableToken"
-                type="text"
-                value={localState.thinkingTagOverride?.enableToken ?? ""}
-                onChange={(e) => {
-                  const archDefaults = detectThinkingTagOverride(
-                    matchingModel?.metadata?.architecture,
-                  );
-                  const nextEnableToken =
-                    e.target.value.length > 0
-                      ? e.target.value
-                      : archDefaults.enableToken !== undefined
-                        ? ""
-                        : undefined;
-                  updatePresetField("thinkingTagOverride", {
-                    openTag: localState.thinkingTagOverride?.openTag ?? archDefaults.openTag,
-                    closeTag: localState.thinkingTagOverride?.closeTag ?? archDefaults.closeTag,
-                    enableToken: nextEnableToken,
-                  });
-                }}
-                disabled={isReadonly}
-                className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-2 py-1 outline-none font-mono text-sm"
-                placeholder={
-                  detectThinkingTagOverride(matchingModel?.metadata?.architecture).enableToken ??
-                  "Optional"
-                }
-              />
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--color-text-muted)]">
-                Architecture: {matchingModel?.metadata?.architecture || "unknown"}
-              </span>
-              <button
-                type="button"
-                disabled={isReadonly}
-                onClick={() =>
-                  updatePresetField(
-                    "thinkingTagOverride",
-                    detectThinkingTagOverride(matchingModel?.metadata?.architecture),
-                  )
-                }
-                className="text-xs text-[var(--color-text-muted)] hover:text-[var(--color-accent)] disabled:opacity-50">
-                Detect from architecture
-              </button>
-            </div>
-          </div>
-        </Accordion>
+          )}
+        />
 
-        <Accordion title="Effective CLI Command">
-          {(() => {
+        <Accordion
+          title="Effective CLI Command"
+          renderBody={() => {
             const previewConfig: ModelLoadConfig = {
               ...createDefaultLoadConfig(config.modelPath || ""),
               ...config,
@@ -2394,8 +2514,8 @@ export function LoadPresetEditor() {
                 )}
               </div>
             );
-          })()}
-        </Accordion>
+          }}
+        />
       </div>
 
       <div className="p-4 border-t border-[var(--color-border)] bg-[var(--color-surface-elevated)] flex flex-col gap-2">
@@ -2413,21 +2533,11 @@ export function LoadPresetEditor() {
             (loadedConfig?.presetId === localState.id ||
               (Boolean(config.modelPath) &&
                 modelPathsMatch(loadedModel.primaryPath, config.modelPath))) && (
-              <button
-                type="button"
+              <SaveAndReloadButton
+                disabled={Boolean(isReadonly) || isMutating || isReloading}
+                isReloading={isReloading}
                 onClick={() => void handleSaveAndReload()}
-                disabled={
-                  isReadonly ||
-                  isMutating ||
-                  isReloading ||
-                  isGenerating ||
-                  isWaitingForToolApproval
-                }
-                title="Save preset changes and reload the active model immediately"
-                className="shrink-0 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-[var(--color-accent)] text-[var(--color-accent)] hover:bg-[var(--color-accent)]/10 transition-colors font-medium text-xs disabled:opacity-50">
-                <RefreshCw size={14} className={isReloading ? "animate-spin" : ""} />
-                {isReloading ? "Reloading…" : "Save & Reload"}
-              </button>
+              />
             )}
         </div>
       </div>

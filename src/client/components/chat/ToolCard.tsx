@@ -4,7 +4,7 @@
  */
 
 import { Check, ChevronDown, ChevronUp, Edit, Play, Terminal, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import type { ChatMessage } from "../../../shared/types";
 import { useAppStore } from "../../store";
 import { parseToolArguments } from "../DraftInputs";
@@ -37,16 +37,31 @@ interface ToolCardProps {
 }
 
 /**
- * Renders a tool call card, allowing users to modify parameters and approve or cancel execution.
- *
- * When rendered inside {@link import("./ChatView").ChatView}, `resultMsg`, `isLatestAssistant`,
- * and `isPendingApproval` are passed as precomputed props so historical cards never scan
- * `state.messages` on streamed token batches.
- *
- * @param props - The component properties: {@link ToolCardProps}.
- * @returns The rendered React element.
+ * Fully resolved props passed to {@link ToolCardBody} with zero Zustand subscriptions.
  */
-export function ToolCard({
+interface ResolvedToolCardProps {
+  /** The tool call object received from the model. */
+  toolCall: ToolCardProps["toolCall"];
+  /** Resolved tool result message, or `null` / `undefined` when not yet executed. */
+  resultMsg: ChatMessage | null | undefined;
+  /** Whether the owning assistant message is the latest assistant turn. */
+  isLatestAssistant: boolean;
+  /** Whether this specific tool call is currently awaiting approval. */
+  isPendingApproval: boolean;
+  /** Callback to approve the execution of the tool call. */
+  onApprove: ToolCardProps["onApprove"];
+  /** Callback to reject the execution of the tool call. */
+  onReject: ToolCardProps["onReject"];
+}
+
+/**
+ * Store-subscribed fallback wrapper used only when a standalone caller omits one
+ * or more of the precomputed props (`resultMsg`, `isLatestAssistant`, `isPendingApproval`).
+ *
+ * @param props - Tool card props with at least one omitted precomputed field.
+ * @returns The rendered tool card body bound to store selectors.
+ */
+function StoreBackedToolCard({
   messageId,
   toolCall,
   resultMsg: resultMsgProp,
@@ -80,10 +95,35 @@ export function ToolCard({
     return false;
   });
 
-  const resultMsg = hasResultProp ? resultMsgProp : storeResultMsg;
-  const isLatestAssistant = hasLatestProp ? isLatestAssistantProp : storeIsLatestAssistant;
-  const isPendingApproval = hasPendingProp ? isPendingApprovalProp : storeIsPendingApproval;
+  return (
+    <ToolCardBody
+      toolCall={toolCall}
+      resultMsg={hasResultProp ? resultMsgProp : storeResultMsg}
+      isLatestAssistant={hasLatestProp ? isLatestAssistantProp : storeIsLatestAssistant}
+      isPendingApproval={hasPendingProp ? isPendingApprovalProp : storeIsPendingApproval}
+      onApprove={onApprove}
+      onReject={onReject}
+    />
+  );
+}
 
+/**
+ * Pure presentation and local argument-editing body for {@link ToolCard}.
+ *
+ * Keeps zero Zustand store subscriptions so historical tool cards never wake up
+ * on streamed token frames.
+ *
+ * @param props - Pre-resolved tool call state and approval callbacks.
+ * @returns The rendered React element.
+ */
+const ToolCardBody = memo(function ToolCardBody({
+  toolCall,
+  resultMsg,
+  isLatestAssistant,
+  isPendingApproval,
+  onApprove,
+  onReject,
+}: ResolvedToolCardProps) {
   const isExecuted = !!resultMsg;
   const canAct = !isExecuted && isPendingApproval && isLatestAssistant;
   const toolResult = resultMsg?.content;
@@ -285,4 +325,34 @@ export function ToolCard({
       </div>
     </div>
   );
-}
+});
+
+/**
+ * Renders a tool call card, allowing users to modify parameters and approve or cancel execution.
+ *
+ * When rendered inside {@link import("./ChatView").ChatView}, `resultMsg`, `isLatestAssistant`,
+ * and `isPendingApproval` are passed as precomputed props so historical cards mount
+ * {@link ToolCardBody} directly with zero Zustand store subscriptions.
+ *
+ * @param props - The component properties: {@link ToolCardProps}.
+ * @returns The rendered React element.
+ */
+export const ToolCard = memo(function ToolCard(props: ToolCardProps) {
+  if (
+    props.resultMsg !== undefined &&
+    props.isLatestAssistant !== undefined &&
+    props.isPendingApproval !== undefined
+  ) {
+    return (
+      <ToolCardBody
+        toolCall={props.toolCall}
+        resultMsg={props.resultMsg}
+        isLatestAssistant={props.isLatestAssistant}
+        isPendingApproval={props.isPendingApproval}
+        onApprove={props.onApprove}
+        onReject={props.onReject}
+      />
+    );
+  }
+  return <StoreBackedToolCard {...props} />;
+});

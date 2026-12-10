@@ -265,4 +265,151 @@ describe("HardwareOptimizationModal", () => {
       }
     }
   });
+
+  it("supports goal switching, target context changes, mmproj tradeoff previews, and selective field apply", async () => {
+    const GIB = 1024 * 1024 * 1024;
+    const onApply = mock();
+    const receivedBodies: Array<Record<string, unknown>> = [];
+
+    globalThis.fetch = asFetch(
+      mock((_input, init) => {
+        const parsed = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        receivedBodies.push(parsed);
+        const goal = String(parsed["goal"] ?? "balanced");
+        const loadMmproj = parsed["loadMmproj"] !== false;
+        const ctx =
+          typeof parsed["targetContextSize"] === "number"
+            ? parsed["targetContextSize"]
+            : goal === "max_context"
+              ? 65536
+              : loadMmproj
+                ? 16384
+                : 32768;
+
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              config: {
+                gpuLayers: -1,
+                contextSize: ctx,
+                threads: 8,
+                kvCacheTypeK: goal === "max_context" ? "q4_0" : "q8_0",
+                kvCacheTypeV: goal === "max_context" ? "q4_0" : "q8_0",
+                ...(parsed["loadMmproj"] !== undefined ? { loadMmproj } : {}),
+              },
+              goal,
+              strategy: "full_gpu",
+              budget: {
+                vramBudgetBytes: 11 * GIB,
+                vramTotalBytes: 12 * GIB,
+                vramWeightsBytes: 7 * GIB,
+                vramKvCacheBytes: 1.5 * GIB,
+                vramCompanionBytes: loadMmproj ? 1.1 * GIB : 0,
+                vramComputeBytes: 0.4 * GIB,
+                vramReserveBytes: 0.4 * GIB,
+                ramTotalBytes: 32 * GIB,
+                ramAvailableBytes: 24 * GIB,
+                ramWeightsBytes: 0,
+                ramKvCacheBytes: 0,
+                ramPromptCacheBytes: 2 * GIB,
+              },
+              explanations: [
+                {
+                  field: "gpuLayers",
+                  summary: `Full GPU offload with ${ctx} context.`,
+                  kind: "change",
+                },
+              ],
+              hardware: {
+                totalRamBytes: 32 * GIB,
+                availableRamBytes: 24 * GIB,
+                cpuThreads: 24,
+                cpuPhysicalCores: 16,
+                cpuPerformanceCores: 8,
+                gpus: [
+                  {
+                    name: "NVIDIA RTX 4070",
+                    vramBytes: 12 * GIB,
+                    freeVramBytes: 11 * GIB,
+                    backend: "cuda",
+                  },
+                ],
+              },
+              usedExactTensorLayout: true,
+              ...(loadMmproj
+                ? {
+                    mmprojTradeoff: {
+                      mmprojBytes: 1.1 * GIB,
+                      summary:
+                        "Disabling the 1.10 GiB vision/audio projector unlocks 16k → 32k context.",
+                    },
+                  }
+                : {}),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }),
+    );
+
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <HardwareOptimizationModal
+            modelPath="/models/gemma4-12b.gguf"
+            currentConfig={{ gpuLayers: "auto", contextSize: 4096, threads: 4, loadMmproj: true }}
+            hasMmproj
+            onApply={onApply}
+            onClose={() => {}}
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(await screen.findByText("Full GPU Offload")).toBeTruthy();
+    expect(screen.getByText("Exact GGUF tensor layout")).toBeTruthy();
+    expect(screen.getByText("16 Physical (8P) / 24 Logical")).toBeTruthy();
+    expect(screen.getByText(/Disabling the 1\.10 GiB vision\/audio projector/i)).toBeTruthy();
+
+    // Switch goal to Max Context
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Max Context" }));
+    });
+    expect(await screen.findByText("Full GPU offload with 65536 context.")).toBeTruthy();
+    expect(receivedBodies.at(-1)?.["goal"]).toBe("max_context");
+
+    // Change Target Context dropdown to 32k
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText("Target context size"), {
+        target: { value: "32768" },
+      });
+    });
+    expect(await screen.findByText("Full GPU offload with 32768 context.")).toBeTruthy();
+    expect(receivedBodies.at(-1)?.["targetContextSize"]).toBe(32768);
+
+    // Click "Preview text-only" on the mmproj tradeoff banner
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /preview text-only/i }));
+    });
+    expect(receivedBodies.at(-1)?.["loadMmproj"]).toBe(false);
+
+    // Uncheck Decode Threads (-t) before applying so it is omitted from onApply payload
+    const threadsCheckbox = screen.getByLabelText(/Decode Threads/i) as HTMLInputElement;
+    expect(threadsCheckbox.checked).toBe(true);
+    await act(async () => {
+      fireEvent.click(threadsCheckbox);
+    });
+    expect(threadsCheckbox.checked).toBe(false);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /apply settings/i }));
+    });
+
+    expect(onApply).toHaveBeenCalledTimes(1);
+    const applied = onApply.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(applied["gpuLayers"]).toBe(-1);
+    expect(applied["contextSize"]).toBe(32768);
+    expect(applied["loadMmproj"]).toBe(false);
+    expect("threads" in applied).toBe(false);
+  });
 });

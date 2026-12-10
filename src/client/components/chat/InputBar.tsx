@@ -5,7 +5,7 @@
 
 import { Bot, Loader2, Paperclip, Plus, Send, X } from "lucide-react";
 import type React from "react";
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useDropzone } from "react-dropzone";
 import { useAppStore } from "../../store";
 
@@ -19,10 +19,63 @@ const MAX_COMPOSER_FILES = 5;
 const MAX_COMPOSER_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_STORED_DRAFTS = 100;
 const DRAFTS_STORAGE_KEY = "llamaforge:composer-drafts";
+const DRAFT_PERSIST_DEBOUNCE_MS = 300;
+const MAX_COMPOSER_TEXTAREA_HEIGHT_PX = 200;
 
 /** Bounded in-memory LRU cache of unsent text drafts keyed by conversation id. */
 const composerDrafts = new Map<string, string>();
 let hydratedDraftsFromStorage = false;
+let pendingDraftPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let draftLifecycleHooksInstalled = false;
+
+/**
+ * Installs one-time `visibilitychange` and `pagehide` flush listeners so a
+ * debounced draft write is never lost when switching tabs or closing the page.
+ *
+ * @returns No return value.
+ */
+function ensureDraftLifecycleHooks(): void {
+  if (draftLifecycleHooksInstalled || typeof window === "undefined") return;
+  draftLifecycleHooksInstalled = true;
+  const flushIfHidden = () => {
+    if (typeof document === "undefined" || document.visibilityState === "hidden") {
+      flushPendingDraftPersist();
+    }
+  };
+  window.addEventListener("pagehide", flushPendingDraftPersist);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", flushIfHidden);
+  }
+}
+
+/**
+ * Flushes any queued debounced draft persistence to `sessionStorage` immediately.
+ *
+ * @returns No return value.
+ */
+function flushPendingDraftPersist(): void {
+  if (pendingDraftPersistTimer === null) return;
+  clearTimeout(pendingDraftPersistTimer);
+  pendingDraftPersistTimer = null;
+  persistDraftsToStorage();
+}
+
+/**
+ * Schedules a trailing debounced `sessionStorage` write for composer drafts so
+ * fast typing does not serialize up to 100 drafts on every keystroke.
+ *
+ * @returns No return value.
+ */
+function scheduleDraftPersist(): void {
+  ensureDraftLifecycleHooks();
+  if (pendingDraftPersistTimer !== null) {
+    clearTimeout(pendingDraftPersistTimer);
+  }
+  pendingDraftPersistTimer = setTimeout(() => {
+    pendingDraftPersistTimer = null;
+    persistDraftsToStorage();
+  }, DRAFT_PERSIST_DEBOUNCE_MS);
+}
 
 /**
  * Hydrates unsent composer drafts from `sessionStorage` once per page session.
@@ -95,7 +148,7 @@ function writeComposerDraft(conversationId: string | undefined, text: string): v
       composerDrafts.delete(oldestKey);
     }
   }
-  persistDraftsToStorage();
+  scheduleDraftPersist();
 }
 
 /**
@@ -108,6 +161,10 @@ export function clearComposerDraft(conversationId: string | undefined): void {
   if (!conversationId) return;
   ensureDraftsHydrated();
   if (composerDrafts.delete(conversationId)) {
+    if (pendingDraftPersistTimer !== null) {
+      clearTimeout(pendingDraftPersistTimer);
+      pendingDraftPersistTimer = null;
+    }
     persistDraftsToStorage();
   }
 }
@@ -118,6 +175,10 @@ export function clearComposerDraft(conversationId: string | undefined): void {
  * @returns No return value.
  */
 export function clearAllComposerDrafts(): void {
+  if (pendingDraftPersistTimer !== null) {
+    clearTimeout(pendingDraftPersistTimer);
+    pendingDraftPersistTimer = null;
+  }
   composerDrafts.clear();
   hydratedDraftsFromStorage = true;
   try {
@@ -231,6 +292,8 @@ export const InputBar = memo(function InputBar({
   const filesRef = useRef<PendingAttachment[]>([]);
   const sendingRef = useRef(false);
   const conversationIdRef = useRef(conversationId);
+  const lastTextareaLengthRef = useRef(inputContent.length);
+  const textareaCappedRef = useRef(false);
 
   useEffect(() => {
     conversationIdRef.current = conversationId;
@@ -242,6 +305,7 @@ export const InputBar = memo(function InputBar({
 
   useEffect(() => {
     return () => {
+      flushPendingDraftPersist();
       for (const file of filesRef.current) {
         revokePreviewUrl(file.previewUrl);
       }
@@ -250,6 +314,7 @@ export const InputBar = memo(function InputBar({
 
   useEffect(() => {
     if (conversationId === undefined) return;
+    textareaCappedRef.current = false;
     setInputContent(readComposerDraft(conversationId));
     setPrefillMode(false);
     const previous = filesRef.current;
@@ -260,12 +325,24 @@ export const InputBar = memo(function InputBar({
     setFiles([]);
   }, [conversationId]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: we want to trigger this when inputContent changes
-  useEffect(() => {
-    if (textareaRef.current) {
-      textareaRef.current.style.height = "auto";
-      textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 200)}px`;
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    const prevLength = lastTextareaLengthRef.current;
+    const nextLength = inputContent.length;
+    lastTextareaLengthRef.current = nextLength;
+    // Skip forced layout reflow when appending characters to a textarea already clamped at max height.
+    if (
+      textareaCappedRef.current &&
+      nextLength >= prevLength &&
+      textarea.style.height === `${MAX_COMPOSER_TEXTAREA_HEIGHT_PX}px`
+    ) {
+      return;
     }
+    textarea.style.height = "auto";
+    const measuredHeight = textarea.scrollHeight;
+    textareaCappedRef.current = measuredHeight >= MAX_COMPOSER_TEXTAREA_HEIGHT_PX;
+    textarea.style.height = `${Math.min(measuredHeight, MAX_COMPOSER_TEXTAREA_HEIGHT_PX)}px`;
   }, [inputContent]);
 
   const composerLocked = !isActive || historyLocked;
@@ -446,10 +523,16 @@ export const InputBar = memo(function InputBar({
                   src={previewUrl}
                   aria-label={file.name}
                   muted
+                  preload="metadata"
                   className="h-8 w-8 rounded object-cover"
                 />
               ) : previewUrl ? (
-                <img src={previewUrl} alt={file.name} className="h-8 w-8 rounded object-cover" />
+                <img
+                  src={previewUrl}
+                  alt={file.name}
+                  decoding="async"
+                  className="h-8 w-8 rounded object-cover"
+                />
               ) : (
                 <Paperclip size={14} />
               )}

@@ -7,7 +7,7 @@
  * or a worker crash terminates that worker so the next call starts a fresh one.
  */
 
-import type { LlamaForgeTool } from "../../shared/types";
+import type { LlamaForgeTool, ToolExecutionContext } from "../../shared/types";
 
 /** How long one evaluation may run once the worker has finished loading mathjs. */
 const CALCULATION_TIMEOUT_MS = 2_000;
@@ -265,30 +265,72 @@ function startWorker(): CalculatorWorker {
  * @returns The worker that is ready to accept a message.
  * @throws When the worker fails to start or was cancelled while starting.
  */
-async function ensureWorker(): Promise<Worker> {
+async function ensureWorker(signal?: AbortSignal): Promise<Worker> {
+  if (signal?.aborted) {
+    throw new Error(CANCELLED_MESSAGE);
+  }
   const session = active ?? startWorker();
-  await session.ready;
-  if (!active || active.worker !== session.worker) {
+  if (!signal) {
+    await session.ready;
+  } else {
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => reject(new Error(CANCELLED_MESSAGE));
+      signal.addEventListener("abort", onAbort, { once: true });
+      session.ready.then(
+        () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        },
+        (err: unknown) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        },
+      );
+    });
+  }
+  if (signal?.aborted || !active || active.worker !== session.worker) {
     throw new Error(CANCELLED_MESSAGE);
   }
   return session.worker;
 }
 
 /**
- * Posts one message and waits for the matching response or the evaluation timeout.
+ * Posts one message and waits for the matching response, abort signal, or evaluation timeout.
  *
  * @param body - Message fields other than `id`.
+ * @param signal - Optional abort signal cancelling this evaluation.
  * @returns The worker's `result` field.
- * @throws When the worker reports an error, crashes, or exceeds the timeout.
+ * @throws When the worker reports an error, crashes, is aborted, or exceeds the timeout.
  */
-async function beginRequest(body: { expression: string } | { delayMs: number }): Promise<unknown> {
-  const worker = await ensureWorker();
+async function beginRequest(
+  body: { expression: string } | { delayMs: number },
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const worker = await ensureWorker(signal);
+  if (signal?.aborted) {
+    throw new Error(CANCELLED_MESSAGE);
+  }
   return new Promise((resolve, reject) => {
     const id = ++nextRequestId;
+    const onAbort = () => {
+      const current = pending.get(id);
+      if (!current || current.settled) return;
+      // Recycle the worker so a wedged evaluation cannot block subsequent requests.
+      failActive(new Error(CANCELLED_MESSAGE));
+    };
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+    };
     const entry: PendingEvaluation = {
       settled: false,
-      resolve,
-      reject,
+      resolve: (value) => {
+        cleanup();
+        resolve(value);
+      },
+      reject: (error) => {
+        cleanup();
+        reject(error);
+      },
       timer: setTimeout(() => {
         const current = pending.get(id);
         if (!current || current.settled) {
@@ -298,6 +340,7 @@ async function beginRequest(body: { expression: string } | { delayMs: number }):
       }, CALCULATION_TIMEOUT_MS),
     };
     pending.set(id, entry);
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       if ("expression" in body) {
         worker.postMessage({ id, expression: body.expression });
@@ -311,18 +354,42 @@ async function beginRequest(body: { expression: string } | { delayMs: number }):
 }
 
 /**
- * Runs `operation` after every earlier calculator call has settled.
+ * Runs `operation` after every earlier calculator call has settled, aborting early
+ * if `signal` fires while waiting in the queue.
  *
  * @param operation - Work that must not overlap another evaluation.
+ * @param signal - Optional abort signal that cancels the queued operation before start.
  * @returns The operation's result.
  */
-function enqueue<T>(operation: () => Promise<T>): Promise<T> {
-  const run = tail.then(operation);
+function enqueue<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error(CANCELLED_MESSAGE));
+  }
+  const run = tail.then(() => {
+    if (signal?.aborted) {
+      throw new Error(CANCELLED_MESSAGE);
+    }
+    return operation();
+  });
   tail = run.then(
     () => undefined,
     () => undefined,
   );
-  return run;
+  if (!signal) return run;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error(CANCELLED_MESSAGE));
+    signal.addEventListener("abort", onAbort, { once: true });
+    run.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      },
+    );
+  });
 }
 
 /**
@@ -384,7 +451,14 @@ const calculateTool: LlamaForgeTool = {
    * @returns `{ result }` on success. Numbers and booleans keep their types. Other mathjs values are formatted text.
    * @throws If the expression is missing, mathjs rejects it, the result is too large, or the calculation times out.
    */
-  async execute(args: Record<string, unknown>): Promise<{ result: unknown }> {
+  async execute(
+    args: Record<string, unknown>,
+    context?: ToolExecutionContext,
+  ): Promise<{ result: unknown }> {
+    const signal = context?.signal;
+    if (signal?.aborted) {
+      throw new Error(CANCELLED_MESSAGE);
+    }
     const expression = args["expression"];
     if (typeof expression !== "string" || expression.trim().length === 0) {
       throw new Error("calculate requires a non-empty string expression.");
@@ -392,7 +466,7 @@ const calculateTool: LlamaForgeTool = {
     if (expression.length > 1_000) {
       throw new Error(EXPRESSION_LIMIT_MESSAGE);
     }
-    const result = await enqueue(() => beginRequest({ expression }));
+    const result = await enqueue(() => beginRequest({ expression }, signal), signal);
     return { result };
   },
 };

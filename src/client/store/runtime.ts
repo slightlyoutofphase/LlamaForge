@@ -5,13 +5,114 @@
  */
 
 import { buildMessageMetrics, readPromptCacheCounts } from "../../shared/generationMetrics";
-import type { ChatMessage, LlamaServerStatus, WsFrame, WsTokenFrame } from "../../shared/types";
+import type {
+  ChatMessage,
+  LlamaServerStatus,
+  WsFrame,
+  WsPromptProgressFrame,
+  WsTokenFrame,
+} from "../../shared/types";
+import {
+  appendLogLinesWithTrimCount,
+  appendLogLineWithTrimCount,
+  enqueueLogLine as enqueueLogLineToStore,
+  flushQueuedLogLines as flushQueuedLogLinesToStore,
+  MAX_LOG_LINES,
+} from "../logStore";
 import type { AppState, GenerationStats, StoreGet, StoreSet } from "./types";
 
-/** Maximum number of UI console log entries kept in memory. */
-export const MAX_LOG_LINES = 5000;
+export { appendLogLinesWithTrimCount, appendLogLineWithTrimCount, MAX_LOG_LINES };
+
 /** Maximum number of buffered WebSocket frames stored per non-active chat. */
 const MAX_PENDING_CHAT_FRAMES = 64;
+/** Maximum number of distinct non-active chats retained in `pendingChatFrames`. */
+const MAX_BUFFERED_CHATS = 16;
+/** Time-to-live (10 minutes) before unvisited background chat frame buffers expire. */
+const PENDING_CHAT_FRAMES_TTL_MS = 10 * 60_000;
+
+/**
+ * Adds `chatId` to `unreadChatIds` only when not already present, preserving
+ * array referential identity so sidebar subscribers skip redundant re-renders.
+ *
+ * @param unreadChatIds - Current unread chat ID array.
+ * @param chatId - Chat ID that received background activity.
+ * @returns Same array when already present, or a new array with `chatId` appended.
+ */
+export function addUnreadChatId(unreadChatIds: string[], chatId: string | undefined): string[] {
+  if (!chatId || unreadChatIds.includes(chatId)) return unreadChatIds;
+  return [...unreadChatIds, chatId];
+}
+
+/**
+ * Removes `chatId` from `unreadChatIds` only when present, preserving array
+ * referential identity when already absent.
+ *
+ * @param unreadChatIds - Current unread chat ID array.
+ * @param chatId - Chat ID to mark as read.
+ * @returns Same array when absent, or a filtered array without `chatId`.
+ */
+export function removeUnreadChatId(unreadChatIds: string[], chatId: string | undefined): string[] {
+  if (!chatId || !unreadChatIds.includes(chatId)) return unreadChatIds;
+  return unreadChatIds.filter((id) => id !== chatId);
+}
+
+/**
+ * Finds the index of a message by `id`, scanning from the tail backward so
+ * lookups targeting the active streaming assistant message complete in O(1).
+ *
+ * @param messages - Message list to scan.
+ * @param messageId - Target message identifier.
+ * @returns Matching index, or `-1` when not found.
+ */
+export function findMessageIndexFromTail(
+  messages: readonly Pick<ChatMessage, "id">[],
+  messageId: string,
+): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.id === messageId) return i;
+  }
+  return -1;
+}
+
+/**
+ * Selects the stable historical message list, returning `state.historicalMessages`
+ * by reference while the tail assistant message is streaming and falling back to
+ * `state.messages` otherwise (including direct `setState({ messages })` updates).
+ *
+ * @param state - Current Zustand application state.
+ * @returns Stable prefix messages excluding an active streaming tail, or full `messages`.
+ */
+export function selectHistoricalMessages(state: AppState): readonly ChatMessage[] {
+  const tail = state.streamingTailMessage;
+  if (
+    tail !== null &&
+    state.messages.length > 0 &&
+    state.messages[state.messages.length - 1] === tail &&
+    state.historicalMessages.length === state.messages.length - 1
+  ) {
+    return state.historicalMessages;
+  }
+  return state.messages;
+}
+
+/**
+ * Selects the active streaming tail message when paired with {@link selectHistoricalMessages}.
+ *
+ * @param state - Current Zustand application state.
+ * @returns Active streaming assistant message at the tail of `messages`, or `null`.
+ */
+export function selectStreamingTailMessage(state: AppState): ChatMessage | null {
+  const tail = state.streamingTailMessage;
+  if (
+    tail !== null &&
+    state.messages.length > 0 &&
+    state.messages[state.messages.length - 1] === tail &&
+    state.historicalMessages.length === state.messages.length - 1
+  ) {
+    return tail;
+  }
+  return null;
+}
 
 /**
  * Computes the next monotonic message `position` for a client-synthesized message
@@ -64,6 +165,12 @@ export function persistedTranscriptHeadId(
 export function compactTokenFrame(existing: WsTokenFrame, incoming: WsTokenFrame): WsTokenFrame {
   const hasExistingContent = existing.delta.length > 0;
   const hasExistingThinking = (existing.thinkingDelta?.length ?? 0) > 0;
+  const tokensCached = incoming.tokensCached ?? existing.tokensCached;
+  const promptTokens = incoming.promptTokens ?? existing.promptTokens;
+  const contextSize = incoming.contextSize ?? existing.contextSize;
+  const predictedTokens = incoming.predictedTokens ?? existing.predictedTokens;
+  const tokensPerSecond = incoming.tokensPerSecond ?? existing.tokensPerSecond;
+  const thinkingDurationMs = incoming.thinkingDurationMs ?? existing.thinkingDurationMs;
   return {
     ...incoming,
     delta: existing.delta + incoming.delta,
@@ -73,12 +180,12 @@ export function compactTokenFrame(existing: WsTokenFrame, incoming: WsTokenFrame
         : undefined,
     contentOffset: hasExistingContent ? existing.contentOffset : incoming.contentOffset,
     thinkingOffset: hasExistingThinking ? existing.thinkingOffset : incoming.thinkingOffset,
-    ...(incoming.predictedTokens !== undefined || existing.predictedTokens !== undefined
-      ? { predictedTokens: incoming.predictedTokens ?? existing.predictedTokens }
-      : {}),
-    ...(incoming.tokensPerSecond !== undefined || existing.tokensPerSecond !== undefined
-      ? { tokensPerSecond: incoming.tokensPerSecond ?? existing.tokensPerSecond }
-      : {}),
+    ...(tokensCached !== undefined ? { tokensCached } : {}),
+    ...(promptTokens !== undefined ? { promptTokens } : {}),
+    ...(contextSize !== undefined ? { contextSize } : {}),
+    ...(predictedTokens !== undefined ? { predictedTokens } : {}),
+    ...(tokensPerSecond !== undefined ? { tokensPerSecond } : {}),
+    ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
   };
 }
 
@@ -116,47 +223,6 @@ export function mergeBufferedText(existing: string, addition: string, offset?: n
   }
   if (addition.startsWith(existing)) return addition;
   return existing + addition;
-}
-
-/**
- * Appends a batch of log lines in a single allocation while enforcing the
- * in-memory log buffer limit, returning how many oldest lines were trimmed so
- * virtualized row keys stay monotonic.
- *
- * @param logs - Existing UI log lines.
- * @param lines - Formatted log lines to append.
- * @returns Updated log buffer and count of dropped head lines.
- */
-export function appendLogLinesWithTrimCount(
-  logs: string[],
-  lines: readonly string[],
-): { logs: string[]; dropped: number } {
-  if (lines.length === 0) {
-    return { logs, dropped: 0 };
-  }
-  const next = logs.concat(lines);
-  if (next.length <= MAX_LOG_LINES) {
-    return { logs: next, dropped: 0 };
-  }
-  const overflow = next.length - MAX_LOG_LINES;
-  const minDrop = Math.max(1, Math.floor(MAX_LOG_LINES * 0.1));
-  const dropCount = Math.max(overflow, minDrop);
-  return { logs: next.slice(dropCount), dropped: dropCount };
-}
-
-/**
- * Appends a single log line while enforcing the in-memory log buffer size limit,
- * returning how many oldest lines were trimmed so virtualized row keys stay monotonic.
- *
- * @param logs - Existing UI log lines.
- * @param line - New formatted log line to append.
- * @returns Updated log buffer and count of dropped head lines.
- */
-export function appendLogLineWithTrimCount(
-  logs: string[],
-  line: string,
-): { logs: string[]; dropped: number } {
-  return appendLogLinesWithTrimCount(logs, [line]);
 }
 
 /**
@@ -217,6 +283,8 @@ export interface StoreRuntime {
   pendingContextUsageChatId: string | null | undefined;
   /** In-flight coalesced context-usage refresh, shared by callers in the same turn. */
   pendingContextUsage: Promise<void> | null;
+  /** AbortController for the currently in-flight context-usage fetch. */
+  activeContextUsageController: AbortController | null;
   /** Monotonic request counter guarding `/api/server/status` responses against stale overwrites. */
   activeServerStatusRequestId: number;
   /** Expected server status for the currently coalesced `/api/server/status` refresh. */
@@ -231,9 +299,13 @@ export interface StoreRuntime {
   queuedLogLines: string[];
   /** Animation-frame handle for log batching. */
   liveLogFrameHandle: number | null;
+  /** Timestamp of the latest buffered frame per chat ID for TTL eviction. */
+  pendingChatFramesUpdatedAt: Map<string, number>;
+  /** Queued live prompt-progress frames coalesced per animation frame. */
+  queuedLivePromptProgressFrames: WsPromptProgressFrame[];
   /** Queued live token frames awaiting animation-frame batch flush. */
   queuedLiveTokenFrames: WsTokenFrame[];
-  /** Animation-frame handle for token batching. */
+  /** Animation-frame handle for token and prompt-progress batching. */
   liveTokenFrameHandle: number | null;
   /** Monotonic connection counter to ignore events from superseded sockets. */
   socketSerial: number;
@@ -264,6 +336,8 @@ export interface StoreRuntime {
   clearSocketTimers: () => void;
   /** Buffers a chat-scoped frame for replay when that chat finishes loading. */
   bufferChatFrame: (frame: WsFrame) => void;
+  /** Deletes any buffered WS frames and TTL metadata for `chatId`. */
+  deletePendingChatFrames: (chatId: string) => void;
   /** Checks whether an async chat load still matches the latest requested chat. */
   isCurrentChatLoadRequest: (requestId: number, chatId: string) => boolean;
   /** Enqueues a formatted log line for batched store write. */
@@ -272,9 +346,11 @@ export interface StoreRuntime {
   flushQueuedLogLines: () => void;
   /** Enqueues a live token frame for batched store write. */
   enqueueLiveTokenFrame: (frame: WsTokenFrame) => void;
-  /** Flushes queued live token frames immediately. */
+  /** Enqueues a live prompt-progress frame for animation-frame coalesced store write. */
+  enqueueLivePromptProgressFrame: (frame: WsPromptProgressFrame) => void;
+  /** Flushes queued live token and prompt-progress frames immediately. */
   flushQueuedLiveTokenFrames: () => void;
-  /** Discards all queued live token frames without applying them. */
+  /** Discards all queued live token and prompt-progress frames without applying them. */
   clearQueuedLiveTokenFrames: () => void;
   /**
    * Cancels pending rAF token flushing and moves queued frames into `pendingChatFrames`
@@ -289,6 +365,8 @@ export interface StoreRuntime {
     messages: ChatMessage[],
     serverTotal?: number,
   ) => AppliedPendingChatFramesResult;
+  /** Applies a single live prompt-progress frame onto store state. */
+  reduceLivePromptProgressFrame: (state: AppState, frame: WsPromptProgressFrame) => AppState;
   /** Applies a single live token frame onto store state. */
   reduceLiveTokenFrame: (state: AppState, frame: WsTokenFrame) => AppState;
 }
@@ -304,6 +382,7 @@ export function createStoreRuntime(): StoreRuntime {
     currentReconnectDelay: 2000,
     reconnectTimer: null,
     pendingChatFrames: new Map<string, WsFrame[]>(),
+    pendingChatFramesUpdatedAt: new Map<string, number>(),
     sendInProgress: false,
     activeChatLoadRequestId: 0,
     activeChatReloadingId: null,
@@ -316,6 +395,7 @@ export function createStoreRuntime(): StoreRuntime {
     olderPageInFlight: false,
     pendingContextUsageChatId: undefined,
     pendingContextUsage: null,
+    activeContextUsageController: null,
     activeServerStatusRequestId: 0,
     pendingServerStatusHint: null,
     pendingServerStatus: null,
@@ -323,6 +403,7 @@ export function createStoreRuntime(): StoreRuntime {
     hasConnectedOnce: false,
     queuedLogLines: [],
     liveLogFrameHandle: null,
+    queuedLivePromptProgressFrames: [],
     queuedLiveTokenFrames: [],
     liveTokenFrameHandle: null,
     socketSerial: 0,
@@ -369,12 +450,23 @@ export function createStoreRuntime(): StoreRuntime {
 
     bufferChatFrame(frame: WsFrame) {
       if (!frameHasChatId(frame)) return;
+      const now = Date.now();
+      for (const [bufferedChatId, updatedAt] of runtime.pendingChatFramesUpdatedAt) {
+        if (now - updatedAt > PENDING_CHAT_FRAMES_TTL_MS) {
+          runtime.pendingChatFrames.delete(bufferedChatId);
+          runtime.pendingChatFramesUpdatedAt.delete(bufferedChatId);
+        }
+      }
       const queued = runtime.pendingChatFrames.get(frame.chatId) || [];
+      // Promote this chatId to most-recently-updated for bounded LRU eviction.
+      runtime.pendingChatFrames.delete(frame.chatId);
+      runtime.pendingChatFramesUpdatedAt.delete(frame.chatId);
       if (frame.type === "token") {
         const last = queued[queued.length - 1];
         if (last?.type === "token" && last.messageId === frame.messageId) {
           queued[queued.length - 1] = compactTokenFrame(last, frame);
           runtime.pendingChatFrames.set(frame.chatId, queued);
+          runtime.pendingChatFramesUpdatedAt.set(frame.chatId, now);
           return;
         }
       }
@@ -383,6 +475,7 @@ export function createStoreRuntime(): StoreRuntime {
         if (last?.type === "prompt_progress" && last.messageId === frame.messageId) {
           queued[queued.length - 1] = frame;
           runtime.pendingChatFrames.set(frame.chatId, queued);
+          runtime.pendingChatFramesUpdatedAt.set(frame.chatId, now);
           return;
         }
       }
@@ -391,6 +484,18 @@ export function createStoreRuntime(): StoreRuntime {
         queued.splice(0, queued.length - MAX_PENDING_CHAT_FRAMES);
       }
       runtime.pendingChatFrames.set(frame.chatId, queued);
+      runtime.pendingChatFramesUpdatedAt.set(frame.chatId, now);
+      while (runtime.pendingChatFrames.size > MAX_BUFFERED_CHATS) {
+        const oldestChatId = runtime.pendingChatFrames.keys().next().value;
+        if (oldestChatId === undefined) break;
+        runtime.pendingChatFrames.delete(oldestChatId);
+        runtime.pendingChatFramesUpdatedAt.delete(oldestChatId);
+      }
+    },
+
+    deletePendingChatFrames(chatId: string) {
+      runtime.pendingChatFrames.delete(chatId);
+      runtime.pendingChatFramesUpdatedAt.delete(chatId);
     },
 
     isCurrentChatLoadRequest(requestId: number, chatId: string) {
@@ -400,54 +505,61 @@ export function createStoreRuntime(): StoreRuntime {
     },
 
     flushQueuedLogLines() {
-      if (runtime.liveLogFrameHandle !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(runtime.liveLogFrameHandle);
-      }
-      runtime.liveLogFrameHandle = null;
-      const batch = runtime.queuedLogLines.splice(0);
-      if (batch.length === 0 || !runtime.setState) return;
-      runtime.setState((state) => {
-        const result = appendLogLinesWithTrimCount(state.logs, batch);
-        return {
-          logs: result.logs,
-          logStartSeq: state.logStartSeq + result.dropped,
-        };
-      });
+      flushQueuedLogLinesToStore();
     },
 
     enqueueLogLine(line: string) {
-      runtime.queuedLogLines.push(line);
-      if (runtime.liveLogFrameHandle !== null) return;
-      const immediate =
-        typeof requestAnimationFrame !== "function" ||
-        Boolean((globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT);
-      if (immediate) {
-        runtime.flushQueuedLogLines();
-        return;
-      }
-      runtime.liveLogFrameHandle = requestAnimationFrame(() => {
-        runtime.liveLogFrameHandle = null;
-        runtime.flushQueuedLogLines();
-      });
+      enqueueLogLineToStore(line);
     },
 
-    reduceLiveTokenFrame(state: AppState, frame: WsTokenFrame): AppState {
+    reduceLivePromptProgressFrame(state: AppState, frame: WsPromptProgressFrame): AppState {
       if (frame.chatId && frame.chatId !== state.currentChatId) {
         runtime.bufferChatFrame(frame);
-        return {
-          ...state,
-          unreadChatIds: [...new Set([...state.unreadChatIds, frame.chatId])],
-        };
+        const nextUnread = addUnreadChatId(state.unreadChatIds, frame.chatId);
+        return nextUnread === state.unreadChatIds ? state : { ...state, unreadChatIds: nextUnread };
       }
       if (frame.chatId && runtime.activeChatReloadingId === frame.chatId) {
         runtime.bufferChatFrame(frame);
       }
       if (state.isSyncingHistory) return state;
-      const messages = [...state.messages];
-      let targetIndex = messages.findIndex((message) => message.id === frame.messageId);
+      return {
+        ...state,
+        isGenerating: true,
+        isWaitingForToolApproval: false,
+        pendingToolCallId: null,
+        currentGenerationId: frame.generationId ?? state.currentGenerationId,
+        generationStats: {
+          tokensCached: frame.cache,
+          tokensEvaluated: frame.total,
+          promptTokens: frame.total,
+          promptProgressProcessed: frame.processed,
+          promptProgressTotal: frame.total,
+          contextSize: frame.contextSize ?? state.generationStats?.contextSize ?? 0,
+        },
+      };
+    },
+
+    reduceLiveTokenFrame(state: AppState, frame: WsTokenFrame): AppState {
+      if (frame.chatId && frame.chatId !== state.currentChatId) {
+        runtime.bufferChatFrame(frame);
+        const nextUnread = addUnreadChatId(state.unreadChatIds, frame.chatId);
+        return nextUnread === state.unreadChatIds ? state : { ...state, unreadChatIds: nextUnread };
+      }
+      if (frame.chatId && runtime.activeChatReloadingId === frame.chatId) {
+        runtime.bufferChatFrame(frame);
+      }
+      if (state.isSyncingHistory) return state;
+
+      let targetIndex = findMessageIndexFromTail(state.messages, frame.messageId);
       let addedMessage = false;
       if (targetIndex < 0) {
         if (!state.isGenerating || frame.chatId !== state.currentChatId) return state;
+        addedMessage = true;
+        targetIndex = state.messages.length;
+      }
+
+      const messages = state.messages.slice();
+      if (addedMessage) {
         messages.push({
           id: frame.messageId,
           chatId: frame.chatId,
@@ -457,9 +569,8 @@ export function createStoreRuntime(): StoreRuntime {
           position: nextMessagePosition(messages, state.totalMessages),
           createdAt: Date.now(),
         });
-        targetIndex = messages.length - 1;
-        addedMessage = true;
       }
+
       const thinkingDurationMs =
         frame.thinkingDurationMs ?? state.generationStats?.thinkingDurationMs;
       const totalPredicted =
@@ -502,9 +613,29 @@ export function createStoreRuntime(): StoreRuntime {
         };
       }
       messages[targetIndex] = nextMsg;
+
+      const isTailAssistant = targetIndex === messages.length - 1 && nextMsg.role === "assistant";
+      let historicalMessages = state.historicalMessages;
+      let streamingTailMessage: ChatMessage | null = null;
+      if (isTailAssistant) {
+        streamingTailMessage = nextMsg;
+        if (
+          addedMessage ||
+          state.streamingTailMessage === null ||
+          state.historicalMessages.length !== messages.length - 1 ||
+          state.messages[messages.length - 1] !== state.streamingTailMessage
+        ) {
+          historicalMessages = messages.slice(0, -1);
+        }
+      } else {
+        historicalMessages = [];
+      }
+
       return {
         ...state,
         messages,
+        historicalMessages,
+        streamingTailMessage,
         totalMessages: addedMessage
           ? Math.max(messages.length, state.totalMessages + 1)
           : state.totalMessages,
@@ -521,6 +652,7 @@ export function createStoreRuntime(): StoreRuntime {
         cancelAnimationFrame(runtime.liveTokenFrameHandle);
       }
       runtime.liveTokenFrameHandle = null;
+      runtime.queuedLivePromptProgressFrames.length = 0;
       runtime.queuedLiveTokenFrames.length = 0;
     },
 
@@ -529,6 +661,11 @@ export function createStoreRuntime(): StoreRuntime {
         cancelAnimationFrame(runtime.liveTokenFrameHandle);
       }
       runtime.liveTokenFrameHandle = null;
+      const queuedProgress = runtime.queuedLivePromptProgressFrames.splice(0);
+      for (const frame of queuedProgress) {
+        if (discardChatId && frame.chatId === discardChatId) continue;
+        runtime.bufferChatFrame(frame);
+      }
       const queued = runtime.queuedLiveTokenFrames.splice(0);
       for (const frame of queued) {
         if (discardChatId && frame.chatId === discardChatId) continue;
@@ -541,13 +678,60 @@ export function createStoreRuntime(): StoreRuntime {
         cancelAnimationFrame(runtime.liveTokenFrameHandle);
       }
       runtime.liveTokenFrameHandle = null;
-      const batch = runtime.queuedLiveTokenFrames.splice(0);
-      if (batch.length === 0 || runtime.inboundGenerationSuppressed() || !runtime.setState) return;
-      runtime.setState((state) => batch.reduce(runtime.reduceLiveTokenFrame, state));
+      const progressBatch = runtime.queuedLivePromptProgressFrames.splice(0);
+      const tokenBatch = runtime.queuedLiveTokenFrames.splice(0);
+      if (
+        (progressBatch.length === 0 && tokenBatch.length === 0) ||
+        runtime.inboundGenerationSuppressed() ||
+        !runtime.setState
+      ) {
+        return;
+      }
+      runtime.setState((state) => {
+        let next = state;
+        for (let i = 0; i < progressBatch.length; i++) {
+          const frame = progressBatch[i];
+          if (frame) next = runtime.reduceLivePromptProgressFrame(next, frame);
+        }
+        for (let i = 0; i < tokenBatch.length; i++) {
+          const frame = tokenBatch[i];
+          if (frame) next = runtime.reduceLiveTokenFrame(next, frame);
+        }
+        return next;
+      });
+    },
+
+    enqueueLivePromptProgressFrame(frame: WsPromptProgressFrame) {
+      const existingIndex = runtime.queuedLivePromptProgressFrames.findIndex(
+        (queued) => queued.chatId === frame.chatId && queued.messageId === frame.messageId,
+      );
+      if (existingIndex >= 0) {
+        runtime.queuedLivePromptProgressFrames[existingIndex] = frame;
+      } else {
+        runtime.queuedLivePromptProgressFrames.push(frame);
+      }
+      if (runtime.liveTokenFrameHandle !== null) return;
+      const immediate =
+        typeof requestAnimationFrame !== "function" ||
+        Boolean((globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT);
+      if (immediate) {
+        runtime.flushQueuedLiveTokenFrames();
+        return;
+      }
+      runtime.liveTokenFrameHandle = requestAnimationFrame(() => {
+        runtime.liveTokenFrameHandle = null;
+        runtime.flushQueuedLiveTokenFrames();
+      });
     },
 
     enqueueLiveTokenFrame(frame: WsTokenFrame) {
-      runtime.queuedLiveTokenFrames.push(frame);
+      const lastIndex = runtime.queuedLiveTokenFrames.length - 1;
+      const last = lastIndex >= 0 ? runtime.queuedLiveTokenFrames[lastIndex] : undefined;
+      if (last && last.chatId === frame.chatId && last.messageId === frame.messageId) {
+        runtime.queuedLiveTokenFrames[lastIndex] = compactTokenFrame(last, frame);
+      } else {
+        runtime.queuedLiveTokenFrames.push(frame);
+      }
       if (runtime.liveTokenFrameHandle !== null) return;
       const immediate =
         typeof requestAnimationFrame !== "function" ||
@@ -806,6 +990,7 @@ export function createStoreRuntime(): StoreRuntime {
       }
 
       runtime.pendingChatFrames.delete(chatId);
+      runtime.pendingChatFramesUpdatedAt.delete(chatId);
       const stillGenerating =
         !sawStop && !waitingForToolApproval && (sawTokens || awaitingToolFollowUp);
       return {

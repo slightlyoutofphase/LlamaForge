@@ -1048,13 +1048,15 @@ describe("Preset Editors Integration", () => {
     expect(screen.getByRole("button", { name: /Create New Inference Preset/i })).toBeTruthy();
 
     // Validate blank preset names in LoadPresetEditor and InferencePresetEditor.
-    queryClient.setQueryData(queryKeys.presetsLoad(), [mockLoadPreset]);
-    useUiStore.setState({ rightPanelView: "loadPreset", activePresetId: "test-load-id" });
-    view.rerender(
-      <QueryClientProvider client={queryClient}>
-        <LoadPresetEditor />
-      </QueryClientProvider>,
-    );
+    await act(async () => {
+      queryClient.setQueryData(queryKeys.presetsLoad(), [mockLoadPreset]);
+      useUiStore.setState({ rightPanelView: "loadPreset", activePresetId: "test-load-id" });
+      view.rerender(
+        <QueryClientProvider client={queryClient}>
+          <LoadPresetEditor />
+        </QueryClientProvider>,
+      );
+    });
     const loadName = (await screen.findByLabelText("Preset Name")) as HTMLInputElement;
     fireEvent.change(loadName, { target: { value: "   " } });
     fireEvent.click(screen.getByRole("button", { name: /Save Changes/i }));
@@ -1440,5 +1442,28 @@ describe("Preset Editors Integration", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("LoadPresetEditor: keeps focus on custom LoRA path input while typing", async () => {
+    useUiStore.setState({ activePresetId: "test-load-id" });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LoadPresetEditor />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Test Load (Default)")).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "LoRA Adapters" }));
+    fireEvent.click(screen.getByRole("button", { name: /Custom/i }));
+
+    const pathInput = screen.getByLabelText("LoRA adapter 1 path") as HTMLInputElement;
+    pathInput.focus();
+    expect(document.activeElement).toBe(pathInput);
+
+    fireEvent.change(pathInput, { target: { value: "/models/a" } });
+    fireEvent.change(pathInput, { target: { value: "/models/adapter.gguf" } });
+    expect(screen.getByLabelText("LoRA adapter 1 path")).toBe(pathInput);
+    expect(document.activeElement).toBe(pathInput);
+    expect(pathInput.value).toBe("/models/adapter.gguf");
   });
 });

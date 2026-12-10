@@ -5,6 +5,7 @@
  */
 
 import { Database, MemoryStick, MonitorPlay } from "lucide-react";
+import { memo } from "react";
 import type { AppProcessUsage, ChatContextUsage, ModelLoadConfig } from "../../shared/types";
 import { useAppStore } from "../store";
 
@@ -78,18 +79,17 @@ export function resolveContextDisplay(
 }
 
 /**
- * Bottom status bar for context occupancy and app-scoped memory usage.
+ * Isolated context-occupancy meter subscribed to live generation and chat-usage state
+ * so 60 fps streaming updates never re-render the RAM/VRAM memory spans.
  *
- * @returns Status bar element.
+ * @returns Context usage meter span.
  */
-export function StatusBar() {
+const StatusContextMeter = memo(function StatusContextMeter() {
   const contextUsage = useAppStore((s) => s.contextUsage);
-  const processUsage = useAppStore((s) => s.processUsage);
   const generationStats = useAppStore((s) => s.generationStats);
   const loadedConfig = useAppStore((s) => s.loadedConfig);
   const isGenerating = useAppStore((s) => s.isGenerating);
   const currentChatId = useAppStore((s) => s.currentChatId);
-  const serverStatus = useAppStore((s) => s.serverStatus);
 
   const { used, total } = resolveContextDisplay(
     contextUsage,
@@ -100,20 +100,31 @@ export function StatusBar() {
   const usedLabel = currentChatId ? used.toLocaleString() : "—";
   const totalLabel = total !== null ? total.toLocaleString() : "—";
   const overBudget = total !== null && currentChatId !== null && used > total;
+
+  return (
+    <span
+      className={`flex items-center gap-1.5 min-w-0 ${overBudget ? "text-[var(--color-error)]" : ""}`}
+      title="Tokens used by the active conversation versus the loaded context window">
+      <Database size={12} className="shrink-0 text-[var(--color-accent)]" />
+      <span className="truncate">
+        Context: {usedLabel} / {totalLabel}
+      </span>
+    </span>
+  );
+});
+
+/**
+ * Isolated RAM and VRAM meters subscribed only to process telemetry and server status.
+ *
+ * @returns System RAM and VRAM meter spans.
+ */
+const StatusMemoryMeters = memo(function StatusMemoryMeters() {
+  const processUsage = useAppStore((s) => s.processUsage);
+  const serverStatus = useAppStore((s) => s.serverStatus);
   const memory: AppProcessUsage | null = processUsage;
 
   return (
-    <footer
-      data-testid="status-bar"
-      className="h-8 shrink-0 border-t border-[var(--color-border)] bg-[var(--color-surface)] px-4 flex items-center gap-5 text-[11px] font-mono text-[var(--color-text-secondary)] overflow-hidden">
-      <span
-        className={`flex items-center gap-1.5 min-w-0 ${overBudget ? "text-[var(--color-error)]" : ""}`}
-        title="Tokens used by the active conversation versus the loaded context window">
-        <Database size={12} className="shrink-0 text-[var(--color-accent)]" />
-        <span className="truncate">
-          Context: {usedLabel} / {totalLabel}
-        </span>
-      </span>
+    <>
       <span
         className="flex items-center gap-1.5"
         title="Resident memory of the LlamaForge backend and llama-server">
@@ -131,6 +142,22 @@ export function StatusBar() {
             : "—"}
         </span>
       </span>
+    </>
+  );
+});
+
+/**
+ * Bottom status bar for context occupancy and app-scoped memory usage.
+ *
+ * @returns Status bar element.
+ */
+export const StatusBar = memo(function StatusBar() {
+  return (
+    <footer
+      data-testid="status-bar"
+      className="h-8 shrink-0 border-t border-[var(--color-border)] bg-[var(--color-surface)] px-4 flex items-center gap-5 text-[11px] font-mono text-[var(--color-text-secondary)] overflow-hidden">
+      <StatusContextMeter />
+      <StatusMemoryMeters />
     </footer>
   );
-}
+});

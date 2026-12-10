@@ -10,7 +10,9 @@ import { logError } from "../logger";
 import {
   addMessage,
   appendAssistantSwipeSlot,
+  chatExists,
   createBranch,
+  createBranchDetailed,
   createChat,
   deleteChat,
   deleteMessageAndSubsequent,
@@ -18,8 +20,10 @@ import {
   deleteSingleMessage,
   exportChat,
   getChat,
+  getChatMessageMeta,
   getChats,
   getLastMessageId,
+  getLastMessageRole,
   importChat,
   openChatJsonExport,
   rollbackAssistantSwipeSlot,
@@ -214,9 +218,8 @@ async function handleChatAction(
   if (action === "regenerate") {
     const unavailable = modelServerUnavailableResponse();
     if (unavailable) return unavailable;
-    const chatForRegen = await getChat(id);
-    if (!chatForRegen) return jsonResponse({ error: "Chat not found" }, 404);
-    const msgs = chatForRegen.messages || [];
+    const msgs = getChatMessageMeta(id);
+    if (!msgs) return jsonResponse({ error: "Chat not found" }, 404);
 
     let discardSwipes = false;
     try {
@@ -245,7 +248,7 @@ async function handleChatAction(
         !discardSwipes &&
         msgs.length === lastUserIdx + 2 &&
         lastMsg?.role === "assistant" &&
-        !lastMsg.toolCallsJson;
+        !lastMsg.hasToolCalls;
 
       if (canSwipeInPlace && lastMsg) {
         const swipePrep = appendAssistantSwipeSlot(id, lastMsg.id);
@@ -310,8 +313,7 @@ async function handleChatAction(
       if (unavailable) return unavailable;
     }
 
-    const existingChat = await getChat(id);
-    if (!existingChat) return jsonResponse({ error: "Chat not found" }, 404);
+    if (!chatExists(id)) return jsonResponse({ error: "Chat not found" }, 404);
 
     const prefillMessage = {
       id: Bun.randomUUIDv7(),
@@ -346,12 +348,11 @@ async function handleChatAction(
 
   if (action === "continue") {
     try {
-      const chatForContinue = await getChat(id);
-      if (!chatForContinue) {
+      const { exists, role } = getLastMessageRole(id);
+      if (!exists) {
         return jsonResponse({ error: "Chat not found" }, 404);
       }
-      const lastMsg = chatForContinue.messages?.[chatForContinue.messages.length - 1];
-      if (lastMsg?.role !== "assistant") {
+      if (role !== "assistant") {
         return badRequest("Continue requires the last message to be an assistant response.");
       }
       const unavailable = modelServerUnavailableResponse();
@@ -378,9 +379,8 @@ async function handleChatAction(
       return badRequest("branch-and-regenerate requires a valid messageId.");
     }
 
-    const chatForRegen = await getChat(id);
-    if (!chatForRegen) return jsonResponse({ error: "Chat not found" }, 404);
-    const msgs = chatForRegen.messages || [];
+    const msgs = getChatMessageMeta(id);
+    if (!msgs) return jsonResponse({ error: "Chat not found" }, 404);
     let branchPoint = requestedMessageId;
     const msgIdx = msgs.findIndex((m) => m.id === branchPoint);
     if (msgIdx < 0) {
@@ -430,9 +430,9 @@ async function handleChatAction(
     if (newContent.length > MAX_MESSAGE_CONTENT_LENGTH) {
       return badRequest(`Chat messages cannot exceed ${MAX_MESSAGE_CONTENT_LENGTH} characters.`);
     }
-    const chatForEdit = await getChat(id);
-    if (!chatForEdit) return jsonResponse({ error: "Chat not found" }, 404);
-    if (!chatForEdit.messages?.some((message) => message.id === requestedMessageId)) {
+    const msgsForEdit = getChatMessageMeta(id);
+    if (!msgsForEdit) return jsonResponse({ error: "Chat not found" }, 404);
+    if (!msgsForEdit.some((message) => message.id === requestedMessageId)) {
       return jsonResponse({ error: "Message not found in chat" }, 404);
     }
     const unavailable = modelServerUnavailableResponse();
@@ -440,14 +440,13 @@ async function handleChatAction(
 
     let createdBranchId: string | null = null;
     try {
-      createdBranchId = await createBranch(id, requestedMessageId);
-      const newChat = await getChat(createdBranchId);
-      const newMsg = newChat?.messages?.at(-1);
-      if (!newMsg) {
+      const created = await createBranchDetailed(id, requestedMessageId);
+      createdBranchId = created.id;
+      if (!created.lastMessageId) {
         throw new Error("Branched chat is missing its edited message.");
       }
 
-      await updateMessage(newMsg.id, newContent, newContent, undefined);
+      await updateMessage(created.lastMessageId, newContent, newContent, undefined);
       const generatedMessageId = await proxyCompletion({
         chatId: createdBranchId,
         content: "",
@@ -471,9 +470,8 @@ async function handleChatAction(
       return badRequest("branch-and-continue requires a valid messageId.");
     }
 
-    const chatForBranch = await getChat(id);
-    if (!chatForBranch) return jsonResponse({ error: "Chat not found" }, 404);
-    const msgs = chatForBranch.messages || [];
+    const msgs = getChatMessageMeta(id);
+    if (!msgs) return jsonResponse({ error: "Chat not found" }, 404);
     let branchPoint = requestedMessageId;
     const msgIdx = msgs.findIndex((m) => m.id === branchPoint);
     if (msgIdx < 0) {

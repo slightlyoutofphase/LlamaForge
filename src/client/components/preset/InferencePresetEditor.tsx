@@ -187,23 +187,13 @@ export function InferencePresetEditor() {
     [activePreset?.id, presets],
   );
 
-  const snappedActivePreset = useMemo(
-    () => (activePreset ? snapInferenceSliders(activePreset) : undefined),
-    [activePreset],
-  );
-
-  const schemaDirtyRef = useMemo(() => {
-    const parsed = readSchemaDraft(schemaDraft);
-    if (!parsed.ok) return true;
-    return presetDraftIsDirty(parsed.schema, snappedActivePreset?.structuredOutput?.schema ?? {});
-  }, [schemaDraft, snappedActivePreset?.structuredOutput?.schema]);
-
   const {
     localState,
     setLocalState,
     saveMessage,
     saveError,
-    isDirty: baseIsDirty,
+    normalizedBaseline,
+    isDirtyNow,
     requestPresetChange,
     validateAndAllocateName,
     recordPendingSave,
@@ -217,8 +207,20 @@ export function InferencePresetEditor() {
     extraDirty: !fieldValid || Boolean(schemaError),
   });
 
-  const schemaDirty = Boolean(localState?.structuredOutput?.enabled && schemaDirtyRef);
-  const isDirty = baseIsDirty || schemaDirty;
+  /**
+   * Computes whether either the preset draft or an enabled structured-output JSON
+   * schema draft has unsaved changes. Evaluated lazily on navigation/new/close so
+   * typing into CodeMirror never parses and compares JSON on every keystroke.
+   *
+   * @returns `true` when unsaved edits exist.
+   */
+  const isEditorDirtyNow = (): boolean => {
+    if (isDirtyNow()) return true;
+    if (!localState?.structuredOutput?.enabled) return false;
+    const parsed = readSchemaDraft(schemaDraft);
+    if (!parsed.ok) return true;
+    return presetDraftIsDirty(parsed.schema, normalizedBaseline?.structuredOutput?.schema ?? {});
+  };
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset the schema editor when switching presets, not on every local keystroke
   useEffect(() => {
@@ -233,6 +235,38 @@ export function InferencePresetEditor() {
   const isMutating = createMut.isPending || updateMut.isPending || deleteMut.isPending;
   const listedLabels = useMemo(() => presetMenuLabels(listedPresets), [listedPresets]);
   const copyLabels = useMemo(() => presetMenuLabels(copySources), [copySources]);
+  const toolsSupported = useMemo(
+    () =>
+      serverStatus !== "running" ||
+      !loadedModel ||
+      chatTemplateSupportsToolCalling(
+        loadedConfig?.chatTemplateContent,
+        loadedModel.metadata?.chatTemplate,
+        loadedModel.metadata?.hasToolCalling,
+      ),
+    [loadedConfig?.chatTemplateContent, loadedModel, serverStatus],
+  );
+  const mergedCatalogTools = useMemo(
+    () => catalogTools(toolsCatalog?.tools, localState?.tools ?? []),
+    [localState?.tools, toolsCatalog?.tools],
+  );
+  const enabledToolNameSet = useMemo(
+    () => new Set((localState?.tools ?? []).map((entry) => entry.name)),
+    [localState?.tools],
+  );
+  const samplerChainDisplay = useMemo(() => {
+    const activeOrder: SamplerName[] = localState?.samplers
+      ? [...localState.samplers]
+      : [...DEFAULT_SAMPLER_ORDER];
+    const activeIndexBySampler = new Map<SamplerName, number>();
+    for (let idx = 0; idx < activeOrder.length; idx++) {
+      const item = activeOrder[idx];
+      if (item !== undefined) activeIndexBySampler.set(item, idx);
+    }
+    const inactive = DEFAULT_SAMPLER_ORDER.filter((s) => !activeIndexBySampler.has(s));
+    const orderedDisplay: SamplerName[] = [...activeOrder, ...inactive];
+    return { activeOrder, activeIndexBySampler, orderedDisplay };
+  }, [localState?.samplers]);
 
   /**
    * Creates a brand-new inference preset with default sampling values.
@@ -240,7 +274,7 @@ export function InferencePresetEditor() {
    * @returns No return value.
    */
   const handleNew = () => {
-    if (isMutating || !confirmDiscardUnsaved(isDirty)) return;
+    if (isMutating || !confirmDiscardUnsaved(isEditorDirtyNow())) return;
     const newPreset: InferencePreset = {
       id: crypto.randomUUID(),
       name: allocateUniqueName(
@@ -295,14 +329,6 @@ export function InferencePresetEditor() {
     );
   }
 
-  const toolsSupported =
-    serverStatus !== "running" ||
-    !loadedModel ||
-    chatTemplateSupportsToolCalling(
-      loadedConfig?.chatTemplateContent,
-      loadedModel.metadata?.chatTemplate,
-      loadedModel.metadata?.hasToolCalling,
-    );
   const toolsEnableLocked = !toolsSupported && !localState.toolCallsEnabled;
 
   /**
@@ -495,11 +521,11 @@ export function InferencePresetEditor() {
             "Copies sampling, tools, and the other settings onto this preset. Its name and model stay put. Save to keep the change.",
           onCopyFrom: handleCopyFrom,
         }}
-        onSelectPreset={(nextId) => requestPresetChange(nextId, false, isDirty)}
+        onSelectPreset={(nextId) => requestPresetChange(nextId, false, isEditorDirtyNow())}
         onNew={handleNew}
         onDuplicate={handleDuplicate}
         onDelete={handleDelete}
-        onClose={() => requestPresetChange(null, true, isDirty)}
+        onClose={() => requestPresetChange(null, true, isEditorDirtyNow())}
       />
 
       <div className="flex-1 overflow-y-auto p-4 space-y-6">
@@ -964,11 +990,7 @@ export function InferencePresetEditor() {
                 : "Using llama-server default order. Toggle or reorder any stage to customize."}
             </p>
             {(() => {
-              const activeOrder: SamplerName[] = localState.samplers
-                ? [...localState.samplers]
-                : [...DEFAULT_SAMPLER_ORDER];
-              const inactive = DEFAULT_SAMPLER_ORDER.filter((s) => !activeOrder.includes(s));
-              const orderedDisplay: SamplerName[] = [...activeOrder, ...inactive];
+              const { activeOrder, activeIndexBySampler, orderedDisplay } = samplerChainDisplay;
               const commitOrder = (nextActive: SamplerName[]) => {
                 if (nextActive.length === 0) return;
                 const matchesDefault =
@@ -979,7 +1001,7 @@ export function InferencePresetEditor() {
               return (
                 <div className="space-y-1">
                   {orderedDisplay.map((sampler) => {
-                    const activeIdx = activeOrder.indexOf(sampler);
+                    const activeIdx = activeIndexBySampler.get(sampler) ?? -1;
                     const isEnabled = activeIdx !== -1;
                     return (
                       <div
@@ -1327,8 +1349,8 @@ export function InferencePresetEditor() {
                   listed below.
                 </p>
               )}
-              {catalogTools(toolsCatalog?.tools, localState.tools ?? []).map((tool) => {
-                const enabled = (localState.tools ?? []).some((entry) => entry.name === tool.name);
+              {mergedCatalogTools.map((tool) => {
+                const enabled = enabledToolNameSet.has(tool.name);
                 const inputId = `tool-${tool.name}`;
                 return (
                   <label

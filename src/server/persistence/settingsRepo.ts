@@ -308,7 +308,7 @@ export async function loadSettings(): Promise<AppSettings> {
   }
 
   const db = getDb();
-  const stmt = db.prepare<{ settings_json: string }, []>(
+  const stmt = db.query<{ settings_json: string }, []>(
     "SELECT settings_json FROM settings WHERE id = 1",
   );
   const row = stmt.get();
@@ -390,7 +390,7 @@ export async function saveSettings(updates: Partial<AppSettings>): Promise<void>
     const normalized = normalizeSettings(merged);
 
     const db = getDb();
-    const stmt = db.prepare("INSERT OR REPLACE INTO settings (id, settings_json) VALUES (1, ?)");
+    const stmt = db.query("INSERT OR REPLACE INTO settings (id, settings_json) VALUES (1, ?)");
     stmt.run(JSON.stringify(normalized));
     // Update cache with an isolated clone of the merged result
     if (shouldUseSettingsCache()) {

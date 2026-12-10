@@ -4,7 +4,7 @@
  */
 
 import { ArrowRight, Copy, Edit2, GitBranch, MinusCircle, RefreshCw, Trash2 } from "lucide-react";
-import type React from "react";
+import { memo, type ReactNode } from "react";
 
 /**
  * Properties for the MessageActions component.
@@ -39,7 +39,7 @@ interface MessageActionsProps {
  * @param props - The component properties: {@link MessageActionsProps}.
  * @returns The rendered React element, or null for system/tool roles.
  */
-export function MessageActions({
+export const MessageActions = memo(function MessageActions({
   role,
   onEdit,
   onBranch,
@@ -102,7 +102,7 @@ export function MessageActions({
       />
     </div>
   );
-}
+});
 
 /**
  * Renders a single icon button within the message action toolbar.
@@ -116,7 +116,7 @@ function ActionBtn({
   title,
   disabled = false,
 }: {
-  icon: React.ReactNode;
+  icon: ReactNode;
   onClick?: (() => void) | undefined;
   title: string;
   disabled?: boolean;

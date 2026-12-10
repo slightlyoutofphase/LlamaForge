@@ -118,18 +118,19 @@ function parseOriginUrl(origin: string | null): URL | null {
 /**
  * Reads the hostname the request was addressed to.
  *
- * Checks the explicit `Host` header first when present, falling back to `req.url`.
+ * Checks the explicit `Host` header first when present, falling back to `parsedUrl` / `req.url`.
  *
  * @param req - Incoming HTTP request.
+ * @param parsedUrl - Optional pre-parsed `URL` for `req.url` to avoid duplicate URL parsing.
  * @returns Normalized hostname from the Host header or request URL.
  */
-export function getRequestHostname(req: Request): string {
+export function getRequestHostname(req: Request, parsedUrl?: URL): string {
   const hostHeader = req.headers.get("Host");
   if (hostHeader !== null) {
     return parseStrictHostHeader(hostHeader) ?? "";
   }
   try {
-    return normalizeHostname(new URL(req.url).hostname);
+    return normalizeHostname((parsedUrl ?? new URL(req.url)).hostname);
   } catch {
     return "";
   }
@@ -143,11 +144,13 @@ export function getRequestHostname(req: Request): string {
  *
  * @param req - Incoming HTTP or WebSocket upgrade request.
  * @param allowedHosts - Optional explicit host allowlist. Defaults to loopback hosts.
+ * @param parsedUrl - Optional pre-parsed `URL` for `req.url` to avoid duplicate URL parsing.
  * @returns `true` when the request's Host header and URL host are permitted.
  */
 export function isAllowedHostHeader(
   req: Request,
   allowedHosts: ReadonlySet<string> = LOOPBACK_HOSTS,
+  parsedUrl?: URL,
 ): boolean {
   const hostHeader = req.headers.get("Host");
   if (hostHeader !== null) {
@@ -158,7 +161,7 @@ export function isAllowedHostHeader(
   }
 
   try {
-    const urlHost = normalizeHostname(new URL(req.url).hostname);
+    const urlHost = normalizeHostname((parsedUrl ?? new URL(req.url)).hostname);
     return Boolean(urlHost) && allowedHosts.has(urlHost);
   } catch {
     return false;
@@ -189,18 +192,19 @@ export function isAllowedOriginHost(originHostname: string, requestHostname: str
  *
  * @param req - Incoming HTTP or WebSocket request.
  * @param originHeader - Raw Origin header value.
+ * @param parsedUrl - Optional pre-parsed `URL` for `req.url`.
  * @returns `true` when the Origin is permitted.
  */
-function isAllowedOriginForRequest(req: Request, originHeader: string): boolean {
-  if (!isAllowedHostHeader(req)) return false;
+function isAllowedOriginForRequest(req: Request, originHeader: string, parsedUrl?: URL): boolean {
+  if (!isAllowedHostHeader(req, LOOPBACK_HOSTS, parsedUrl)) return false;
   const originUrl = parseOriginUrl(originHeader);
   if (!originUrl) return false;
-  if (!isAllowedOriginHost(originUrl.hostname, getRequestHostname(req))) {
+  if (!isAllowedOriginHost(originUrl.hostname, getRequestHostname(req, parsedUrl))) {
     return false;
   }
   if (isProductionMode()) {
     try {
-      const requestUrl = new URL(req.url);
+      const requestUrl = parsedUrl ?? new URL(req.url);
       if (effectivePort(originUrl) !== effectivePort(requestUrl)) {
         return false;
       }
@@ -218,12 +222,13 @@ function isAllowedOriginForRequest(req: Request, originHeader: string): boolean 
  * origins are rejected so a third-party page cannot subscribe to `/ws`.
  *
  * @param req - Incoming upgrade request.
+ * @param parsedUrl - Optional pre-parsed `URL` for `req.url`.
  * @returns `true` when the upgrade may proceed.
  */
-export function isAllowedWebSocketOrigin(req: Request): boolean {
+export function isAllowedWebSocketOrigin(req: Request, parsedUrl?: URL): boolean {
   const originHeader = req.headers.get("Origin");
   if (!originHeader) return false;
-  return isAllowedOriginForRequest(req, originHeader);
+  return isAllowedOriginForRequest(req, originHeader, parsedUrl);
 }
 
 /**
@@ -234,17 +239,18 @@ export function isAllowedWebSocketOrigin(req: Request): boolean {
  * host itself is loopback.
  *
  * @param req - Incoming HTTP request.
+ * @param parsedUrl - Optional pre-parsed `URL` for `req.url`.
  * @returns `true` when the mutation may proceed.
  */
-export function isAllowedMutationOrigin(req: Request): boolean {
-  if (!isAllowedHostHeader(req)) return false;
+export function isAllowedMutationOrigin(req: Request, parsedUrl?: URL): boolean {
+  if (!isAllowedHostHeader(req, LOOPBACK_HOSTS, parsedUrl)) return false;
   const originHeader = req.headers.get("Origin");
 
   if (!originHeader) {
-    return isLoopbackHostname(getRequestHostname(req));
+    return isLoopbackHostname(getRequestHostname(req, parsedUrl));
   }
 
-  return isAllowedOriginForRequest(req, originHeader);
+  return isAllowedOriginForRequest(req, originHeader, parsedUrl);
 }
 
 /**

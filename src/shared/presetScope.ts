@@ -4,7 +4,7 @@
  * settings from one preset onto another without taking its model files.
  */
 
-import { modelPathsMatch } from "./templateCapabilities";
+import { modelPathsMatch, normalizeModelPathKey } from "./templateCapabilities";
 import type { InferencePreset, LoadPreset } from "./types";
 
 /**
@@ -41,6 +41,92 @@ export function loadPresetsForModel<T extends { modelPath?: string | null | unde
   modelPath: string | null | undefined,
 ): T[] {
   return presets.filter((preset) => presetAppliesToModel(preset.modelPath, modelPath));
+}
+
+/**
+ * Indexed lookup table for resolving applicable load presets per model in O(P + N·(G + B))
+ * instead of rescanning the entire preset list for every model card.
+ */
+export interface LoadPresetModelIndex<T extends { modelPath?: string | null | undefined }> {
+  /** Global (unbound) presets in their original list order. */
+  readonly globalPresets: readonly T[];
+  /**
+   * Returns all load presets applicable to `modelPath` (both model-bound and global)
+   * in their original list order.
+   *
+   * @param modelPath - Primary GGUF path to look up.
+   * @returns Applicable load presets preserving list order.
+   */
+  forModel(modelPath: string | null | undefined): readonly T[];
+}
+
+/**
+ * Indexes load presets once by normalized `modelPath` so callers rendering a catalog
+ * of models can resolve each model's applicable presets without scanning all presets per model.
+ *
+ * @param presets - Full load-preset list.
+ * @returns A {@link LoadPresetModelIndex} preserving original preset ordering.
+ */
+export function indexLoadPresetsByModel<T extends { modelPath?: string | null | undefined }>(
+  presets: readonly T[],
+): LoadPresetModelIndex<T> {
+  const globalEntries: Array<{ index: number; preset: T }> = [];
+  const globalPresets: T[] = [];
+  const byPath = new Map<string, Array<{ index: number; preset: T }>>();
+
+  for (let index = 0; index < presets.length; index++) {
+    const preset = presets[index];
+    if (!preset) continue;
+    const key = normalizeModelPathKey(preset.modelPath);
+    if (!key) {
+      globalEntries.push({ index, preset });
+      globalPresets.push(preset);
+    } else {
+      let bucket = byPath.get(key);
+      if (!bucket) {
+        bucket = [];
+        byPath.set(key, bucket);
+      }
+      bucket.push({ index, preset });
+    }
+  }
+
+  return {
+    globalPresets,
+    forModel(modelPath: string | null | undefined): readonly T[] {
+      const targetKey = normalizeModelPathKey(modelPath);
+      if (!targetKey) return globalPresets;
+      const boundEntries = byPath.get(targetKey);
+      if (!boundEntries || boundEntries.length === 0) return globalPresets;
+      if (globalEntries.length === 0) return boundEntries.map((entry) => entry.preset);
+
+      // Merge two index-sorted lists so the result preserves original `presets` order.
+      const merged: T[] = [];
+      let gi = 0;
+      let bi = 0;
+      while (gi < globalEntries.length && bi < boundEntries.length) {
+        const g = globalEntries[gi];
+        const b = boundEntries[bi];
+        if (!g || !b) break;
+        if (g.index < b.index) {
+          merged.push(g.preset);
+          gi++;
+        } else {
+          merged.push(b.preset);
+          bi++;
+        }
+      }
+      while (gi < globalEntries.length) {
+        const g = globalEntries[gi++];
+        if (g) merged.push(g.preset);
+      }
+      while (bi < boundEntries.length) {
+        const b = boundEntries[bi++];
+        if (b) merged.push(b.preset);
+      }
+      return merged;
+    },
+  };
 }
 
 /**

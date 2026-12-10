@@ -104,7 +104,8 @@ export interface ToolCallAccumulatorSlot {
  */
 export class SseEventParser {
   private lineBuffer = "";
-  private pendingDataLines: string[] = [];
+  private firstDataLine: string | null = null;
+  private extraDataLines: string[] | null = null;
   private pendingDataChars = 0;
   private trailingCr = false;
 
@@ -118,40 +119,72 @@ export class SseEventParser {
    */
   push(chunk: string): SseCompletionPayload[] {
     if (!chunk) return [];
-    let text = chunk;
+    let lineStart = 0;
     if (this.trailingCr) {
       this.trailingCr = false;
-      if (text.startsWith("\n")) {
-        text = text.slice(1);
+      if (chunk.charCodeAt(0) === 10) {
+        lineStart = 1;
       }
     }
 
     const events: SseCompletionPayload[] = [];
-    let lineStart = 0;
+    const len = chunk.length;
+    const firstCr = chunk.indexOf("\r", lineStart);
 
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
-      if (ch === "\n" || ch === "\r") {
-        const piece = text.slice(lineStart, i);
+    if (firstCr === -1) {
+      // Fast path: LF-only chunks (the default for llama-server) scan via native indexOf("\n").
+      while (lineStart < len) {
+        const nl = chunk.indexOf("\n", lineStart);
+        if (nl === -1) break;
+        const piece = chunk.slice(lineStart, nl);
+        const fullLine = this.lineBuffer ? this.lineBuffer + piece : piece;
+        this.lineBuffer = "";
+        this.processLine(fullLine, events);
+        lineStart = nl + 1;
+      }
+    } else {
+      let nextCr = firstCr;
+      let nextNl = chunk.indexOf("\n", lineStart);
+      while (lineStart < len) {
+        let breakAt: number;
+        let isCr: boolean;
+        if (nextCr !== -1 && (nextNl === -1 || nextCr < nextNl)) {
+          breakAt = nextCr;
+          isCr = true;
+        } else if (nextNl !== -1) {
+          breakAt = nextNl;
+          isCr = false;
+        } else {
+          break;
+        }
+
+        const piece = chunk.slice(lineStart, breakAt);
         const fullLine = this.lineBuffer ? this.lineBuffer + piece : piece;
         this.lineBuffer = "";
         this.processLine(fullLine, events);
 
-        if (ch === "\r") {
-          if (i + 1 < text.length) {
-            if (text[i + 1] === "\n") {
-              i += 1;
+        if (isCr) {
+          if (breakAt + 1 < len) {
+            if (chunk.charCodeAt(breakAt + 1) === 10) {
+              lineStart = breakAt + 2;
+              nextNl = chunk.indexOf("\n", lineStart);
+            } else {
+              lineStart = breakAt + 1;
             }
           } else {
             this.trailingCr = true;
+            lineStart = len;
           }
+          nextCr = lineStart < len ? chunk.indexOf("\r", lineStart) : -1;
+        } else {
+          lineStart = breakAt + 1;
+          nextNl = lineStart < len ? chunk.indexOf("\n", lineStart) : -1;
         }
-        lineStart = i + 1;
       }
     }
 
-    if (lineStart < text.length) {
-      this.lineBuffer += text.slice(lineStart);
+    if (lineStart < len) {
+      this.lineBuffer += chunk.slice(lineStart);
     }
 
     if (this.lineBuffer.length + this.pendingDataChars > MAX_SSE_BUFFER_CHARS) {
@@ -191,13 +224,19 @@ export class SseEventParser {
       this.dispatchPendingEvent(out);
       return;
     }
-    if (line.startsWith(":")) {
-      // SSE comment/keepalive line.
+    if (line.charCodeAt(0) === 58) {
+      // SSE comment/keepalive line starting with ":".
       return;
     }
     if (line.startsWith("data:")) {
-      const dataStr = line.startsWith("data: ") ? line.slice(6) : line.slice(5);
-      this.pendingDataLines.push(dataStr);
+      const dataStr = line.charCodeAt(5) === 32 ? line.slice(6) : line.slice(5);
+      if (this.firstDataLine === null) {
+        this.firstDataLine = dataStr;
+      } else if (this.extraDataLines === null) {
+        this.extraDataLines = [this.firstDataLine, dataStr];
+      } else {
+        this.extraDataLines.push(dataStr);
+      }
       this.pendingDataChars += dataStr.length + 1;
       if (this.pendingDataChars > MAX_SSE_BUFFER_CHARS) {
         throw new Error("Model server emitted an oversized SSE frame.");
@@ -213,9 +252,11 @@ export class SseEventParser {
    * @returns No return value.
    */
   private dispatchPendingEvent(out: SseCompletionPayload[]): void {
-    if (this.pendingDataLines.length === 0) return;
-    const payloadStr = this.pendingDataLines.join("\n");
-    this.pendingDataLines = [];
+    if (this.firstDataLine === null) return;
+    const payloadStr =
+      this.extraDataLines !== null ? this.extraDataLines.join("\n") : this.firstDataLine;
+    this.firstDataLine = null;
+    this.extraDataLines = null;
     this.pendingDataChars = 0;
 
     if (payloadStr === "[DONE]") {

@@ -96,7 +96,9 @@ describe("Chat query hooks", () => {
       );
     });
 
-    await waitFor(() => expect(fetchChats).toHaveBeenCalledWith(undefined, 300, 0));
+    await waitFor(() =>
+      expect(fetchChats).toHaveBeenCalledWith(undefined, 300, 0, expect.any(AbortSignal)),
+    );
     await waitFor(() =>
       expect(queryClient.getQueryData(["chats", { q: undefined }])).toBeDefined(),
     );

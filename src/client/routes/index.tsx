@@ -4,9 +4,33 @@
  */
 
 import { createRootRoute, createRoute, createRouter, Link } from "@tanstack/react-router";
+import { lazy, Suspense } from "react";
 import App from "../App";
-import { ChatView } from "../components/chat/ChatView";
 import { ModelSelector } from "../ModelSelector";
+
+const LazyChatView = lazy(() =>
+  import("../components/chat/ChatView").then((module) => ({ default: module.ChatView })),
+);
+
+/**
+ * Lazy-loaded wrapper for {@link LazyChatView} so markdown, math, and chat UI
+ * chunks are deferred until the user enters the chat workspace.
+ *
+ * @returns The suspended chat workspace view.
+ */
+function ChatRouteView() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex-1 flex flex-col items-center justify-center text-[var(--color-text-muted)] gap-4">
+          <div className="w-8 h-8 border-4 border-[var(--color-accent)] border-t-transparent rounded-full animate-spin" />
+          <p className="text-xs uppercase tracking-widest font-mono">Loading Workspace...</p>
+        </div>
+      }>
+      <LazyChatView />
+    </Suspense>
+  );
+}
 
 /**
  * Displays a route-level fallback UI when TanStack Router surfaces an error.
@@ -49,7 +73,7 @@ export const modelsRoute = createRoute({
 export const chatRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/chat/$chatId",
-  component: ChatView,
+  component: ChatRouteView,
   errorComponent: ErrorFallback,
 });
 

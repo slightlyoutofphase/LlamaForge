@@ -68,6 +68,12 @@ export interface TokenEstimationOptions {
   chatTemplateKwargs?: PromptThinkingConfig["chat_template_kwargs"] | undefined;
   /** Optional abort signal propagated into prompt token counting requests. */
   abortSignal?: AbortSignal | undefined;
+  /**
+   * Optional callback invoked by {@link truncateMessages} / {@link truncateMessagesWithCount}
+   * with the exact final prompt token count for the returned message list so callers
+   * avoid recounting the same prompt.
+   */
+  onPromptTokensCounted?: ((tokens: number) => void) | undefined;
 }
 
 /**
@@ -118,6 +124,16 @@ function normalizeMaxTokens(maxTokens: number): number {
 export function stripMediaPartsForTextCount(
   messages: readonly ChatCompletionMessage[],
 ): ChatCompletionMessage[] {
+  let hasMultipart = false;
+  for (let i = 0; i < messages.length; i++) {
+    if (Array.isArray(messages[i]?.content)) {
+      hasMultipart = true;
+      break;
+    }
+  }
+  if (!hasMultipart) {
+    return messages as ChatCompletionMessage[];
+  }
   return messages.map((message) => {
     if (!Array.isArray(message.content)) return message;
     const textParts: string[] = [];
@@ -174,7 +190,8 @@ export async function countTemplatedPromptTokens(args: {
     ...(args.responseFormat ? { response_format: args.responseFormat } : {}),
     ...(args.chatTemplateKwargs ? { chat_template_kwargs: args.chatTemplateKwargs } : {}),
   };
-  const cacheMaterial = `${tokenizerEpoch}|${args.port}|${args.mediaTokens}|${JSON.stringify(applyBody)}`;
+  const serializedApplyBody = JSON.stringify(applyBody);
+  const cacheMaterial = `${tokenizerEpoch}|${args.port}|${args.mediaTokens}|${serializedApplyBody}`;
   const cacheKey = `templated:${String(Bun.hash(cacheMaterial))}`;
   const cached = tokenCountCache.get(cacheKey);
   if (cached !== undefined) return cached;
@@ -187,6 +204,7 @@ export async function countTemplatedPromptTokens(args: {
       tools: args.tools,
       responseFormat: args.responseFormat,
       chatTemplateKwargs: args.chatTemplateKwargs,
+      serializedBody: serializedApplyBody,
       abortSignal: args.abortSignal,
     });
     if (nativeCount.supported) {
@@ -204,12 +222,15 @@ export async function countTemplatedPromptTokens(args: {
 
   if (textTokens === null) {
     // Compatibility fallback for older llama-server binaries without /v1/chat/completions/input_tokens.
-    const fallbackBody = {
-      messages: args.messages,
-      ...(args.tools && args.tools.length > 0 ? { tools: args.tools } : {}),
-      ...(args.responseFormat ? { response_format: args.responseFormat } : {}),
-      ...(args.chatTemplateKwargs ? { chat_template_kwargs: args.chatTemplateKwargs } : {}),
-    };
+    const serializedFallbackBody =
+      messagesForCount === args.messages
+        ? serializedApplyBody
+        : JSON.stringify({
+            messages: args.messages,
+            ...(args.tools && args.tools.length > 0 ? { tools: args.tools } : {}),
+            ...(args.responseFormat ? { response_format: args.responseFormat } : {}),
+            ...(args.chatTemplateKwargs ? { chat_template_kwargs: args.chatTemplateKwargs } : {}),
+          });
     const fallbackSignal = args.abortSignal
       ? AbortSignal.any([args.abortSignal, AbortSignal.timeout(15000)])
       : AbortSignal.timeout(15000);
@@ -219,7 +240,7 @@ export async function countTemplatedPromptTokens(args: {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: fallbackSignal,
-        body: JSON.stringify(fallbackBody),
+        body: serializedFallbackBody,
       });
       if (!applied.ok) {
         throw new PromptTokenCountError(`apply-template failed with HTTP ${applied.status}.`);
@@ -518,7 +539,22 @@ export class ContextOverflowError extends Error {
 }
 
 /**
- * Truncates message history according to the configured context overflow policy.
+ * Outcome of {@link truncateMessagesWithCount}, returning both the kept messages
+ * and their exact final prompt token count so callers avoid a second count pass.
+ */
+export interface TruncateMessagesResult {
+  /** Truncated message list that fits within the prompt token budget. */
+  messages: ChatMessage[];
+  /** Exact templated prompt token count (text + media tokens) for `messages`. */
+  promptTokensCount: number;
+}
+
+/**
+ * Truncates message history according to the configured context overflow policy
+ * and returns both the kept messages and their exact prompt token count.
+ *
+ * Pre-strips multimodal parts once when prepared `apiMessages`/`mediaTokens` are
+ * provided and avoids cloning messages when the history already fits.
  *
  * @param rawMessages - Full message history before overflow handling.
  * @param overflowPolicy - Strategy used to drop or preserve messages.
@@ -527,9 +563,9 @@ export class ContextOverflowError extends Error {
  * @param port - Optional llama-server port used for exact tokenization.
  * @param roleSystemPrompt - Whether the leading system prompt must always be preserved.
  * @param tokenOptions - Optional serializer matching the real inference request payload.
- * @returns A truncated message list that fits within the prompt token budget.
+ * @returns Kept messages together with their exact prompt token count.
  */
-export async function truncateMessages(
+export async function truncateMessagesWithCount(
   rawMessages: ChatMessage[],
   overflowPolicy: "StopAtLimit" | "TruncateMiddle" | "RollingWindow",
   ctxSize: number,
@@ -537,36 +573,55 @@ export async function truncateMessages(
   port?: number,
   roleSystemPrompt: boolean = true,
   tokenOptions?: TokenEstimationOptions,
-): Promise<ChatMessage[]> {
+): Promise<TruncateMessagesResult> {
   const indexById = new Map<string, number>();
-  rawMessages.forEach((message, index) => {
-    if (message.id) indexById.set(message.id, index);
-  });
+  for (let index = 0; index < rawMessages.length; index++) {
+    const message = rawMessages[index];
+    if (message?.id) indexById.set(message.id, index);
+  }
+
+  const effectiveTokenOptions: TokenEstimationOptions | undefined =
+    tokenOptions?.apiMessages &&
+    tokenOptions.mediaTokens &&
+    tokenOptions.apiMessages.length === tokenOptions.mediaTokens.length
+      ? {
+          ...tokenOptions,
+          apiMessages: stripMediaPartsForTextCount(tokenOptions.apiMessages),
+        }
+      : tokenOptions;
+
   const countSubset = (subset: readonly ChatMessage[]): Promise<number> => {
-    const indexes = subset
-      .map((message) => indexById.get(message.id))
-      .filter((index): index is number => index !== undefined);
-    return getPromptTokens([...subset], port, tokenOptions, indexes);
+    const indexes: number[] = [];
+    for (let i = 0; i < subset.length; i++) {
+      const msg = subset[i];
+      if (!msg) continue;
+      const idx = indexById.get(msg.id);
+      if (idx !== undefined) indexes.push(idx);
+    }
+    return getPromptTokens([...subset], port, effectiveTokenOptions, indexes);
   };
 
   const normalizedCtxSize = normalizeCtxSize(ctxSize);
   const reservedTokens = getReservedTokens(maxTokens, normalizedCtxSize);
   const maxPromptTokens = Math.max(1, normalizedCtxSize - reservedTokens);
 
+  let currentTokens = await countSubset(rawMessages);
   if (overflowPolicy === "StopAtLimit") {
-    const currentTokens = await countSubset(rawMessages);
     if (currentTokens > maxPromptTokens) {
       throw new ContextOverflowError(
         `Conversation exceeds the context window (Stop At Limit). Counted ${currentTokens} tokens against a ${maxPromptTokens} token prompt budget.`,
       );
     }
-    return rawMessages;
+    tokenOptions?.onPromptTokensCounted?.(currentTokens);
+    return { messages: rawMessages, promptTokensCount: currentTokens };
   }
 
-  const messages = [...rawMessages].map(cloneMessage);
+  if (currentTokens <= maxPromptTokens) {
+    tokenOptions?.onPromptTokensCounted?.(currentTokens);
+    return { messages: rawMessages, promptTokensCount: currentTokens };
+  }
 
-  let currentTokens = await countSubset(messages);
-  if (currentTokens <= maxPromptTokens) return messages;
+  const messages = rawMessages.map(cloneMessage);
 
   const protectedPrefix = getProtectedPrefixLength(messages, roleSystemPrompt);
   const keepLastCount = 1;
@@ -668,5 +723,39 @@ export async function truncateMessages(
     );
   }
 
+  tokenOptions?.onPromptTokensCounted?.(currentTokens);
+  return { messages, promptTokensCount: currentTokens };
+}
+
+/**
+ * Truncates message history according to the configured context overflow policy.
+ *
+ * @param rawMessages - Full message history before overflow handling.
+ * @param overflowPolicy - Strategy used to drop or preserve messages.
+ * @param ctxSize - Active model context size.
+ * @param maxTokens - Reserved completion token budget.
+ * @param port - Optional llama-server port used for exact tokenization.
+ * @param roleSystemPrompt - Whether the leading system prompt must always be preserved.
+ * @param tokenOptions - Optional serializer matching the real inference request payload.
+ * @returns A truncated message list that fits within the prompt token budget.
+ */
+export async function truncateMessages(
+  rawMessages: ChatMessage[],
+  overflowPolicy: "StopAtLimit" | "TruncateMiddle" | "RollingWindow",
+  ctxSize: number,
+  maxTokens: number,
+  port?: number,
+  roleSystemPrompt: boolean = true,
+  tokenOptions?: TokenEstimationOptions,
+): Promise<ChatMessage[]> {
+  const { messages } = await truncateMessagesWithCount(
+    rawMessages,
+    overflowPolicy,
+    ctxSize,
+    maxTokens,
+    port,
+    roleSystemPrompt,
+    tokenOptions,
+  );
   return messages;
 }

@@ -3,7 +3,7 @@
  * Text and number inputs that keep a raw draft until the value can be parsed.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 
 /**
  * Result of parsing a free-form editor field.
@@ -106,6 +106,18 @@ export function parseToolArguments(raw: string): DraftParseResult<string> {
 }
 
 /**
+ * Serializes a preset draft or saved preset into a canonical JSON string suitable
+ * for equality comparison across key order, float32 residue, and server timestamps.
+ *
+ * @param value - Draft or saved preset object.
+ * @returns Canonical JSON string, or `null` when `value` is nullish.
+ */
+export function serializeCanonicalPresetDraft(value: unknown): string | null {
+  if (value == null) return null;
+  return JSON.stringify(canonicalizePresetDraft(value));
+}
+
+/**
  * Reports whether an editor draft differs from the saved preset.
  *
  * `createdAt` and `updatedAt` are ignored. The server stamps a new
@@ -120,10 +132,7 @@ export function parseToolArguments(raw: string): DraftParseResult<string> {
  */
 export function presetDraftIsDirty(draft: unknown, saved: unknown): boolean {
   if (draft == null || saved == null) return false;
-  return (
-    JSON.stringify(canonicalizePresetDraft(draft)) !==
-    JSON.stringify(canonicalizePresetDraft(saved))
-  );
+  return serializeCanonicalPresetDraft(draft) !== serializeCanonicalPresetDraft(saved);
 }
 
 /**
@@ -251,7 +260,7 @@ interface NumberDraftInputProps {
  * @param props - Bound value and commit callback.
  * @returns The draft number field.
  */
-export function NumberDraftInput({
+export const NumberDraftInput = memo(function NumberDraftInput({
   id,
   value,
   onCommit,
@@ -308,7 +317,7 @@ export function NumberDraftInput({
       className={className}
     />
   );
-}
+});
 
 /**
  * Properties for {@link ParsedTextDraftInput}.
@@ -338,7 +347,7 @@ interface ParsedTextDraftInputProps<T> {
  * @param props - Committed text, parser, and commit callback.
  * @returns The draft text field and its validation message.
  */
-export function ParsedTextDraftInput<T>({
+function ParsedTextDraftInputInner<T>({
   id,
   committedText,
   parse,
@@ -413,6 +422,13 @@ export function ParsedTextDraftInput<T>({
     </div>
   );
 }
+
+/**
+ * Memoized text input that commits only when `parse` accepts the draft.
+ */
+export const ParsedTextDraftInput = memo(
+  ParsedTextDraftInputInner,
+) as typeof ParsedTextDraftInputInner;
 
 /**
  * Properties for {@link PresetSaveStatus}.

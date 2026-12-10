@@ -8,7 +8,12 @@ import { isExtractedVideoAudioAttachment } from "../../shared/extractedAudio";
 import type { ChatContextUsage, ChatMediaSummary, ChatMessage } from "../../shared/types";
 import { request } from "../http";
 import { logDebug, logError, logWarn } from "../logger";
-import { nextMessagePosition, persistedTranscriptHeadId, type StoreRuntime } from "./runtime";
+import {
+  nextMessagePosition,
+  persistedTranscriptHeadId,
+  removeUnreadChatId,
+  type StoreRuntime,
+} from "./runtime";
 import type { AppSliceCreator, ChatSessionSlice } from "./types";
 
 /**
@@ -76,12 +81,21 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
      * @returns A promise that resolves once the store has been updated or the request failed.
      */
     const refreshContextUsageNow = async (targetChatId: string | null): Promise<void> => {
+      runtime.activeContextUsageController?.abort();
       if (!targetChatId) {
+        runtime.activeContextUsageController = null;
         set({ contextUsage: null });
         return;
       }
+      const controller = new AbortController();
+      runtime.activeContextUsageController = controller;
       try {
-        const res = await fetch(`/api/chats/${encodeURIComponent(targetChatId)}/context-usage`);
+        const res = await fetch(`/api/chats/${encodeURIComponent(targetChatId)}/context-usage`, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || runtime.activeContextUsageController !== controller) {
+          return;
+        }
         if (!res.ok) {
           if (get().currentChatId === targetChatId) {
             set({
@@ -94,16 +108,29 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
           return;
         }
         const usage = (await res.json()) as ChatContextUsage;
-        if (get().currentChatId !== targetChatId) return;
+        if (
+          controller.signal.aborted ||
+          runtime.activeContextUsageController !== controller ||
+          get().currentChatId !== targetChatId
+        ) {
+          return;
+        }
         set({ contextUsage: usage });
       } catch (e: unknown) {
+        if (controller.signal.aborted) return;
         logDebug("Context usage refresh failed", e);
+      } finally {
+        if (runtime.activeContextUsageController === controller) {
+          runtime.activeContextUsageController = null;
+        }
       }
     };
 
     return {
       contextUsage: null,
       messages: [],
+      historicalMessages: [],
+      streamingTailMessage: null,
       currentChatId: null,
       currentChatMetadata: null,
       currentChatMediaSummary: null,
@@ -119,7 +146,10 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
       isSyncingHistory: false,
 
       clearUnreadChat: (chatId) =>
-        set((state) => ({ unreadChatIds: state.unreadChatIds.filter((id) => id !== chatId) })),
+        set((state) => {
+          const nextUnread = removeUnreadChatId(state.unreadChatIds, chatId);
+          return nextUnread === state.unreadChatIds ? state : { unreadChatIds: nextUnread };
+        }),
 
       sendMessage: async (content: string, files?: File[], inferencePresetId?: string) => {
         const state = get();
@@ -205,6 +235,8 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
               createdAt: optimisticCreatedAt,
             },
           ],
+          historicalMessages: [],
+          streamingTailMessage: null,
           isGenerating: true,
           isSending: true,
           isWaitingForToolApproval: false,
@@ -366,6 +398,8 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
           isWaitingForToolApproval: false,
           pendingToolCallId: null,
           currentGenerationId: null,
+          historicalMessages: [],
+          streamingTailMessage: null,
         });
 
         const lastMsg = state.messages[state.messages.length - 1];
@@ -393,6 +427,8 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
         // discarding frames belonging to other chats or the chat being reloaded.
         runtime.drainQueuedLiveTokenFramesToBuffer();
         runtime.activeChatLoadController?.abort();
+        runtime.activeContextUsageController?.abort();
+        runtime.activeContextUsageController = null;
         const controller = new AbortController();
         let didTimeout = false;
         let appliedReloadBuffer = false;
@@ -418,6 +454,8 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
             currentChatMetadata: null,
             currentChatMediaSummary: null,
             messages: [],
+            historicalMessages: [],
+            streamingTailMessage: null,
             generationStats: null,
             contextUsage: null,
             promptCacheStats: null,
@@ -469,6 +507,8 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
             set((state) => ({
               currentChatId: chatId,
               messages,
+              historicalMessages: [],
+              streamingTailMessage: null,
               totalMessages: Math.max(messages.length, serverTotal + addedMessages),
               isGenerating: stillGenerating,
               isWaitingForToolApproval: waitingForToolApproval,
@@ -481,7 +521,7 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
                 inferencePresetId: chat.inferencePresetId,
               },
               currentChatMediaSummary: mediaSummary,
-              unreadChatIds: state.unreadChatIds.filter((id) => id !== chatId),
+              unreadChatIds: removeUnreadChatId(state.unreadChatIds, chatId),
               errorMessage: null,
             }));
             void get().refreshContextUsage(chatId);
@@ -503,6 +543,8 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
                 set((state) => ({
                   currentChatId: newChat.id,
                   messages: [],
+                  historicalMessages: [],
+                  streamingTailMessage: null,
                   totalMessages: 0,
                   isGenerating: false,
                   isWaitingForToolApproval: false,
@@ -513,7 +555,7 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
                     inferencePresetId: null,
                   },
                   currentChatMediaSummary: { hasVision: false, hasAudio: false },
-                  unreadChatIds: state.unreadChatIds.filter((id) => id !== newChat.id),
+                  unreadChatIds: removeUnreadChatId(state.unreadChatIds, newChat.id),
                   errorMessage: null,
                 }));
                 return;
@@ -555,7 +597,7 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
             if (isSameChatReload && !appliedReloadBuffer && get().currentChatId === chatId) {
               // Frames arriving during a failed same-chat reload were already applied live;
               // drop the duplicate reload buffer so it cannot double-apply on a future load.
-              runtime.pendingChatFrames.delete(chatId);
+              runtime.deletePendingChatFrames(chatId);
             }
           }
         }
@@ -563,7 +605,7 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
 
       unloadChat: () => {
         const previousChatId = get().currentChatId;
-        if (previousChatId) runtime.pendingChatFrames.delete(previousChatId);
+        if (previousChatId) runtime.deletePendingChatFrames(previousChatId);
         runtime.drainQueuedLiveTokenFramesToBuffer(previousChatId);
         runtime.activeChatLoadRequestId += 1;
         runtime.latestRequestedChatId = null;
@@ -571,11 +613,15 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
         runtime.activeChatReloadingRequestId = null;
         runtime.activeChatLoadController?.abort();
         runtime.activeChatLoadController = null;
+        runtime.activeContextUsageController?.abort();
+        runtime.activeContextUsageController = null;
         set({
           currentChatId: null,
           currentChatMetadata: null,
           currentChatMediaSummary: null,
           messages: [],
+          historicalMessages: [],
+          streamingTailMessage: null,
           generationStats: null,
           contextUsage: null,
           promptCacheStats: null,
@@ -590,7 +636,7 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
       },
 
       discardPendingChatFrames: (chatId) => {
-        runtime.pendingChatFrames.delete(chatId);
+        runtime.deletePendingChatFrames(chatId);
       },
 
       loadMoreMessages: async () => {
@@ -630,6 +676,8 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
             const unique = olderMessages.filter((m) => !existingIds.has(m.id));
             return {
               messages: [...unique, ...s.messages],
+              historicalMessages: [],
+              streamingTailMessage: null,
               totalMessages: chat.totalMessages ?? s.totalMessages,
             };
           });
@@ -645,6 +693,8 @@ export function createChatSessionSlice(runtime: StoreRuntime): AppSliceCreator<C
           messages: state.messages.map((message) =>
             message.id === messageId ? { ...message, ...updates } : message,
           ),
+          historicalMessages: [],
+          streamingTailMessage: null,
         }));
       },
 

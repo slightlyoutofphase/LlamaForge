@@ -97,6 +97,15 @@ export async function waitForChatGenerationsToSettle(
 }
 
 /**
+ * Returns whether any generation is currently active without allocating a `Set`.
+ *
+ * @returns `true` when at least one generation session is in flight.
+ */
+export function hasActiveGenerations(): boolean {
+  return activeGenerations.size > 0;
+}
+
+/**
  * Returns the set of chat IDs that currently have active generations in progress.
  *
  * @returns Chat IDs with an in-flight generation.

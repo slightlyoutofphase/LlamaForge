@@ -7,6 +7,12 @@ import { beforeAll, describe, expect, it } from "bun:test";
 import {
   __execHardwareCommandForTests,
   __parseDarwinDisplaysOutput,
+  __parseDarwinVmStat,
+  __parseLinuxCpuInfo,
+  __parseLinuxMemInfo,
+  __parseNvidiaSmiOutput,
+  __parseRocmSmiOutput,
+  __parseWindowsCpuCores,
   __parseWindowsWmiVideoControllers,
   getHardwareInfo,
 } from "../../src/server/hardwareProbe";
@@ -92,5 +98,93 @@ describe("hardwareProbe", () => {
     expect(armGpus).toHaveLength(1);
     expect(armGpus[0]?.name).toBe("Apple M3 Max");
     expect(armGpus[0]?.vramBytes).toBe(Math.floor(ram * 0.75));
+  });
+
+  it("parses nvidia-smi total and live free VRAM across single, multi-GPU, and [N/A] rows", () => {
+    const output = [
+      "16376 MiB, 14820 MiB, NVIDIA GeForce RTX 4080 SUPER",
+      "24564 MiB, [N/A], NVIDIA GeForce RTX 4090",
+      "8192 MiB, NVIDIA GeForce RTX 3070",
+    ].join("\n");
+    const gpus = __parseNvidiaSmiOutput(output);
+    expect(gpus).toHaveLength(3);
+    expect(gpus[0]).toEqual({
+      name: "NVIDIA GeForce RTX 4080 SUPER",
+      vramBytes: 16376 * 1024 * 1024,
+      freeVramBytes: 14820 * 1024 * 1024,
+      backend: "cuda",
+    });
+    expect(gpus[1]?.freeVramBytes).toBeUndefined();
+    expect(gpus[1]?.vramBytes).toBe(24564 * 1024 * 1024);
+    expect(gpus[2]?.name).toBe("NVIDIA GeForce RTX 3070");
+    expect(gpus[2]?.vramBytes).toBe(8192 * 1024 * 1024);
+  });
+
+  it("parses rocm-smi total and live free VRAM", () => {
+    const json = JSON.stringify({
+      card0: {
+        "VRAM Total Memory (B)": "17163091968",
+        "VRAM Total Used Memory (B)": "2147483648",
+      },
+    });
+    const gpus = __parseRocmSmiOutput(json);
+    expect(gpus).toHaveLength(1);
+    expect(gpus[0]?.backend).toBe("rocm");
+    expect(gpus[0]?.vramBytes).toBe(17163091968);
+    expect(gpus[0]?.freeVramBytes).toBe(17163091968 - 2147483648);
+  });
+
+  it("detects physical cores and hybrid P-cores on Windows and Linux", () => {
+    // Hybrid Intel i7-13700K: 16 physical (8P + 8E), 24 logical
+    expect(
+      __parseWindowsCpuCores(JSON.stringify({ NumberOfCores: 16, NumberOfLogicalProcessors: 24 })),
+    ).toEqual({ physicalCores: 16, performanceCores: 8 });
+    // Symmetric AMD Ryzen 7: 8 physical, 16 logical
+    expect(
+      __parseWindowsCpuCores(JSON.stringify({ NumberOfCores: 8, NumberOfLogicalProcessors: 16 })),
+    ).toEqual({ physicalCores: 8 });
+    // Multi-socket array
+    expect(
+      __parseWindowsCpuCores(
+        JSON.stringify([
+          { NumberOfCores: 8, NumberOfLogicalProcessors: 16 },
+          { NumberOfCores: 8, NumberOfLogicalProcessors: 16 },
+        ]),
+      ),
+    ).toEqual({ physicalCores: 16 });
+
+    const linuxHybridCpuInfo = [
+      "processor\t: 0\nphysical id\t: 0\ncore id\t\t: 0",
+      "processor\t: 1\nphysical id\t: 0\ncore id\t\t: 0",
+      "processor\t: 2\nphysical id\t: 0\ncore id\t\t: 1",
+      "processor\t: 3\nphysical id\t: 0\ncore id\t\t: 1",
+      "processor\t: 4\nphysical id\t: 0\ncore id\t\t: 2",
+      "processor\t: 5\nphysical id\t: 0\ncore id\t\t: 3",
+    ].join("\n\n");
+    expect(__parseLinuxCpuInfo(linuxHybridCpuInfo)).toEqual({
+      physicalCores: 4,
+      performanceCores: 2,
+    });
+  });
+
+  it("parses Linux /proc/meminfo MemAvailable and macOS vm_stat reclaimable memory", () => {
+    const meminfo = [
+      "MemTotal:       32864000 kB",
+      "MemFree:         2000000 kB",
+      "MemAvailable:   24576000 kB",
+    ].join("\n");
+    expect(__parseLinuxMemInfo(meminfo)).toEqual({
+      totalRamBytes: 32864000 * 1024,
+      availableRamBytes: 24576000 * 1024,
+    });
+
+    const vmStat = [
+      "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+      "Pages free:                             100000.",
+      "Pages inactive:                         200000.",
+      "Pages speculative:                       50000.",
+      "Pages purgeable:                         50000.",
+    ].join("\n");
+    expect(__parseDarwinVmStat(vmStat)).toBe(400000 * 16384);
   });
 });

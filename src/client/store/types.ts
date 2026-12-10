@@ -73,13 +73,9 @@ export interface GenerationStats {
 }
 
 /**
- * Slice owning global errors, toast notifications, and the UI console log ring buffer.
+ * Slice owning global errors, toast notifications, and forwarding to the dedicated log store.
  */
 export interface NotificationsSlice {
-  /** Circular buffer of server and client logs. */
-  logs: string[];
-  /** Monotonic base sequence index for `logs[0]` so virtualized log row keys stay stable across trims. */
-  logStartSeq: number;
   /** Global error state for blocking overlays/banners. */
   errorMessage: string | null;
   /** Optional label for error retry/action. */
@@ -105,7 +101,7 @@ export interface NotificationsSlice {
   ) => void;
   /** Removes a notification by ID. */
   removeNotification: (id: string) => void;
-  /** Adds a local log message to the UI console. */
+  /** Adds a local log message to the UI console log store. */
   addLog: (level: "info" | "warn" | "error" | "debug" | "server", body: string) => void;
 }
 
@@ -133,6 +129,16 @@ export interface ChatSessionSlice {
   contextUsage: ChatContextUsage | null;
   /** Messages in the currently active chat view. */
   messages: ChatMessage[];
+  /**
+   * Stable prefix slice (`messages.slice(0, -1)`) preserved by reference across
+   * live token frames so historical transcript rows never re-render at 60 fps.
+   */
+  historicalMessages: ChatMessage[];
+  /**
+   * Active streaming assistant message at the tail of `messages`, paired with
+   * {@link historicalMessages} during live token streaming and cleared on stop.
+   */
+  streamingTailMessage: ChatMessage | null;
   /** UUID of the active chat session. */
   currentChatId: string | null;
   /** Metadata for active chat session (avoids double fetching). */

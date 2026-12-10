@@ -18,6 +18,7 @@ import {
   MIN_SLOT_CACHE_TOKENS,
   resetActiveSlotState,
   saveSlotCacheForChat,
+  scheduleSlotCacheSaveForChat,
 } from "../../src/server/slotCache";
 import { createDefaultLoadConfig } from "../../src/shared/defaults";
 import { asFetch } from "../fixtures";
@@ -230,5 +231,42 @@ describe("slotCache", () => {
     await deleteSlotCacheForChat("c2");
     expect(await Bun.file(path.join(cacheDir, "slot-c2-bbbb.bin")).exists()).toBe(false);
     expect(await Bun.file(path.join(cacheDir, "slot-c3-cccc.bin")).exists()).toBe(true);
+  });
+
+  it("cancels debounced saves on same-chat follow-ups and flushes them when switching chats", async () => {
+    const config = { ...createDefaultLoadConfig("/models/gemma4.gguf"), slotCacheEnabled: true };
+    const savedBodies: Array<{ filename?: string }> = [];
+
+    globalThis.fetch = asFetch(
+      mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("action=save")) {
+          const parsed = init?.body ? (JSON.parse(String(init.body)) as { filename?: string }) : {};
+          savedBodies.push(parsed);
+          return new Response(JSON.stringify({ id_slot: 0, n_saved: 512 }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ id_slot: 0 }), { status: 200 });
+      }),
+    );
+
+    // First turn in chat-a schedules a debounced save; immediate follow-up in chat-a cancels it.
+    scheduleSlotCacheSaveForChat(
+      { chatId: "chat-a", port: 12000, serverConfig: config, totalTokens: 512 },
+      5_000,
+    );
+    await ensureSlotRestoredForChat({ chatId: "chat-a", port: 12000, serverConfig: config });
+    expect(savedBodies).toHaveLength(0);
+
+    // Scheduling a save for chat-a then switching to chat-b flushes chat-a's save immediately.
+    scheduleSlotCacheSaveForChat(
+      { chatId: "chat-a", port: 12000, serverConfig: config, totalTokens: 1024 },
+      5_000,
+    );
+    await ensureSlotRestoredForChat({ chatId: "chat-b", port: 12000, serverConfig: config });
+    expect(savedBodies).toHaveLength(1);
+    expect(savedBodies[0]?.filename).toBe(
+      buildSlotCacheFilename("chat-a", computeSlotCacheFingerprint(config)),
+    );
   });
 });

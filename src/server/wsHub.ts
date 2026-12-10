@@ -8,8 +8,30 @@ import type { LlamaServerStatus, WsFrame } from "../shared/types";
 import type { ServerWebSocket } from "bun";
 import { logWarn } from "./logger";
 const connections = new Set<ServerWebSocket<unknown>>();
-const logBuffer: Extract<WsFrame, { type: "log" }>[] = [];
 const MAX_BUFFER_SIZE = 200;
+/**
+ * Fixed-capacity circular ring buffer of pre-serialized `log` WebSocket frames
+ * so `broadcastLog` stringifies once and `addConnection` replays in O(1) per entry.
+ */
+const logBuffer = new Array<string>(MAX_BUFFER_SIZE);
+let logBufferHead = 0;
+let logBufferCount = 0;
+
+/**
+ * Appends a pre-serialized log frame into the fixed-capacity circular buffer.
+ *
+ * @param serialized - JSON-encoded `log` frame.
+ * @returns No return value.
+ */
+function pushLogBuffer(serialized: string): void {
+  if (logBufferCount < MAX_BUFFER_SIZE) {
+    logBuffer[(logBufferHead + logBufferCount) % MAX_BUFFER_SIZE] = serialized;
+    logBufferCount += 1;
+  } else {
+    logBuffer[logBufferHead] = serialized;
+    logBufferHead = (logBufferHead + 1) % MAX_BUFFER_SIZE;
+  }
+}
 
 interface SocketHealth {
   /** Last inbound client activity: protocol pong, heartbeat, or any message. */
@@ -75,10 +97,10 @@ export function recordActivity(ws: ServerWebSocket<unknown>): void {
  * socket on its own, because backpressure during inference is not a disconnect.
  *
  * @param ws - Socket to probe.
- * @param now - Clock reading for the heartbeat payload.
+ * @param getHeartbeatPayload - Lazy supplier for the shared tick heartbeat JSON string.
  * @returns No return value.
  */
-function probeSocket(ws: ServerWebSocket<unknown>, now: number): void {
+function probeSocket(ws: ServerWebSocket<unknown>, getHeartbeatPayload: () => string): void {
   try {
     if (typeof ws.ping !== "function") return;
     const pingResult = ws.ping();
@@ -88,7 +110,7 @@ function probeSocket(ws: ServerWebSocket<unknown>, now: number): void {
   } catch {
     return;
   }
-  sendPayload(ws, JSON.stringify({ type: "heartbeat", ts: now }));
+  sendPayload(ws, getHeartbeatPayload());
 }
 
 /**
@@ -130,19 +152,26 @@ function startHeartbeat(): void {
     const sinceLastTick = lastHeartbeatTickAt === 0 ? 0 : now - lastHeartbeatTickAt;
     const stalled = sinceLastTick > WS_STALE_THRESHOLD_MS;
     lastHeartbeatTickAt = now;
-    for (const ws of Array.from(connections)) {
+    let cachedHeartbeatPayload: string | null = null;
+    const getHeartbeatPayload = (): string => {
+      if (cachedHeartbeatPayload === null) {
+        cachedHeartbeatPayload = JSON.stringify({ type: "heartbeat", ts: now });
+      }
+      return cachedHeartbeatPayload;
+    };
+    for (const ws of connections) {
       const health = socketHealth.get(ws);
       if (!health) continue;
       if (stalled) {
         // The event loop was busy (a menu fetch, a long synchronous stretch).
         // The browser did not get a fair chance to answer the previous ping.
         health.missedPings = 0;
-        probeSocket(ws, now);
+        probeSocket(ws, getHeartbeatPayload);
         continue;
       }
       if (now - health.lastInboundAt <= WS_STALE_THRESHOLD_MS) {
         health.missedPings = 0;
-        probeSocket(ws, now);
+        probeSocket(ws, getHeartbeatPayload);
         continue;
       }
       health.missedPings += 1;
@@ -151,7 +180,7 @@ function startHeartbeat(): void {
         logWarn("[wsHub] Closing stale WebSocket (no pong received)");
         continue;
       }
-      probeSocket(ws, now);
+      probeSocket(ws, getHeartbeatPayload);
     }
   }, WS_PING_INTERVAL_MS);
   if (typeof pingInterval === "object" && pingInterval !== null && "unref" in pingInterval) {
@@ -182,9 +211,10 @@ export function addConnection(ws: ServerWebSocket<unknown>): void {
   connections.add(ws);
   socketHealth.set(ws, { lastInboundAt: Date.now(), missedPings: 0 });
   // Send buffered logs to new connection; abort replay if the socket closes mid-stream.
-  for (const log of logBuffer) {
+  for (let i = 0; i < logBufferCount; i++) {
     if (!connections.has(ws)) break;
-    sendPayload(ws, JSON.stringify(log));
+    const payload = logBuffer[(logBufferHead + i) % MAX_BUFFER_SIZE];
+    if (payload) sendPayload(ws, payload);
   }
   if (connections.size > 0) {
     startHeartbeat();
@@ -225,7 +255,7 @@ export function recordPong(ws: ServerWebSocket<unknown>): void {
  * @returns No return value.
  */
 export function closeAllConnections(code = 1001, reason = "Server shutting down"): void {
-  for (const ws of Array.from(connections)) {
+  for (const ws of connections) {
     connections.delete(ws);
     socketHealth.delete(ws);
     try {
@@ -301,8 +331,9 @@ function sendPayload(ws: ServerWebSocket<unknown>, data: string): boolean {
  * @returns No return value.
  */
 export function broadcast(frame: WsFrame): void {
+  if (connections.size === 0) return;
   const data = JSON.stringify(frame);
-  for (const ws of Array.from(connections)) {
+  for (const ws of connections) {
     sendPayload(ws, data);
   }
 }
@@ -360,9 +391,12 @@ export function broadcastLog(level: string, message: string): void {
     body: message,
     ts: Date.now(),
   };
-  logBuffer.push(logFrame);
-  if (logBuffer.length > MAX_BUFFER_SIZE) logBuffer.shift();
-  broadcast(logFrame);
+  const serialized = JSON.stringify(logFrame);
+  pushLogBuffer(serialized);
+  if (connections.size === 0) return;
+  for (const ws of connections) {
+    sendPayload(ws, serialized);
+  }
 }
 /**
  * Removes all active WebSocket connections and clears the log buffer.
@@ -372,6 +406,8 @@ export function broadcastLog(level: string, message: string): void {
  */
 export function clearConnections(): void {
   connections.clear();
-  logBuffer.length = 0;
+  logBufferHead = 0;
+  logBufferCount = 0;
+  logBuffer.fill("");
   stopHeartbeatIfEmpty();
 }

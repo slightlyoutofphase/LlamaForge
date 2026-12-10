@@ -15,9 +15,9 @@ import type { AppSliceCreator, Notification, NotificationsSlice } from "./types"
 export function createNotificationsSlice(
   runtime: StoreRuntime,
 ): AppSliceCreator<NotificationsSlice> {
+  const notificationTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
   return (set, get) => ({
-    logs: [],
-    logStartSeq: 0,
     errorMessage: null,
     errorActionLabel: null,
     errorAction: null,
@@ -38,13 +38,40 @@ export function createNotificationsSlice(
           ...state.notifications,
           { id, message, type, actionLabel, action },
         ];
-        return { notifications: next.slice(-4) };
+        if (next.length > 4) {
+          for (let i = 0; i < next.length - 4; i++) {
+            const evicted = next[i];
+            if (!evicted) continue;
+            const evictedTimer = notificationTimers.get(evicted.id);
+            if (evictedTimer !== undefined) {
+              clearTimeout(evictedTimer);
+              notificationTimers.delete(evicted.id);
+            }
+          }
+          return { notifications: next.slice(-4) };
+        }
+        return { notifications: next };
       });
-      setTimeout(() => get().removeNotification(id), 4500);
+      const timer = setTimeout(() => {
+        notificationTimers.delete(id);
+        get().removeNotification(id);
+      }, 4500);
+      notificationTimers.set(id, timer);
     },
 
-    removeNotification: (id) =>
-      set((state) => ({ notifications: state.notifications.filter((note) => note.id !== id) })),
+    removeNotification: (id) => {
+      const timer = notificationTimers.get(id);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        notificationTimers.delete(id);
+      }
+      set((state) => {
+        if (!state.notifications.some((note) => note.id === id)) {
+          return state;
+        }
+        return { notifications: state.notifications.filter((note) => note.id !== id) };
+      });
+    },
 
     addLog: (level, body) => {
       runtime.enqueueLogLine(`[${level}] ${body}`);

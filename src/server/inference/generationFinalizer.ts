@@ -206,6 +206,9 @@ export class GenerationFinalizer {
   private thinkingStartedAt: number | null = null;
   private thinkingEndedAt: number | null = null;
   private terminal = false;
+  private lastFlushedContent: string;
+  private lastFlushedRawContent: string;
+  private lastFlushedThinking: string;
 
   /**
    * @param options - Identifiers, stream state, and thinking delimiters for this turn.
@@ -219,6 +222,9 @@ export class GenerationFinalizer {
     this.previousSwipeIndex = options.previousSwipeIndex;
     this.thinkingConfig = options.thinkingConfig;
     this.streamState = options.streamState;
+    this.lastFlushedContent = options.streamState.prevContent;
+    this.lastFlushedRawContent = options.streamState.fullRawContent;
+    this.lastFlushedThinking = options.streamState.prevThinking;
   }
 
   /**
@@ -263,25 +269,34 @@ export class GenerationFinalizer {
   /**
    * Flushes current partial text to SQLite during streaming without touching metrics.
    *
+   * Skips redundant writes when nothing changed, omits updating `content` while only
+   * thinking text is streaming (avoiding unnecessary FTS5 maintenance), and defers
+   * `swipes_json` synchronization until terminal finalization.
+   *
    * @returns No return value.
    */
   flushPartialToDb(): void {
     if (this.terminal) return;
-    getDb()
-      .prepare(
-        "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ? WHERE id = ?",
-      )
-      .run(
-        this.streamState.prevContent,
-        this.streamState.fullRawContent,
-        this.streamState.prevThinking || null,
-        this.assistantMessageId,
-      );
-    syncMessageActiveSwipe(this.assistantMessageId, {
-      content: this.streamState.prevContent,
-      rawContent: this.streamState.fullRawContent,
-      thinkingContent: this.streamState.prevThinking || undefined,
-    });
+    const { prevContent, fullRawContent, prevThinking } = this.streamState;
+    const contentChanged = prevContent !== this.lastFlushedContent;
+    const rawChanged = fullRawContent !== this.lastFlushedRawContent;
+    const thinkingChanged = prevThinking !== this.lastFlushedThinking;
+    if (!contentChanged && !rawChanged && !thinkingChanged) return;
+
+    if (contentChanged) {
+      getDb()
+        .query(
+          "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ? WHERE id = ?",
+        )
+        .run(prevContent, fullRawContent, prevThinking || null, this.assistantMessageId);
+    } else {
+      getDb()
+        .query("UPDATE messages SET raw_content = ?, thinking_content = ? WHERE id = ?")
+        .run(fullRawContent, prevThinking || null, this.assistantMessageId);
+    }
+    this.lastFlushedContent = prevContent;
+    this.lastFlushedRawContent = fullRawContent;
+    this.lastFlushedThinking = prevThinking;
   }
 
   /**
@@ -316,7 +331,7 @@ export class GenerationFinalizer {
           return null;
         }
         if (!this.reuseAssistantRow) {
-          db.prepare("DELETE FROM messages WHERE id = ?").run(this.assistantMessageId);
+          db.query("DELETE FROM messages WHERE id = ?").run(this.assistantMessageId);
         }
       }
     } catch (cleanupErr) {
@@ -355,7 +370,7 @@ export class GenerationFinalizer {
     try {
       await updateChat(this.chatId, { updatedAt: Date.now() });
       getDb()
-        .prepare(
+        .query(
           "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ?, tool_calls_json = ?, metrics_json = ? WHERE id = ?",
         )
         .run(
@@ -386,7 +401,7 @@ export class GenerationFinalizer {
   updatePersistedToolCalls(toolCalls: readonly AccumulatedToolCall[]): void {
     try {
       getDb()
-        .prepare("UPDATE messages SET tool_calls_json = ? WHERE id = ?")
+        .query("UPDATE messages SET tool_calls_json = ? WHERE id = ?")
         .run(JSON.stringify(toolCalls), this.assistantMessageId);
     } catch (persistErr: unknown) {
       logStreamProxyError("tool-calls-edit-persist", persistErr, {
@@ -422,7 +437,7 @@ export class GenerationFinalizer {
       try {
         const metrics = this.buildMetrics(options.timings, options.stopReason, thinkingDurationMs);
         getDb()
-          .prepare("UPDATE messages SET metrics_json = ? WHERE id = ?")
+          .query("UPDATE messages SET metrics_json = ? WHERE id = ?")
           .run(JSON.stringify(metrics), this.assistantMessageId);
       } catch (persistErr: unknown) {
         logStreamProxyError("tool-loop-terminal-persist", persistErr, {
@@ -493,7 +508,7 @@ export class GenerationFinalizer {
     try {
       await updateChat(this.chatId, { updatedAt: Date.now() });
       getDb()
-        .prepare(
+        .query(
           "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ?, metrics_json = ? WHERE id = ?",
         )
         .run(
@@ -568,7 +583,7 @@ export class GenerationFinalizer {
     let syncedSwipes: { swipes: MessageSwipe[]; activeSwipeIndex: number } | null = null;
     try {
       getDb()
-        .prepare(
+        .query(
           "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ?, metrics_json = ? WHERE id = ?",
         )
         .run(
@@ -658,7 +673,7 @@ export class GenerationFinalizer {
     let syncedSwipes: { swipes: MessageSwipe[]; activeSwipeIndex: number } | null = null;
     try {
       getDb()
-        .prepare(
+        .query(
           "UPDATE messages SET content = ?, raw_content = ?, thinking_content = ?, metrics_json = ? WHERE id = ?",
         )
         .run(

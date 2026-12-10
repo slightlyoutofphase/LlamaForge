@@ -5,14 +5,14 @@
  * and discard confirmation across Load, Inference, and System preset editors.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { allocateUniqueName, validatePresetName } from "../../../shared/presetNames";
 import type { RightPanelView } from "../../uiStore";
 import { useUiStore } from "../../uiStore";
 import {
   confirmDiscardUnsaved,
-  presetDraftIsDirty,
   resolvePresetEditorState,
+  serializeCanonicalPresetDraft,
 } from "../DraftInputs";
 
 /**
@@ -32,8 +32,12 @@ export interface UsePresetEditorStateOptions<T extends { id: string; name: strin
 }
 
 /**
- * Manages shared preset-editor draft synchronization, memoized dirty state,
+ * Manages shared preset-editor draft synchronization, lazy dirty evaluation,
  * navigation guards, and name validation/allocation.
+ *
+ * Pre-serializes the baseline preset once on selection change and evaluates draft
+ * dirtiness lazily on navigation/discard checks so typing or dragging sliders never
+ * runs `JSON.stringify` on every keystroke.
  *
  * @param options - Editor preset inputs and panel target.
  * @returns Draft state, save status controls, and lifecycle helpers.
@@ -50,6 +54,10 @@ export function usePresetEditorState<T extends { id: string; name: string }>({
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState(false);
   const pendingSavedJson = useRef<string | null>(null);
+  const localStateRef = useRef(localState);
+  localStateRef.current = localState;
+  const extraDirtyRef = useRef(extraDirty);
+  extraDirtyRef.current = extraDirty;
 
   const normalizedBaseline = useMemo(
     () =>
@@ -61,6 +69,11 @@ export function usePresetEditorState<T extends { id: string; name: string }>({
     [activePreset, normalizeBaseline],
   );
 
+  const baselineCanonicalJson = useMemo(
+    () => serializeCanonicalPresetDraft(normalizedBaseline),
+    [normalizedBaseline],
+  );
+
   useEffect(() => {
     if (!normalizedBaseline) {
       pendingSavedJson.current = null;
@@ -70,11 +83,22 @@ export function usePresetEditorState<T extends { id: string; name: string }>({
     setLocalState((prev) => resolvePresetEditorState(prev, normalizedBaseline, pendingSavedJson));
   }, [normalizedBaseline]);
 
-  const draftDirty = useMemo(
-    () => presetDraftIsDirty(localState, normalizedBaseline),
-    [localState, normalizedBaseline],
+  /**
+   * Computes whether the current local draft differs from the saved baseline.
+   * Evaluated lazily on navigation/discard guards rather than on every keystroke.
+   *
+   * @param extraOverride - Optional extra dirty flag computed by the caller.
+   * @returns `true` when unsaved edits exist.
+   */
+  const isDirtyNow = useCallback(
+    (extraOverride?: boolean): boolean => {
+      if (extraOverride ?? extraDirtyRef.current) return true;
+      const current = localStateRef.current;
+      if (current == null || baselineCanonicalJson === null) return false;
+      return serializeCanonicalPresetDraft(current) !== baselineCanonicalJson;
+    },
+    [baselineCanonicalJson],
   );
-  const isDirty = draftDirty || extraDirty;
 
   /**
    * Validates the edited preset name and allocates a unique name among sibling presets.
@@ -108,7 +132,7 @@ export function usePresetEditorState<T extends { id: string; name: string }>({
    * @returns No return value.
    */
   const requestPresetChange = (nextId: string | null, close = false, dirtyOverride?: boolean) => {
-    if (!confirmDiscardUnsaved(dirtyOverride ?? isDirty)) {
+    if (!confirmDiscardUnsaved(dirtyOverride ?? isDirtyNow())) {
       return;
     }
     setSaveMessage(null);
@@ -162,7 +186,7 @@ export function usePresetEditorState<T extends { id: string; name: string }>({
     setSaveError,
     pendingSavedJson,
     normalizedBaseline,
-    isDirty,
+    isDirtyNow,
     requestPresetChange,
     validateAndAllocateName,
     recordPendingSave,

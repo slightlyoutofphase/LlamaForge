@@ -4,7 +4,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ChatSidebar } from "../../src/client/components/sidebar/ChatSidebar";
 import { useAppStore } from "../../src/client/store";
 
@@ -798,16 +798,18 @@ describe("ChatSidebar Component", () => {
       expect(idleButton.disabled).toBe(true);
       expect(idleButton.title).toBe("Load a model to generate a title");
 
-      useAppStore.setState({
-        serverStatus: "running",
-        isGenerating: true,
-        isWaitingForToolApproval: false,
+      act(() => {
+        useAppStore.setState({
+          serverStatus: "running",
+          isGenerating: true,
+          isWaitingForToolApproval: false,
+        });
+        rerender(
+          <QueryClientProvider client={queryClient}>
+            <ChatSidebar />
+          </QueryClientProvider>,
+        );
       });
-      rerender(
-        <QueryClientProvider client={queryClient}>
-          <ChatSidebar />
-        </QueryClientProvider>,
-      );
 
       const busyButton = screen.getByRole("button", {
         name: "Generate title",
@@ -815,16 +817,18 @@ describe("ChatSidebar Component", () => {
       expect(busyButton.disabled).toBe(true);
       expect(busyButton.title).toBe("Wait for generation to finish");
 
-      useAppStore.setState({
-        serverStatus: "running",
-        isGenerating: false,
-        isWaitingForToolApproval: true,
+      act(() => {
+        useAppStore.setState({
+          serverStatus: "running",
+          isGenerating: false,
+          isWaitingForToolApproval: true,
+        });
+        rerender(
+          <QueryClientProvider client={queryClient}>
+            <ChatSidebar />
+          </QueryClientProvider>,
+        );
       });
-      rerender(
-        <QueryClientProvider client={queryClient}>
-          <ChatSidebar />
-        </QueryClientProvider>,
-      );
 
       const approvalButton = screen.getByRole("button", {
         name: "Generate title",
@@ -832,6 +836,7 @@ describe("ChatSidebar Component", () => {
       expect(approvalButton.disabled).toBe(true);
       expect(approvalButton.title).toBe("Wait for generation to finish");
     } finally {
+      cleanup();
       useAppStore.setState({
         serverStatus: "idle",
         isGenerating: false,
@@ -925,12 +930,14 @@ describe("ChatSidebar Component", () => {
       expect(reqInit.method).toBe("POST");
       expect(JSON.parse(String(reqInit.body))).toEqual({ chatId: "chat-1" });
 
-      resolveFetch(
-        new Response(JSON.stringify({ success: true, name: "Refined Title" }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
-      );
+      await act(async () => {
+        resolveFetch(
+          new Response(JSON.stringify({ success: true, name: "Refined Title" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      });
 
       await waitFor(() => {
         expect(useAppStore.getState().currentChatMetadata?.name).toBe("Refined Title");
@@ -939,6 +946,7 @@ describe("ChatSidebar Component", () => {
         expect(buttons[0]?.title).toBe("Generate title");
       });
     } finally {
+      cleanup();
       globalThis.fetch = originalFetch;
       useAppStore.setState({
         serverStatus: "idle",
@@ -991,7 +999,9 @@ describe("ChatSidebar Component", () => {
       );
 
       const button = screen.getByRole("button", { name: "Generate title" }) as HTMLButtonElement;
-      fireEvent.click(button);
+      await act(async () => {
+        fireEvent.click(button);
+      });
 
       await waitFor(() => {
         expect(
@@ -1006,6 +1016,7 @@ describe("ChatSidebar Component", () => {
         expect(button.disabled).toBe(false);
       });
     } finally {
+      cleanup();
       globalThis.fetch = originalFetch;
       useAppStore.setState({
         serverStatus: "idle",
@@ -1063,31 +1074,62 @@ describe("ChatSidebar Component", () => {
         </QueryClientProvider>,
       );
 
-      fireEvent.change(screen.getByPlaceholderText("Search chats & messages..."), {
-        target: { value: "quantum" },
+      await act(async () => {
+        fireEvent.change(screen.getByPlaceholderText("Search chats & messages..."), {
+          target: { value: "quantum" },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 250));
       });
 
       // After the 200ms debounce, the server FTS5 match must stay visible even though its title doesn't say "quantum".
-      await waitFor(
-        () => {
-          expect(screen.getByText("Untitled Session")).toBeTruthy();
-          expect(screen.queryByText("Cooking")).toBeNull();
-        },
-        { timeout: 1000 },
-      );
+      expect(screen.getByText("Untitled Session")).toBeTruthy();
+      expect(screen.queryByText("Cooking")).toBeNull();
 
       // Export Markdown button posts format: "markdown"
       const mdButtons = screen.getAllByRole("button", { name: "Export Markdown" });
-      fireEvent.click(mdButtons[0] as HTMLButtonElement);
+      await act(async () => {
+        fireEvent.click(mdButtons[0] as HTMLButtonElement);
+      });
       await waitFor(() => {
         expect(exportedRequests.some((r) => r.url === "/api/chats/chat-fts/export")).toBe(true);
       });
       expect(exportedRequests[0]?.body).toEqual({ format: "markdown" });
     } finally {
+      cleanup();
       globalThis.fetch = originalFetch;
       URL.createObjectURL = originalCreateObjectURL;
       URL.revokeObjectURL = originalRevokeObjectURL;
       useAppStore.setState({ currentChatId: null });
     }
+  });
+
+  it("virtualizes large chat lists (> 50 chats) without mounting every row", () => {
+    const manyChats = Array.from({ length: 120 }, (_, idx) => ({
+      id: `chat-${idx}`,
+      name: `Conversation ${idx}`,
+      createdAt: 1000 + idx,
+    }));
+    mock.module("../../src/client/queries", () => ({
+      useInfiniteChats: () => ({
+        data: { pages: [manyChats] },
+        isLoading: false,
+        fetchNextPage: mock(),
+        hasNextPage: false,
+        isFetchingNextPage: false,
+      }),
+      useCreateChat: () => ({ mutate: mock(), isPending: false }),
+      useDeleteChat: () => ({ mutate: mock(), isPending: false }),
+      useUpdateChat: () => ({ mutate: mock(), isPending: false }),
+    }));
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ChatSidebar />
+      </QueryClientProvider>,
+    );
+
+    const renderedLinks = screen.getAllByRole("link");
+    expect(renderedLinks.length).toBeGreaterThan(0);
+    expect(renderedLinks.length).toBeLessThan(manyChats.length);
   });
 });

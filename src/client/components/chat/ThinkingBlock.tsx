@@ -4,73 +4,43 @@
  */
 
 import { ChevronDown, ChevronRight, Loader2 } from "lucide-react";
-import { memo, useEffect, useRef, useState } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
-import rehypeKatex from "rehype-katex";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { thinkingHeaderLabel } from "../../../shared/generationMetrics";
 import { normalizeThinkingTrace, THINKING_TRACE_BODY_CLASS } from "../../../shared/thinkingDisplay";
+import { StreamingMarkdown, useThrottledValue } from "./markdownPipeline";
 
-const THINKING_REMARK_PLUGINS = [remarkGfm, remarkMath];
-const THINKING_REHYPE_PLUGINS = [rehypeKatex];
 const LIVE_THINKING_THROTTLE_MS = 200;
-
-const THINKING_MARKDOWN_COMPONENTS: Components = {
-  a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
-  img: ({ node: _node, src, alt, ...props }) => {
-    if (typeof src === "string" && src.startsWith("/api/attachments/")) {
-      return <img {...props} src={src} alt={alt ?? ""} referrerPolicy="no-referrer" />;
-    }
-    return (
-      <span
-        data-testid="blocked-external-image"
-        className="inline-block rounded border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-2 py-0.5 text-xs font-mono text-[var(--color-text-muted)]">
-        {alt ? `[External image blocked: ${alt}]` : "[External image blocked]"}
-      </span>
-    );
-  },
-};
+const MAX_THINKING_EXPANDED_OVERRIDES = 500;
 
 /**
- * Throttles rapid live thinking updates while streaming and flushes immediately once finished.
- *
- * @param value - Latest thinking trace text.
- * @param intervalMs - Minimum milliseconds between renders while live.
- * @param enabled - Whether throttling is active.
- * @returns Text to feed into the Markdown renderer.
+ * Bounded per-message map of manual expand/collapse toggles so user choices
+ * survive transcript virtualization unmounts and streaming-to-final transitions.
  */
-function useThrottledThinking(value: string, intervalMs: number, enabled: boolean): string {
-  const [shown, setShown] = useState(value);
-  const latest = useRef(value);
-  const lastFlush = useRef(0);
-  latest.current = value;
+const thinkingExpandedOverrides = new Map<string, boolean>();
 
-  useEffect(() => {
-    if (!enabled) {
-      setShown(value);
-      return;
-    }
-    const elapsed = Date.now() - lastFlush.current;
-    if (lastFlush.current === 0 || elapsed >= intervalMs) {
-      lastFlush.current = Date.now();
-      setShown(value);
-      return;
-    }
-    const handle = setTimeout(() => {
-      lastFlush.current = Date.now();
-      setShown(latest.current);
-    }, intervalMs - elapsed);
-    return () => clearTimeout(handle);
-  }, [value, intervalMs, enabled]);
-
-  return enabled ? shown : value;
+/**
+ * Records a user's manual expand/collapse choice for a thinking block.
+ *
+ * @param messageId - Owning message identifier.
+ * @param expanded - Desired expanded state.
+ * @returns No return value.
+ */
+function recordThinkingExpandedOverride(messageId: string, expanded: boolean): void {
+  thinkingExpandedOverrides.delete(messageId);
+  thinkingExpandedOverrides.set(messageId, expanded);
+  while (thinkingExpandedOverrides.size > MAX_THINKING_EXPANDED_OVERRIDES) {
+    const oldest = thinkingExpandedOverrides.keys().next().value;
+    if (oldest === undefined) break;
+    thinkingExpandedOverrides.delete(oldest);
+  }
 }
 
 /**
  * Properties for the ThinkingBlock component.
  */
 interface ThinkingBlockProps {
+  /** Optional message identifier used to preserve manual expand/collapse toggles across virtualized mounts. */
+  messageId?: string | undefined;
   /** The text content of the thinking block. */
   content: string;
   /** Whether the block is currently generating live. */
@@ -82,18 +52,20 @@ interface ThinkingBlockProps {
 /**
  * Renders a thinking trace without subscribing to the elapsed-time ticker.
  *
- * @param props - Markdown source for the trace.
+ * @param props - Markdown source and streaming state for the trace.
  * @returns The memoized markdown body.
  */
-const ThinkingTraceBody = memo(function ThinkingTraceBody({ content }: { content: string }) {
+const ThinkingTraceBody = memo(function ThinkingTraceBody({
+  content,
+  isLive,
+}: {
+  content: string;
+  isLive: boolean;
+}) {
+  const normalized = useMemo(() => normalizeThinkingTrace(content), [content]);
   return (
     <div data-testid="thinking-trace" className={THINKING_TRACE_BODY_CLASS}>
-      <ReactMarkdown
-        remarkPlugins={THINKING_REMARK_PLUGINS}
-        rehypePlugins={THINKING_REHYPE_PLUGINS}
-        components={THINKING_MARKDOWN_COMPONENTS}>
-        {normalizeThinkingTrace(content)}
-      </ReactMarkdown>
+      <StreamingMarkdown content={normalized} isStreaming={isLive} highlight={false} />
     </div>
   );
 });
@@ -138,25 +110,40 @@ function ThinkingElapsedLabel({
  * @returns The rendered React element.
  */
 export const ThinkingBlock = memo(function ThinkingBlock({
+  messageId,
   content,
   isLive,
   durationMs,
 }: ThinkingBlockProps) {
-  const [isExpanded, setIsExpanded] = useState(Boolean(isLive));
+  const [isExpanded, setIsExpanded] = useState(() => {
+    if (messageId && thinkingExpandedOverrides.has(messageId)) {
+      return thinkingExpandedOverrides.get(messageId) ?? Boolean(isLive);
+    }
+    return Boolean(isLive);
+  });
+  const prevIsLiveRef = useRef(Boolean(isLive));
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const autoScrollEnabledRef = useRef(true);
-  const throttledContent = useThrottledThinking(
-    content,
+  // Avoid throttling or publishing intermediate updates while the trace is collapsed.
+  const activeContent = isExpanded ? content : "";
+  const throttledContent = useThrottledValue(
+    activeContent,
     LIVE_THINKING_THROTTLE_MS,
-    Boolean(isLive),
+    Boolean(isLive) && isExpanded,
   );
 
   useEffect(() => {
-    setIsExpanded(Boolean(isLive));
-    if (isLive) {
+    const liveNow = Boolean(isLive);
+    if (prevIsLiveRef.current === liveNow) return;
+    prevIsLiveRef.current = liveNow;
+    const hasOverride = Boolean(messageId && thinkingExpandedOverrides.has(messageId));
+    if (!hasOverride) {
+      setIsExpanded(liveNow);
+    }
+    if (liveNow) {
       autoScrollEnabledRef.current = true;
     }
-  }, [isLive]);
+  }, [isLive, messageId]);
 
   useEffect(() => {
     if (!throttledContent || !isLive || !isExpanded || !autoScrollEnabledRef.current) return;
@@ -178,11 +165,26 @@ export const ThinkingBlock = memo(function ThinkingBlock({
       node.scrollHeight - Math.ceil(node.scrollTop) - node.clientHeight < 24;
   };
 
+  /**
+   * Toggles expansion and persists the user's explicit preference for this message.
+   *
+   * @returns No return value.
+   */
+  const handleToggleExpanded = () => {
+    setIsExpanded((prev) => {
+      const next = !prev;
+      if (messageId) {
+        recordThinkingExpandedOverride(messageId, next);
+      }
+      return next;
+    });
+  };
+
   return (
     <div className="mb-2 max-w-[85%] border border-[var(--color-border)] rounded-lg bg-[var(--color-surface)]/50 overflow-hidden text-sm animate-in fade-in slide-in-from-left-2 duration-500">
       <button
         type="button"
-        onClick={() => setIsExpanded((prev) => !prev)}
+        onClick={handleToggleExpanded}
         aria-expanded={isExpanded}
         aria-label={isExpanded ? "Collapse thinking trace" : "Expand thinking trace"}
         className="w-full flex items-center px-3 py-2 text-[var(--color-text-muted)] hover:bg-[var(--color-surface-elevated)] transition-colors hover:text-[var(--color-text-primary)]">
@@ -202,7 +204,7 @@ export const ThinkingBlock = memo(function ThinkingBlock({
           ref={scrollContainerRef}
           onScroll={handleTraceScroll}
           className="p-3 pt-1 border-t border-[var(--color-border)] text-[var(--color-text-secondary)] font-mono opacity-80 overflow-auto max-h-[400px]">
-          <ThinkingTraceBody content={throttledContent} />
+          <ThinkingTraceBody content={throttledContent} isLive={Boolean(isLive)} />
         </div>
       )}
     </div>

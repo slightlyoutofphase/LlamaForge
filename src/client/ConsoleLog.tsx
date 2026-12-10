@@ -4,7 +4,16 @@
  */
 
 import { X } from "lucide-react";
-import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useLogStore } from "./logStore";
 import { useAppStore } from "./store";
 import { useUiStore } from "./uiStore";
 
@@ -13,14 +22,16 @@ const LOG_OVERSCAN_ROWS = 12;
 
 /**
  * Isolated leaf component displaying prompt cache and last-request generation stats.
- * Kept separate from {@link ConsoleLogPanel} so high-frequency streaming token updates
- * to `generationStats` never re-render or re-filter the virtualized log viewport.
+ * Subscribes only to primitive `tokensCached` / `tokensEvaluated` fields so per-token
+ * streaming updates to `totalPredicted` and `tokensPerSecond` never re-render this strip.
  *
  * @returns Cache statistics strip, or `null` when no prompt cache stats exist.
  */
-function ConsoleCacheStats() {
+const ConsoleCacheStats = memo(function ConsoleCacheStats() {
   const promptCacheStats = useAppStore((state) => state.promptCacheStats);
-  const genStats = useAppStore((state) => state.generationStats);
+  const hasGenStats = useAppStore((state) => state.generationStats !== null);
+  const lastTokensCached = useAppStore((state) => state.generationStats?.tokensCached ?? 0);
+  const lastTokensEvaluated = useAppStore((state) => state.generationStats?.tokensEvaluated ?? 0);
 
   if (!promptCacheStats) return null;
 
@@ -34,15 +45,14 @@ function ConsoleCacheStats() {
         Prompt tokens reused from cache:{" "}
         <span className="text-[var(--color-success)]">{promptCacheStats.totalCached}</span>
       </div>
-      {genStats && (
+      {hasGenStats && (
         <div className="bg-[var(--color-surface-elevated)] px-1 rounded text-[var(--color-accent)]">
-          Last request cache reuse: {genStats.tokensCached}/{genStats.tokensEvaluated || "?"} prompt
-          tokens
+          Last request cache reuse: {lastTokensCached}/{lastTokensEvaluated || "?"} prompt tokens
         </div>
       )}
     </div>
   );
-}
+});
 
 /**
  * A slide-over panel displaying real-time server logs and generation stats.
@@ -65,33 +75,43 @@ export function ConsoleLog() {
  */
 function ConsoleLogPanel() {
   const toggleConsole = useUiStore((state) => state.toggleConsole);
-  const logs = useAppStore((state) => state.logs);
-  const logStartSeq = useAppStore((state) => state.logStartSeq);
+  const logs = useLogStore((state) => state.logs);
+  const logStartSeq = useLogStore((state) => state.logStartSeq);
+  const clearLogs = useLogStore((state) => state.clearLogs);
   const [filter, setFilter] = useState("ALL");
   const [search, setSearch] = useState("");
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const followTailRef = useRef(true);
-  const [isFollowingTail, setIsFollowingTail] = useState(true);
+  const programmaticScrollRef = useRef(false);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
 
-  const deferredLogs = useDeferredValue(logs);
+  // Defer logs and logStartSeq together so chunk trims never shift row keys out of sync.
+  const logSnapshot = useMemo(() => ({ logs, logStartSeq }), [logs, logStartSeq]);
+  const deferredSnapshot = useDeferredValue(logSnapshot);
   const deferredSearch = useDeferredValue(search);
 
-  const filteredLogs = useMemo(() => {
+  const isUnfiltered = filter === "ALL" && deferredSearch.length === 0;
+  const filteredEntries = useMemo(() => {
+    if (isUnfiltered) return null;
+    const { logs: sourceLogs, logStartSeq: startSeq } = deferredSnapshot;
     const needle = deferredSearch.toLowerCase();
     const levelNeedle = `[${filter.toLowerCase()}]`;
     const entries: { id: number; text: string }[] = [];
-    for (let index = 0; index < deferredLogs.length; index++) {
-      const log = deferredLogs[index];
+    for (let index = 0; index < sourceLogs.length; index++) {
+      const log = sourceLogs[index];
       const text = typeof log === "string" ? log : JSON.stringify(log);
       const lower = text.toLowerCase();
       if (filter !== "ALL" && !lower.includes(levelNeedle)) continue;
       if (needle && !lower.includes(needle)) continue;
-      entries.push({ id: logStartSeq + index, text });
+      entries.push({ id: startSeq + index, text });
     }
     return entries;
-  }, [deferredLogs, deferredSearch, filter, logStartSeq]);
+  }, [deferredSearch, deferredSnapshot, filter, isUnfiltered]);
+
+  const totalLogCount = isUnfiltered
+    ? deferredSnapshot.logs.length
+    : (filteredEntries?.length ?? 0);
 
   useEffect(() => {
     const viewport = viewportRef.current;
@@ -118,45 +138,57 @@ function ConsoleLogPanel() {
   }, []);
 
   const effectiveViewportHeight = viewportHeight || 320;
-  const maxScrollTop = Math.max(0, filteredLogs.length * LOG_ROW_HEIGHT - effectiveViewportHeight);
-  const clampedScrollTop =
-    filteredLogs.length === 0
-      ? 0
-      : isFollowingTail
-        ? viewportRef.current
-          ? Math.max(
-              0,
-              Math.min(
-                maxScrollTop,
-                viewportRef.current.scrollHeight -
-                  (viewportRef.current.clientHeight || effectiveViewportHeight),
-              ),
-            )
-          : 0
-        : Math.min(scrollTop, maxScrollTop);
+  const maxScrollTop = Math.max(0, totalLogCount * LOG_ROW_HEIGHT - effectiveViewportHeight);
+  const clampedScrollTop = totalLogCount === 0 ? 0 : Math.min(scrollTop, maxScrollTop);
 
-  // Syncs the DOM scroll position directly without triggering synchronous second renders.
+  // Syncs the DOM scroll position after layout without render-time DOM reads.
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
-    if (filteredLogs.length === 0) {
-      if (viewport.scrollTop !== 0) viewport.scrollTop = 0;
+    if (totalLogCount === 0) {
+      if (viewport.scrollTop !== 0) {
+        programmaticScrollRef.current = true;
+        viewport.scrollTop = 0;
+      }
       return;
     }
     if (followTailRef.current) {
+      programmaticScrollRef.current = true;
       viewport.scrollTop = viewport.scrollHeight;
+      if (viewport.scrollHeight > viewport.clientHeight) {
+        setScrollTop((prev) => (prev === maxScrollTop ? prev : maxScrollTop));
+      }
       return;
     }
     if (viewport.scrollTop > maxScrollTop) {
+      programmaticScrollRef.current = true;
       viewport.scrollTop = maxScrollTop;
+      setScrollTop((prev) => (prev === maxScrollTop ? prev : maxScrollTop));
     }
-  }, [filteredLogs, maxScrollTop]);
+  }, [maxScrollTop, totalLogCount]);
 
   const startIndex = Math.max(0, Math.floor(clampedScrollTop / LOG_ROW_HEIGHT) - LOG_OVERSCAN_ROWS);
   const visibleRowCount =
     Math.ceil(effectiveViewportHeight / LOG_ROW_HEIGHT) + LOG_OVERSCAN_ROWS * 2;
-  const endIndex = Math.min(filteredLogs.length, startIndex + visibleRowCount);
-  const visibleLogs = filteredLogs.slice(startIndex, endIndex);
+  const endIndex = Math.min(totalLogCount, startIndex + visibleRowCount);
+
+  const visibleLogs: { id: number; text: string }[] = [];
+  if (isUnfiltered) {
+    const { logs: sourceLogs, logStartSeq: startSeq } = deferredSnapshot;
+    for (let index = startIndex; index < endIndex; index++) {
+      const log = sourceLogs[index];
+      if (log === undefined) continue;
+      visibleLogs.push({
+        id: startSeq + index,
+        text: typeof log === "string" ? log : JSON.stringify(log),
+      });
+    }
+  } else if (filteredEntries) {
+    for (let index = startIndex; index < endIndex; index++) {
+      const entry = filteredEntries[index];
+      if (entry) visibleLogs.push(entry);
+    }
+  }
 
   return (
     <div className="h-80 shrink-0 bg-[var(--color-bg)] border-t border-[var(--color-border)] flex flex-col">
@@ -197,12 +229,7 @@ function ConsoleLogPanel() {
           <button
             type="button"
             className="text-xs text-[var(--color-text-muted)] hover:text-white transition-colors px-2 py-1"
-            onClick={() =>
-              useAppStore.setState((state) => ({
-                logs: [],
-                logStartSeq: state.logStartSeq + state.logs.length,
-              }))
-            }>
+            onClick={clearLogs}>
             Clear
           </button>
           <button
@@ -222,17 +249,23 @@ function ConsoleLogPanel() {
           const distanceFromBottom =
             viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
           const atBottom = distanceFromBottom <= 8;
+          if (programmaticScrollRef.current) {
+            programmaticScrollRef.current = false;
+            if (followTailRef.current && atBottom) {
+              return;
+            }
+          }
           followTailRef.current = atBottom;
-          setIsFollowingTail(atBottom);
-          setScrollTop(viewport.scrollTop);
+          const nextTop = viewport.scrollTop;
+          setScrollTop((prev) => (prev === nextTop ? prev : nextTop));
         }}
         className="flex-1 overflow-y-auto font-mono text-[11px] p-2 text-[var(--color-text-secondary)]">
-        {filteredLogs.length === 0 ? (
+        {totalLogCount === 0 ? (
           <div className="text-center text-[var(--color-text-muted)] italic mt-4">
             No logs match criteria
           </div>
         ) : (
-          <div className="relative" style={{ height: `${filteredLogs.length * LOG_ROW_HEIGHT}px` }}>
+          <div className="relative" style={{ height: `${totalLogCount * LOG_ROW_HEIGHT}px` }}>
             {visibleLogs.map((entry, offset) => {
               const rowIndex = startIndex + offset;
               return (

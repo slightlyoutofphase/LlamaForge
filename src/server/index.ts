@@ -105,7 +105,6 @@ export async function startServer(
       logError("Cleanup failed:", e);
     }
   };
-  void scheduleCleanup();
 
   let cleanupInterval: ReturnType<typeof setInterval> | null = null;
   if (options.scheduleRecurringCleanup ?? true) {
@@ -357,6 +356,10 @@ export async function startServer(
       );
     }
   }
+
+  // Defer startup orphan attachment cleanup until after model scanning and autoload complete
+  // so boot disk I/O does not contend with GGUF header parsing or model loading.
+  void scheduleCleanup();
 
   return server;
 }

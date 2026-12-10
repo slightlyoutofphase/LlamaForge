@@ -4,7 +4,7 @@
  */
 
 import { formatLogArgument } from "../shared/logFormat";
-import { useAppStore } from "./store";
+import { useLogStore } from "./logStore";
 
 let isSilent = false;
 try {
@@ -37,7 +37,7 @@ function formatArgs(args: unknown[]): string {
  */
 export function logInfo(message: string, ...args: unknown[]) {
   if (!isSilent) console.log(message, ...args);
-  useAppStore.getState().addLog("info", message + formatArgs(args));
+  useLogStore.getState().addLog("info", message + formatArgs(args));
 }
 
 /**
@@ -49,7 +49,7 @@ export function logInfo(message: string, ...args: unknown[]) {
  */
 export function logWarn(message: string, ...args: unknown[]) {
   if (!isSilent) console.warn(message, ...args);
-  useAppStore.getState().addLog("warn", message + formatArgs(args));
+  useLogStore.getState().addLog("warn", message + formatArgs(args));
 }
 
 /**
@@ -61,7 +61,7 @@ export function logWarn(message: string, ...args: unknown[]) {
  */
 export function logError(message: string, ...args: unknown[]) {
   if (!isSilent) console.error(message, ...args);
-  useAppStore.getState().addLog("error", message + formatArgs(args));
+  useLogStore.getState().addLog("error", message + formatArgs(args));
 }
 
 /**
@@ -73,5 +73,5 @@ export function logError(message: string, ...args: unknown[]) {
  */
 export function logDebug(message: string, ...args: unknown[]) {
   if (!isSilent) console.debug(message, ...args);
-  useAppStore.getState().addLog("debug", message + formatArgs(args));
+  useLogStore.getState().addLog("debug", message + formatArgs(args));
 }

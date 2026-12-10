@@ -142,6 +142,8 @@ export async function countChatInputTokens(args: {
   tools?: PromptTool[] | undefined;
   responseFormat?: PromptResponseFormat | undefined;
   chatTemplateKwargs?: PromptThinkingConfig["chat_template_kwargs"] | undefined;
+  /** Optional pre-serialized JSON payload matching `{ messages, tools, response_format, chat_template_kwargs }`. */
+  serializedBody?: string | undefined;
   timeoutMs?: number | undefined;
   abortSignal?: AbortSignal | undefined;
 }): Promise<ChatInputTokenCountResult> {
@@ -149,12 +151,14 @@ export async function countChatInputTokens(args: {
     throw new MediaBudgetError("Cannot count input tokens without a loaded model.");
   }
 
-  const body: Record<string, unknown> = {
-    messages: args.messages,
-    ...(args.tools && args.tools.length > 0 ? { tools: args.tools } : {}),
-    ...(args.responseFormat ? { response_format: args.responseFormat } : {}),
-    ...(args.chatTemplateKwargs ? { chat_template_kwargs: args.chatTemplateKwargs } : {}),
-  };
+  const serializedBody =
+    args.serializedBody ??
+    JSON.stringify({
+      messages: args.messages,
+      ...(args.tools && args.tools.length > 0 ? { tools: args.tools } : {}),
+      ...(args.responseFormat ? { response_format: args.responseFormat } : {}),
+      ...(args.chatTemplateKwargs ? { chat_template_kwargs: args.chatTemplateKwargs } : {}),
+    });
 
   let res: Response;
   try {
@@ -165,7 +169,7 @@ export async function countChatInputTokens(args: {
         args.timeoutMs ?? DEFAULT_INPUT_TOKENS_TIMEOUT_MS,
         args.abortSignal,
       ),
-      body: JSON.stringify(body),
+      body: serializedBody,
     });
   } catch (err: unknown) {
     if (err instanceof Error && err.name === "AbortError") {
@@ -419,7 +423,7 @@ function readCachedVirBudget(attachmentId: string, cacheKey: string): number | n
 function writeVirBudget(attachmentId: string, budget: number, cacheKey: string): void {
   try {
     getDb()
-      .prepare("UPDATE attachments SET vir_budget = ?, vir_key = ? WHERE id = ?")
+      .query("UPDATE attachments SET vir_budget = ?, vir_key = ? WHERE id = ?")
       .run(budget, cacheKey, attachmentId);
   } catch (err: unknown) {
     logDebug("Could not persist attachment virBudget", {
@@ -454,13 +458,18 @@ export async function assignOutgoingVirBudgets(
         attachment.virBudget = 0;
         continue;
       }
+      if (attachment.virKey === cacheKey && Number.isInteger(attachment.virBudget)) {
+        continue;
+      }
       const cached = readCachedVirBudget(attachment.id, cacheKey);
       if (cached !== null) {
         attachment.virBudget = cached;
+        attachment.virKey = cacheKey;
         continue;
       }
       const budget = await measureAttachmentBudget(attachment, factors, abortSignal);
       attachment.virBudget = budget;
+      attachment.virKey = cacheKey;
       writeVirBudget(attachment.id, budget, cacheKey);
     }
   }

@@ -91,6 +91,57 @@ mock.module("@huggingface/gguf", () => {
           },
         };
       }
+      if (filePath === "gemma4-swa-tensors.gguf") {
+        return {
+          metadata: {
+            "general.architecture": "gemma4",
+            "general.name": "Gemma 4 SWA Test",
+            "gemma4.context_length": 131072,
+            "gemma4.block_count": 6,
+            "gemma4.embedding_length": 2048,
+            "gemma4.attention.head_count": 8,
+            "gemma4.attention.head_count_kv": 4,
+            "gemma4.attention.key_length": 512,
+            "gemma4.attention.value_length": 512,
+            "gemma4.attention.key_length_swa": 256,
+            "gemma4.attention.value_length_swa": 256,
+            "gemma4.attention.sliding_window": 1024,
+            "gemma4.attention.sliding_window_pattern": [true, true, false, true, true, false],
+            "gemma4.attention.shared_kv_layers": 2,
+          },
+          tensorInfos: [
+            { name: "token_embd.weight", n_dims: 2, shape: [2048n, 256000n], dtype: 1, offset: 0n },
+            {
+              name: "per_layer_token_embd.weight",
+              n_dims: 2,
+              shape: [256n, 256000n],
+              dtype: 8,
+              offset: 100n,
+            },
+            {
+              name: "blk.0.attn_q.weight",
+              n_dims: 2,
+              shape: [2048n, 2048n],
+              dtype: 8,
+              offset: 200n,
+            },
+            {
+              name: "blk.0.ffn_gate.weight",
+              n_dims: 2,
+              shape: [2048n, 8192n],
+              dtype: 12,
+              offset: 300n,
+            },
+            {
+              name: "blk.1.ffn_gate_exps.weight",
+              n_dims: 3,
+              shape: [2048n, 2048n, 8n],
+              dtype: 12,
+              offset: 400n,
+            },
+          ],
+        };
+      }
       if (filePath === "gemma4-sompoa-lora.gguf") {
         return {
           metadata: {
@@ -136,7 +187,12 @@ mock.module("@huggingface/gguf", () => {
   };
 });
 
-import { describeGgufQuantization, parseGgufMetadata } from "../../src/server/ggufReader";
+import {
+  computeGgufTensorBytes,
+  describeGgufQuantization,
+  mergeGgufTensorBreakdowns,
+  parseGgufMetadata,
+} from "../../src/server/ggufReader";
 
 describe("ggufReader", () => {
   it("successfully parses mock metadata", async () => {
@@ -231,5 +287,77 @@ describe("ggufReader", () => {
     await expect(parseGgufMetadata("http://127.0.0.1:8080/model.gguf")).rejects.toThrow(
       /Remote GGUF URIs are not permitted/,
     );
+  });
+
+  it("extracts exact SWA/shared-KV geometry and categorized tensor byte breakdowns", async () => {
+    const meta = await parseGgufMetadata("gemma4-swa-tensors.gguf");
+    // 6 blocks total minus 2 shared KV layers at the end -> first 4 blocks allocate KV:
+    // pattern[0..3] = [true, true, false, true] -> 1 full-attention layer, 3 SWA layers.
+    expect(meta.slidingWindowSize).toBe(1024);
+    expect(meta.sharedKvLayers).toBe(2);
+    expect(meta.fullAttentionLayerCount).toBe(1);
+    expect(meta.swaLayerCount).toBe(3);
+    expect(meta.attentionKeyLengthSwa).toBe(256);
+    expect(meta.attentionValueLengthSwa).toBe(256);
+    expect(meta.kvFullKeyDimsPerToken).toBe(1 * 4 * 512);
+    expect(meta.kvSwaKeyDimsPerToken).toBe(3 * 4 * 256);
+
+    expect(meta.tensorBreakdown).toBeDefined();
+    expect(meta.tensorBreakdown?.perLayerEmbeddingBytes).toBeGreaterThan(0);
+    expect(meta.tensorBreakdown?.nonLayerBytes).toBeGreaterThan(
+      meta.tensorBreakdown?.perLayerEmbeddingBytes ?? 0,
+    );
+    expect(meta.tensorBreakdown?.attentionBytes).toBeGreaterThan(0);
+    expect(meta.tensorBreakdown?.denseFfnBytes).toBeGreaterThan(0);
+    expect(meta.tensorBreakdown?.moeExpertBytes).toBeGreaterThan(0);
+    expect(meta.tensorBreakdown?.perLayer).toHaveLength(6);
+    expect(meta.tensorBreakdown?.perLayer?.[0]?.attentionBytes).toBeGreaterThan(0);
+    expect(meta.tensorBreakdown?.perLayer?.[0]?.denseFfnBytes).toBeGreaterThan(0);
+    expect(meta.tensorBreakdown?.perLayer?.[1]?.moeExpertBytes).toBeGreaterThan(0);
+  });
+
+  it("computes exact GGML tensor byte sizes and merges split-shard breakdowns", () => {
+    // Q8_0: 34 bytes per 32 elements -> 1024 elements = 32 * 34 = 1088 bytes
+    expect(computeGgufTensorBytes({ shape: [1024n], dtype: 8 })).toBe(1088);
+    // Q4_K: 144 bytes per 256 elements -> 256 * 16 = 4096 elements = 16 * 144 = 2304 bytes
+    expect(computeGgufTensorBytes({ shape: [256n, 16n], dtype: 12 })).toBe(2304);
+    // Unknown future dtype falls back to offset delta
+    expect(computeGgufTensorBytes({ shape: [1024n], dtype: 999 as never }, 4096)).toBe(4096);
+
+    const merged = mergeGgufTensorBreakdowns([
+      {
+        totalBytes: 1000,
+        nonLayerBytes: 400,
+        perLayerEmbeddingBytes: 100,
+        attentionBytes: 200,
+        denseFfnBytes: 300,
+        moeExpertBytes: 100,
+        perLayer: [
+          { attentionBytes: 200, denseFfnBytes: 300, moeExpertBytes: 0 },
+          { attentionBytes: 0, denseFfnBytes: 0, moeExpertBytes: 100 },
+        ],
+      },
+      {
+        totalBytes: 900,
+        nonLayerBytes: 100,
+        perLayerEmbeddingBytes: 0,
+        attentionBytes: 250,
+        denseFfnBytes: 250,
+        moeExpertBytes: 300,
+        perLayer: [
+          { attentionBytes: 0, denseFfnBytes: 0, moeExpertBytes: 0 },
+          { attentionBytes: 250, denseFfnBytes: 250, moeExpertBytes: 300 },
+        ],
+      },
+    ]);
+    expect(merged?.totalBytes).toBe(1900);
+    expect(merged?.nonLayerBytes).toBe(500);
+    expect(merged?.perLayerEmbeddingBytes).toBe(100);
+    expect(merged?.moeExpertBytes).toBe(400);
+    expect(merged?.perLayer?.[1]).toEqual({
+      attentionBytes: 250,
+      denseFfnBytes: 250,
+      moeExpertBytes: 400,
+    });
   });
 });

@@ -60,7 +60,7 @@ export function SystemPresetEditor() {
     setLocalState,
     saveMessage,
     saveError,
-    isDirty,
+    isDirtyNow,
     requestPresetChange,
     validateAndAllocateName,
     recordPendingSave,
@@ -169,7 +169,7 @@ export function SystemPresetEditor() {
    * @returns No return value.
    */
   const handleNew = () => {
-    if (isMutating || !confirmDiscardUnsaved(isDirty)) return;
+    if (isMutating || !confirmDiscardUnsaved(isDirtyNow())) return;
     const newPreset: SystemPromptPreset = {
       id: crypto.randomUUID(),
       name: allocateUniqueName(

@@ -6,12 +6,22 @@
 
 import path from "node:path";
 import { resolveSpecDraftModelPath } from "../../shared/defaults";
+import { resolveEnabledLoraAdapters } from "../../shared/llamaArgs";
 import { LOAD_PRESET_BOUNDS } from "../../shared/presetBounds";
-import type { LoadModelRequest, ModelLoadConfig, ThinkingTagConfig } from "../../shared/types";
+import { modelPathsMatch } from "../../shared/templateCapabilities";
+import type {
+  HardwareInfo,
+  LoadModelRequest,
+  ModelLoadConfig,
+  OptimizationGoal,
+  ThinkingTagConfig,
+} from "../../shared/types";
 import { AutonameError, triggerAutoname } from "../autoname";
+import { enrichMetadataForOptimization, parseGgufMetadata } from "../ggufReader";
 import type { getHardwareInfo } from "../hardwareProbe";
 import {
   getActiveLoraAdapters,
+  getActiveServerPid,
   getServerStatus,
   LoadCancelledError,
   loadModel,
@@ -20,8 +30,7 @@ import {
 } from "../llamaServer";
 import { logError, logWarn } from "../logger";
 import type { ModelRefreshCoordinator } from "../modelRefreshCoordinator";
-import { scanLoraAdapters } from "../modelScanner";
-import { optimizeLoadConfig } from "../optimizer";
+import { analyzeAndOptimizeLoadConfig } from "../optimizer";
 import { getMetadataForPath } from "../persistence/chatRepo";
 import { assertWritableLoadPresetConfig, PresetValidationError } from "../persistence/presetRepo";
 import { InvalidSettingsError, loadSettings, saveSettings } from "../persistence/settingsRepo";
@@ -35,6 +44,74 @@ import {
   readJsonObject,
   routeErrorResponse,
 } from "./httpHelpers";
+
+/**
+ * Reads a file's byte length using native `Bun.file`, returning `0` when absent or unreadable.
+ *
+ * @param filePath - Optional absolute local file path.
+ * @returns Non-negative byte size, or `0` when the file does not exist.
+ */
+async function safeFileSizeBytes(filePath: string | undefined): Promise<number> {
+  if (!filePath || filePath.trim().length === 0) return 0;
+  try {
+    const file = Bun.file(filePath);
+    if (!(await file.exists())) return 0;
+    const size = file.size;
+    return Number.isFinite(size) && size > 0 ? size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Adds back VRAM and RAM currently held by LlamaForge's own running `llama-server`
+ * process to the hardware probe snapshot, since loading a new preset unloads the
+ * active server first.
+ *
+ * @param hardware - Raw hardware probe snapshot.
+ * @param reclaimVramBytes - VRAM currently attributed to the active `llama-server` process.
+ * @param reclaimRamBytes - Host RAM currently attributed to the active `llama-server` process.
+ * @returns Adjusted {@link HardwareInfo} clamped within physical hardware limits.
+ */
+function reclaimActiveServerMemory(
+  hardware: HardwareInfo,
+  reclaimVramBytes: number,
+  reclaimRamBytes: number,
+): HardwareInfo {
+  if (reclaimVramBytes <= 0 && reclaimRamBytes <= 0) return hardware;
+
+  const adjustedRam =
+    hardware.availableRamBytes !== undefined && reclaimRamBytes > 0
+      ? Math.min(hardware.totalRamBytes, hardware.availableRamBytes + reclaimRamBytes)
+      : hardware.availableRamBytes;
+
+  let adjustedGpus = hardware.gpus;
+  if (reclaimVramBytes > 0) {
+    const occupiedPerGpu = hardware.gpus.map((gpu) =>
+      typeof gpu.freeVramBytes === "number" && gpu.freeVramBytes >= 0
+        ? Math.max(0, gpu.vramBytes - gpu.freeVramBytes)
+        : 0,
+    );
+    const totalOccupied = occupiedPerGpu.reduce((acc, v) => acc + v, 0);
+    if (totalOccupied > 0) {
+      adjustedGpus = hardware.gpus.map((gpu, idx) => {
+        const occupied = occupiedPerGpu[idx] ?? 0;
+        if (occupied <= 0 || typeof gpu.freeVramBytes !== "number") return gpu;
+        const share = Math.round((occupied / totalOccupied) * reclaimVramBytes);
+        return {
+          ...gpu,
+          freeVramBytes: Math.min(gpu.vramBytes, gpu.freeVramBytes + share),
+        };
+      });
+    }
+  }
+
+  return {
+    ...hardware,
+    ...(adjustedRam !== undefined ? { availableRamBytes: adjustedRam } : {}),
+    gpus: adjustedGpus,
+  };
+}
 
 /**
  * Runtime dependencies injected into {@link handleServerRoutes}.
@@ -81,7 +158,7 @@ export async function handleServerRoutes(
 
   if (req.method === "GET" && url.pathname === "/api/loras") {
     const currentSettings = await loadSettings();
-    const adapters = await scanLoraAdapters(currentSettings.modelsPath);
+    const adapters = await deps.modelCoordinator.getLorasSnapshot(currentSettings.modelsPath);
     return jsonResponse(adapters);
   }
 
@@ -276,12 +353,131 @@ export async function handleServerRoutes(
       return badRequest("hardware/optimize requires a valid modelPath string.");
     }
 
+    const rawGoal = body["goal"];
+    let goal: OptimizationGoal = "balanced";
+    if (rawGoal !== undefined && rawGoal !== null) {
+      if (rawGoal !== "balanced" && rawGoal !== "max_context" && rawGoal !== "max_speed") {
+        return badRequest('goal must be "balanced", "max_context", or "max_speed".');
+      }
+      goal = rawGoal;
+    }
+
+    const rawTargetCtx = body["targetContextSize"];
+    let targetContextSize: number | "auto" | undefined;
+    if (rawTargetCtx !== undefined && rawTargetCtx !== null && rawTargetCtx !== "auto") {
+      if (
+        typeof rawTargetCtx !== "number" ||
+        !Number.isInteger(rawTargetCtx) ||
+        rawTargetCtx < LOAD_PRESET_BOUNDS.contextSize.min ||
+        rawTargetCtx > LOAD_PRESET_BOUNDS.contextSize.max
+      ) {
+        return badRequest(
+          `targetContextSize must be "auto" or an integer between ${LOAD_PRESET_BOUNDS.contextSize.min} and ${LOAD_PRESET_BOUNDS.contextSize.max}.`,
+        );
+      }
+      targetContextSize = rawTargetCtx;
+    }
+
+    const rawLoadMmproj = body["loadMmproj"];
+    let explicitLoadMmproj: boolean | undefined;
+    if (rawLoadMmproj !== undefined && rawLoadMmproj !== null) {
+      if (typeof rawLoadMmproj !== "boolean") {
+        return badRequest("loadMmproj must be a boolean when provided.");
+      }
+      explicitLoadMmproj = rawLoadMmproj;
+    }
+
+    const rawCurrentConfig = body["currentConfig"];
+    const currentConfig =
+      rawCurrentConfig && typeof rawCurrentConfig === "object" && !Array.isArray(rawCurrentConfig)
+        ? (rawCurrentConfig as Partial<ModelLoadConfig>)
+        : undefined;
+
     try {
-      const hw = await deps.getHardwareProbe()();
-      const metadata = await getMetadataForPath(modelPath);
+      const probe = deps.getHardwareProbe();
+      const explicitMmProjPath =
+        typeof currentConfig?.mmProjPath === "string" && currentConfig.mmProjPath.trim().length > 0
+          ? currentConfig.mmProjPath.trim()
+          : undefined;
+      const enabledLoras = currentConfig
+        ? resolveEnabledLoraAdapters(currentConfig as ModelLoadConfig)
+        : [];
+      const draftPath =
+        currentConfig?.specType &&
+        currentConfig.specType !== "off" &&
+        typeof currentConfig.specDraftModelPath === "string"
+          ? currentConfig.specDraftModelPath
+          : undefined;
+
+      // Run live hardware probe, active-process memory measurement, GGUF metadata enrichment,
+      // and known companion file sizing concurrently.
+      const [rawHw, appUsage, metadata, explicitMmprojBytes, draftBytes, ...loraSizes] =
+        await Promise.all([
+          probe({ forceRefresh: true }),
+          getActiveServerPid() !== null
+            ? getAppProcessUsage().catch(() => null)
+            : Promise.resolve(null),
+          (async () => {
+            const cached = await getMetadataForPath(modelPath);
+            if (cached) {
+              return enrichMetadataForOptimization(modelPath, cached);
+            }
+            try {
+              if (await Bun.file(modelPath).exists()) {
+                return await parseGgufMetadata(modelPath);
+              }
+            } catch {
+              return null;
+            }
+            return null;
+          })(),
+          safeFileSizeBytes(explicitMmProjPath),
+          safeFileSizeBytes(draftPath),
+          ...enabledLoras.map((adapter) => safeFileSizeBytes(adapter.path)),
+        ]);
+
       if (!metadata) return jsonResponse({ error: "Model metadata not found" }, 404);
 
-      const optimized = optimizeLoadConfig(hw, metadata);
+      let hw = rawHw;
+      if (appUsage && appUsage.llamaServerPid !== null) {
+        const reclaimRam = Math.max(0, appUsage.ramBytes - process.memoryUsage().rss);
+        hw = reclaimActiveServerMemory(rawHw, Math.max(0, appUsage.vramBytes), reclaimRam);
+      }
+
+      let mmprojBytes = explicitMmprojBytes;
+      if (!explicitMmProjPath && (metadata.hasVisionEncoder || metadata.hasAudioEncoder)) {
+        try {
+          const settings = await loadSettings();
+          if (settings.modelsPath) {
+            const models = await deps.modelCoordinator.getModelsSnapshot(settings.modelsPath);
+            const matched = models.find((entry) => modelPathsMatch(entry.primaryPath, modelPath));
+            if (matched?.mmProjPath) {
+              mmprojBytes = await safeFileSizeBytes(matched.mmProjPath);
+            }
+          }
+        } catch {
+          // Non-fatal: proceed without scanned mmproj path.
+        }
+      }
+
+      const effectiveLoadMmproj =
+        explicitLoadMmproj !== undefined
+          ? explicitLoadMmproj
+          : typeof currentConfig?.loadMmproj === "boolean"
+            ? currentConfig.loadMmproj
+            : undefined;
+
+      const loraBytes = loraSizes.reduce((acc, size) => acc + size, 0);
+
+      const optimized = analyzeAndOptimizeLoadConfig(hw, metadata, {
+        goal,
+        ...(targetContextSize !== undefined ? { targetContextSize } : {}),
+        ...(mmprojBytes > 0 ? { mmprojBytes } : {}),
+        ...(effectiveLoadMmproj !== undefined ? { loadMmproj: effectiveLoadMmproj } : {}),
+        ...(loraBytes > 0 ? { loraBytes } : {}),
+        ...(draftBytes > 0 ? { draftBytes } : {}),
+        ...(currentConfig?.swaFull === true ? { swaFull: true } : {}),
+      });
       return jsonResponse(optimized);
     } catch (err: unknown) {
       return routeErrorResponse(err, "Failed to optimize hardware.");

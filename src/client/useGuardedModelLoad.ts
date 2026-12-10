@@ -4,7 +4,7 @@
  */
 
 import { useNavigate } from "@tanstack/react-router";
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import type { ChatMessage, LoadModelRequest, LoadPreset, ModelEntry } from "../shared/types";
 import { planModelLoad } from "./loadRequest";
 import { logError } from "./logger";
@@ -47,6 +47,8 @@ export function useGuardedModelLoad(options: UseGuardedModelLoadOptions = {}) {
   const [guardModal, setGuardModal] = useState<GuardModalState | null>(null);
   const [isCreatingChat, setIsCreatingChat] = useState(false);
   const createChatLockRef = useRef(false);
+  const isCreatingChatRef = useRef(false);
+  isCreatingChatRef.current = isCreatingChat;
 
   /**
    * Evaluates multimodal compatibility for a model/preset pair and either opens the guard modal
@@ -108,10 +110,10 @@ export function useGuardedModelLoad(options: UseGuardedModelLoadOptions = {}) {
    *
    * @returns No return value.
    */
-  const dismissGuardModal = () => {
-    if (isCreatingChat) return;
+  const dismissGuardModal = useCallback(() => {
+    if (isCreatingChatRef.current || createChatLockRef.current) return;
     setGuardModal(null);
-  };
+  }, []);
 
   return {
     guardModal,

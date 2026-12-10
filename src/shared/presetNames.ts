@@ -6,7 +6,7 @@
  * Two presets in the same list cannot share a name.
  */
 
-import { modelPathsMatch } from "./templateCapabilities";
+import { modelPathsMatch, normalizeModelPathKey } from "./templateCapabilities";
 
 /**
  * A scanned model file, as much of it as naming needs.
@@ -135,6 +135,49 @@ export function validatePresetName(name: string): string | null {
 }
 
 /**
+ * Picks a name not already present in the normalized lowercase `usedKeys` set.
+ *
+ * @param desired - Name the caller would like to store.
+ * @param usedKeys - Set of already-taken lowercase trimmed name keys.
+ * @returns A name that does not collide with `usedKeys`.
+ */
+function allocateUniqueNameFromKeys(desired: string, usedKeys: ReadonlySet<string>): string {
+  const base = trimmedName(desired) || "Preset";
+  if (!usedKeys.has(nameKey(base))) return base;
+
+  const copy = base.match(COPY_SUFFIX);
+  const copyStem = copy?.[1]?.trim();
+  if (copyStem) {
+    const start = copy?.[2] ? Number(copy[2]) + 1 : 2;
+    for (let generation = start; generation < start + 10000; generation++) {
+      const candidate = `${copyStem} (Copy ${generation})`;
+      if (!usedKeys.has(nameKey(candidate))) return candidate;
+    }
+  }
+
+  for (let generation = 2; generation < 10000; generation++) {
+    const candidate = `${base} (${generation})`;
+    if (!usedKeys.has(nameKey(candidate))) return candidate;
+  }
+  return `${base} (${usedKeys.size + 2})`;
+}
+
+/**
+ * Picks a name not already present in `usedKeys` and records the allocated key
+ * in `usedKeys` in O(1) amortized time.
+ *
+ * @param desired - Name the caller would like to store.
+ * @param usedKeys - Mutable set of already-taken lowercase trimmed name keys.
+ * @returns A name that does not collide with `usedKeys`.
+ */
+export function allocateUniqueNameIntoSet(desired: string, usedKeys: Set<string>): string {
+  const unique = allocateUniqueNameFromKeys(desired, usedKeys);
+  const key = nameKey(unique);
+  if (key.length > 0) usedKeys.add(key);
+  return unique;
+}
+
+/**
  * Picks a name that is not already in `taken`.
  *
  * Comparison ignores case and surrounding whitespace. A taken `Name` becomes
@@ -144,26 +187,13 @@ export function validatePresetName(name: string): string | null {
  * @param taken - Names already used in the same preset list.
  * @returns A name that does not collide with `taken`.
  */
-export function allocateUniqueName(desired: string, taken: readonly string[]): string {
-  const used = new Set(taken.map(nameKey).filter((key) => key.length > 0));
-  const base = trimmedName(desired) || "Preset";
-  if (!used.has(nameKey(base))) return base;
-
-  const copy = base.match(COPY_SUFFIX);
-  const copyStem = copy?.[1]?.trim();
-  if (copyStem) {
-    const start = copy?.[2] ? Number(copy[2]) + 1 : 2;
-    for (let generation = start; generation < start + 10000; generation++) {
-      const candidate = `${copyStem} (Copy ${generation})`;
-      if (!used.has(nameKey(candidate))) return candidate;
-    }
+export function allocateUniqueName(desired: string, taken: Iterable<string>): string {
+  const used = new Set<string>();
+  for (const name of taken) {
+    const key = nameKey(name);
+    if (key.length > 0) used.add(key);
   }
-
-  for (let generation = 2; generation < 10000; generation++) {
-    const candidate = `${base} (${generation})`;
-    if (!used.has(nameKey(candidate))) return candidate;
-  }
-  return `${base} (${used.size + 2})`;
+  return allocateUniqueNameFromKeys(desired, used);
 }
 
 /**
@@ -173,7 +203,7 @@ export function allocateUniqueName(desired: string, taken: readonly string[]): s
  * @param taken - Names already used in that preset list, including `name`.
  * @returns `Name (Copy)`, or `Name (Copy 2)` when that is already taken.
  */
-export function duplicatePresetName(name: string, taken: readonly string[]): string {
+export function duplicatePresetName(name: string, taken: Iterable<string>): string {
   const stripped =
     trimmedName(name)
       .replace(/ \(Copy(?: \d+)?\)$/i, "")
@@ -209,12 +239,90 @@ export function presetMenuLabels<T extends { id: string; name: string; isDefault
   presets: readonly T[],
 ): Map<string, string> {
   const labels = new Map<string, string>();
-  const used: string[] = [];
+  const usedKeys = new Set<string>();
   for (const preset of presets) {
-    const label = allocateUniqueName(presetListLabel(preset.name, preset.isDefault), used);
-    used.push(label);
+    const label = allocateUniqueNameIntoSet(
+      presetListLabel(preset.name, preset.isDefault),
+      usedKeys,
+    );
     labels.set(preset.id, label);
   }
+  return labels;
+}
+
+/**
+ * Batch-computes display labels for every model in `models` in O(N) time,
+ * matching {@link modelOptionLabel} for each entry without quadratic rescans.
+ *
+ * @param models - Visible models (drafts already omitted).
+ * @returns Map from each model's `primaryPath` to its disambiguated display label.
+ */
+export function modelOptionLabels(
+  models: readonly { modelName: string; primaryPath: string }[],
+): Map<string, string> {
+  const labels = new Map<string, string>();
+  if (models.length === 0) return labels;
+
+  const byNameKey = new Map<
+    string,
+    Array<{ modelName: string; primaryPath: string; ownName: string }>
+  >();
+  for (const entry of models) {
+    const ownName = entry.modelName.trim() || fileStem(entry.primaryPath);
+    const key = nameKey(ownName);
+    let group = byNameKey.get(key);
+    if (!group) {
+      group = [];
+      byNameKey.set(key, group);
+    }
+    group.push({ modelName: entry.modelName, primaryPath: entry.primaryPath, ownName });
+  }
+
+  for (const group of byNameKey.values()) {
+    if (group.length === 1) {
+      const only = group[0];
+      if (only) labels.set(only.primaryPath, only.ownName);
+      continue;
+    }
+
+    const byStemKey = new Map<string, Array<{ primaryPath: string; stem: string }>>();
+    for (const entry of group) {
+      const stem = fileStem(entry.primaryPath);
+      const stemKey = nameKey(stem);
+      let subgroup = byStemKey.get(stemKey);
+      if (!subgroup) {
+        subgroup = [];
+        byStemKey.set(stemKey, subgroup);
+      }
+      subgroup.push({ primaryPath: entry.primaryPath, stem });
+    }
+
+    for (const subgroup of byStemKey.values()) {
+      if (subgroup.length === 1) {
+        const only = subgroup[0];
+        if (only) labels.set(only.primaryPath, only.stem);
+        continue;
+      }
+
+      const ordered = [...subgroup].sort((left, right) =>
+        left.primaryPath.replace(/\\/g, "/").localeCompare(right.primaryPath.replace(/\\/g, "/")),
+      );
+      for (let i = 0; i < ordered.length; i++) {
+        const item = ordered[i];
+        if (!item) continue;
+        // Preserve modelOptionLabel semantics if duplicate paths somehow appear.
+        const firstMatchIndex = ordered.findIndex((candidate) =>
+          modelPathsMatch(candidate.primaryPath, item.primaryPath),
+        );
+        const effectiveIndex = firstMatchIndex >= 0 ? firstMatchIndex : i;
+        labels.set(
+          item.primaryPath,
+          effectiveIndex <= 0 ? item.stem : `${item.stem} (${effectiveIndex + 1})`,
+        );
+      }
+    }
+  }
+
   return labels;
 }
 
@@ -275,31 +383,6 @@ export function autoPresetName(
 }
 
 /**
- * Replacement for one old generated name.
- *
- * @param legacy - Parsed `Default (from GGUF) for ...` name.
- * @param modelPath - GGUF the preset is bound to, if any.
- * @param models - Visible models from the current scan.
- * @returns The name to store before uniqueness is applied.
- */
-function legacyDesiredName(
-  legacy: LegacyAutoPresetName,
-  modelPath: string | null | undefined,
-  models: readonly PresetNameModel[],
-): string {
-  const bound = modelPath?.trim()
-    ? models.find((model) => modelPathsMatch(model.primaryPath, modelPath))
-    : undefined;
-  const base = bound
-    ? autoPresetName(bound, models)
-    : modelPath?.trim()
-      ? fileStem(modelPath)
-      : legacy.modelPart || "Preset";
-  if (legacy.copy === null) return base;
-  return legacy.copy > 1 ? `${base} (Copy ${legacy.copy})` : `${base} (Copy)`;
-}
-
-/**
  * Assigns a unique stored name to every preset.
  *
  * Hand-written names are kept. Old `Default (from GGUF) for ...` names are
@@ -316,23 +399,55 @@ export function assignUniquePresetNames(
   models: readonly PresetNameModel[],
 ): Map<string, string> {
   const catalog = models.filter((model) => !model.metadata?.isDraftModel);
-  const ordered = [...presets].sort((left, right) => {
-    const legacyLeft = parseLegacyAutoPresetName(left.name) ? 1 : 0;
-    const legacyRight = parseLegacyAutoPresetName(right.name) ? 1 : 0;
+  const catalogLabels = modelOptionLabels(catalog);
+  const catalogByPath = new Map<string, PresetNameModel>();
+  for (const model of catalog) {
+    const key = normalizeModelPathKey(model.primaryPath);
+    if (key && !catalogByPath.has(key)) {
+      catalogByPath.set(key, model);
+    }
+  }
+
+  const parsedEntries = presets.map((preset) => {
+    const legacy = parseLegacyAutoPresetName(preset.name);
+    return { preset, legacy };
+  });
+  parsedEntries.sort((left, right) => {
+    const legacyLeft = left.legacy ? 1 : 0;
+    const legacyRight = right.legacy ? 1 : 0;
     if (legacyLeft !== legacyRight) return legacyLeft - legacyRight;
-    const readonlyLeft = left.isReadonly ? 0 : 1;
-    const readonlyRight = right.isReadonly ? 0 : 1;
+    const readonlyLeft = left.preset.isReadonly ? 0 : 1;
+    const readonlyRight = right.preset.isReadonly ? 0 : 1;
     if (readonlyLeft !== readonlyRight) return readonlyLeft - readonlyRight;
-    return left.createdAt - right.createdAt || left.id.localeCompare(right.id);
+    return (
+      left.preset.createdAt - right.preset.createdAt ||
+      left.preset.id.localeCompare(right.preset.id)
+    );
   });
 
   const assigned = new Map<string, string>();
-  const used: string[] = [];
-  for (const preset of ordered) {
-    const legacy = preset.isReadonly ? null : parseLegacyAutoPresetName(preset.name);
-    const desired = legacy ? legacyDesiredName(legacy, preset.modelPath, catalog) : preset.name;
-    const unique = allocateUniqueName(desired, used);
-    used.push(unique);
+  const usedKeys = new Set<string>();
+  for (const { preset, legacy } of parsedEntries) {
+    const activeLegacy = preset.isReadonly ? null : legacy;
+    let desired: string;
+    if (activeLegacy) {
+      const boundKey = normalizeModelPathKey(preset.modelPath);
+      const bound = boundKey ? catalogByPath.get(boundKey) : undefined;
+      const base = bound
+        ? (catalogLabels.get(bound.primaryPath) ?? autoPresetName(bound, catalog))
+        : preset.modelPath?.trim()
+          ? fileStem(preset.modelPath)
+          : activeLegacy.modelPart || "Preset";
+      desired =
+        activeLegacy.copy === null
+          ? base
+          : activeLegacy.copy > 1
+            ? `${base} (Copy ${activeLegacy.copy})`
+            : `${base} (Copy)`;
+    } else {
+      desired = preset.name;
+    }
+    const unique = allocateUniqueNameIntoSet(desired, usedKeys);
     assigned.set(preset.id, unique);
   }
   return assigned;

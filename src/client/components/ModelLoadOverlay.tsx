@@ -3,21 +3,17 @@
  * Full-screen progress-bar overlay shown while `llama-server` is loading a model.
  */
 
-import { useRef, useState } from "react";
+import { memo, useRef, useState } from "react";
 import { useAppStore } from "../store";
 import { useFocusTrap } from "../useFocusTrap";
 
 /**
- * Renders a blocking loading-bar overlay while the inference server status is `loading`.
+ * Active dialog body mounted only while `serverStatus === "loading"`, avoiding
+ * 6 Zustand subscriptions and focus-trap hooks during normal idle/chat operation.
  *
- * Shows real stage and percentage progress streamed from `llama-server`'s `/models/sse`
- * endpoint, falling back cleanly to a smooth indeterminate bar during initial mmap setup
- * or on older server builds that do not emit progress events.
- *
- * @returns The overlay, or `null` when no model load is in progress.
+ * @returns The blocking model-loading progress dialog.
  */
-export function ModelLoadOverlay() {
-  const serverStatus = useAppStore((s) => s.serverStatus);
+function ModelLoadOverlayDialog() {
   const loadProgress = useAppStore((s) => s.loadProgress);
   const loadProgressDetail = useAppStore((s) => s.loadProgressDetail);
   const loadedModel = useAppStore((s) => s.loadedModel);
@@ -25,12 +21,7 @@ export function ModelLoadOverlay() {
   const unloadModel = useAppStore((s) => s.unloadModel);
   const [cancelling, setCancelling] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  const isLoading = serverStatus === "loading";
-  useFocusTrap(dialogRef, isLoading);
-
-  if (!isLoading) {
-    return null;
-  }
+  useFocusTrap(dialogRef, true);
 
   const hasDeterminateProgress = typeof loadProgress === "number" && Number.isFinite(loadProgress);
   const clampedPercent = hasDeterminateProgress
@@ -44,12 +35,12 @@ export function ModelLoadOverlay() {
     <div
       ref={dialogRef}
       tabIndex={-1}
-      className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60 backdrop-blur-sm animate-in fade-in px-6"
+      className="fixed inset-0 z-[200] flex items-center justify-center bg-black/75 animate-in fade-in px-6"
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="model-load-overlay-title"
       aria-busy="true">
-      <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[color:rgba(15,23,42,0.94)] px-8 py-8 shadow-2xl shadow-black/40">
+      <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[color:rgba(15,23,42,0.96)] px-8 py-8 shadow-2xl shadow-black/40">
         <div className="flex flex-col">
           <div id="model-load-overlay-title" className="text-lg font-semibold text-white">
             Loading model
@@ -83,8 +74,8 @@ export function ModelLoadOverlay() {
             {clampedPercent !== null ? (
               <div
                 data-testid="model-load-bar-fill"
-                className="h-full rounded-full bg-gradient-to-r from-[var(--color-accent)] to-sky-400 transition-[width] duration-300 ease-out"
-                style={{ width: `${clampedPercent}%` }}
+                className="h-full w-full origin-left rounded-full bg-gradient-to-r from-[var(--color-accent)] to-sky-400 transition-transform duration-300 ease-out"
+                style={{ transform: `scaleX(${clampedPercent / 100})` }}
               />
             ) : (
               <div
@@ -112,3 +103,19 @@ export function ModelLoadOverlay() {
     </div>
   );
 }
+
+/**
+ * Renders a blocking loading-bar overlay while the inference server status is `loading`.
+ *
+ * Gates all overlay subscriptions behind a single boolean selector so idle and
+ * streaming updates never wake this component.
+ *
+ * @returns The overlay, or `null` when no model load is in progress.
+ */
+export const ModelLoadOverlay = memo(function ModelLoadOverlay() {
+  const isLoading = useAppStore((s) => s.serverStatus === "loading");
+  if (!isLoading) {
+    return null;
+  }
+  return <ModelLoadOverlayDialog />;
+});

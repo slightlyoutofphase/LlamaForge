@@ -11,6 +11,8 @@ import type {
   ChatMessage,
   ChatSession,
   DiscoveredLoraAdapter,
+  HardwareOptimizationResult,
+  HardwareOptimizeRequest,
   InferencePreset,
   LoadPreset,
   LoadPresetUpdate,
@@ -534,23 +536,61 @@ export async function updateActiveLoraAdapters(
 }
 
 /**
- * Forces a hardware-aware optimization for a specific model path.
+ * Normalizes a `/api/hardware/optimize` response, preserving full structured
+ * {@link HardwareOptimizationResult} payloads and gracefully wrapping legacy
+ * flat `Partial<ModelLoadConfig>` payloads returned by older mocks.
  *
- * @param modelPath - Absolute path to the .gguf model.
+ * @param raw - Parsed JSON response from `/api/hardware/optimize`.
+ * @returns Normalized {@link HardwareOptimizationResult}.
+ */
+function normalizeOptimizationResponse(raw: unknown): HardwareOptimizationResult {
+  if (raw && typeof raw === "object" && "config" in raw && "budget" in raw && "strategy" in raw) {
+    return raw as HardwareOptimizationResult;
+  }
+  const legacyConfig = (raw && typeof raw === "object" ? raw : {}) as Partial<ModelLoadConfig>;
+  return {
+    config: legacyConfig,
+    goal: "balanced",
+    strategy: legacyConfig.gpuLayers === 0 ? "cpu_only" : "full_gpu",
+    budget: {
+      vramBudgetBytes: 0,
+      vramTotalBytes: 0,
+      vramWeightsBytes: 0,
+      vramKvCacheBytes: 0,
+      vramCompanionBytes: 0,
+      vramComputeBytes: 0,
+      vramReserveBytes: 0,
+      ramTotalBytes: 0,
+      ramAvailableBytes: 0,
+      ramWeightsBytes: 0,
+      ramKvCacheBytes: 0,
+      ramPromptCacheBytes: 0,
+    },
+    explanations: [],
+    hardware: { totalRamBytes: 0, cpuThreads: 0, gpus: [] },
+    usedExactTensorLayout: false,
+  };
+}
+
+/**
+ * Forces a hardware-aware optimization for a specific model path or full request payload.
+ *
+ * @param input - Absolute model path string or full {@link HardwareOptimizeRequest}.
  * @param signal - Optional abort signal to cancel an in-flight optimization request.
- * @returns A promise resolving to an optimized partial {@link ModelLoadConfig}.
+ * @returns A promise resolving to a structured {@link HardwareOptimizationResult}.
  * @throws {Error} If the optimization request fails.
  */
 export async function optimizeHardware(
-  modelPath: string,
+  input: string | HardwareOptimizeRequest,
   signal?: AbortSignal,
-): Promise<Partial<ModelLoadConfig>> {
+): Promise<HardwareOptimizationResult> {
+  const payload: HardwareOptimizeRequest = typeof input === "string" ? { modelPath: input } : input;
   const res = await request("/api/hardware/optimize", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ modelPath }),
+    body: JSON.stringify(payload),
     ...(signal ? { signal } : {}),
   });
   if (!res.ok) throw new Error(await responseErrorMessage(res, "Hardware optimization failed"));
-  return res.json();
+  return normalizeOptimizationResponse(await res.json());
 }

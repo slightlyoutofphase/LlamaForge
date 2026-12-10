@@ -17,8 +17,8 @@ import { useSettings } from "./queries";
  * @returns `"dark"` or `"light"`.
  */
 export function useResolvedTheme(): "dark" | "light" {
-  const { data: settings } = useSettings();
-  const preference = settings?.theme ?? "system";
+  const { data: theme } = useSettings((s) => s.theme);
+  const preference = theme ?? "system";
   const [systemDark, setSystemDark] = useState(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
       return true;

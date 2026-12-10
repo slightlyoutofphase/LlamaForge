@@ -20,7 +20,7 @@ import {
 } from "./chatTemplateEngine";
 import { buildContentParts } from "./multimodal";
 import { getLoadPresetPreserveThinking } from "./persistence/presetRepo";
-import { listAvailableTools } from "./toolRegistry";
+import { getBuiltinToolDefinition, listAvailableTools } from "./toolRegistry";
 
 /**
  * One OpenAI-style chat message sent to llama-server.
@@ -182,6 +182,20 @@ export async function buildRequestTools(
 ): Promise<PromptTool[] | undefined> {
   const useTools = Boolean(preset?.toolCallsEnabled && preset.tools && preset.tools.length > 0);
   if (!useTools || !preset) return undefined;
+  // Built-in tools always take precedence over user tools, so skip user-dir scanning when every enabled tool is built-in.
+  let allBuiltin = true;
+  for (const tool of preset.tools) {
+    if (!getBuiltinToolDefinition(tool.name)) {
+      allBuiltin = false;
+      break;
+    }
+  }
+  if (allBuiltin) {
+    return preset.tools.map((tool) => ({
+      type: "function" as const,
+      function: getBuiltinToolDefinition(tool.name) ?? tool,
+    }));
+  }
   const liveTools = new Map(
     (await listAvailableTools()).map((tool) => [tool.name, toStoredToolDefinition(tool)] as const),
   );
@@ -249,24 +263,27 @@ export async function buildApiMessages(
     if (messages[i]?.role === "user") lastUserIdx = i;
   }
 
+  const toolNameByCallId = new Map<string, string>();
+  let indexedForwardToolCalls = false;
+
   for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
     const message = messages[messageIndex];
     if (!message) continue;
-    const mediaAttachments =
-      message.attachments?.filter(
-        (attachment) =>
-          attachment.mimeType.startsWith("image/") ||
-          attachment.mimeType.startsWith("audio/") ||
-          attachment.mimeType.startsWith("video/"),
-      ) || [];
-
-    const hasAttachments = (message.attachments?.length ?? 0) > 0;
+    const attachments = message.attachments;
+    const hasAttachments = Boolean(attachments && attachments.length > 0);
     const contentParts = hasAttachments
-      ? await buildContentParts(message.content, message.attachments || [], modelMeta || undefined)
+      ? await buildContentParts(message.content, attachments || [], modelMeta || undefined)
       : message.content;
 
     let finalContent: unknown = contentParts;
     const parsedToolCalls = parseToolCallsJson(message.toolCallsJson);
+    if (message.role === "assistant" && parsedToolCalls) {
+      for (const call of parsedToolCalls) {
+        if (call.id && !toolNameByCallId.has(call.id)) {
+          toolNameByCallId.set(call.id, call.function.name);
+        }
+      }
+    }
     const sendReasoningContent =
       message.role === "assistant" &&
       Boolean(message.thinkingContent) &&
@@ -300,13 +317,24 @@ export async function buildApiMessages(
       );
     }
 
-    const hasUnsupportedMedia = mediaAttachments.some((attachment) => {
-      if (isExtractedVideoAudioAttachment(attachment)) return false;
-      if (attachment.mimeType.startsWith("image/") && !modelMeta?.hasVisionEncoder) return true;
-      if (attachment.mimeType.startsWith("audio/") && !modelMeta?.hasAudioEncoder) return true;
-      if (attachment.mimeType.startsWith("video/") && !modelMeta?.hasVisionEncoder) return true;
-      return false;
-    });
+    let hasUnsupportedMedia = false;
+    if (hasAttachments && attachments) {
+      for (const attachment of attachments) {
+        if (isExtractedVideoAudioAttachment(attachment)) continue;
+        if (attachment.mimeType.startsWith("image/") && !modelMeta?.hasVisionEncoder) {
+          hasUnsupportedMedia = true;
+          break;
+        }
+        if (attachment.mimeType.startsWith("audio/") && !modelMeta?.hasAudioEncoder) {
+          hasUnsupportedMedia = true;
+          break;
+        }
+        if (attachment.mimeType.startsWith("video/") && !modelMeta?.hasVisionEncoder) {
+          hasUnsupportedMedia = true;
+          break;
+        }
+      }
+    }
 
     if (hasUnsupportedMedia) {
       const warning =
@@ -332,16 +360,23 @@ export async function buildApiMessages(
     }
     if (message.toolCallId) {
       apiMessage.tool_call_id = message.toolCallId;
-      const assistantMessage = messages.find(
-        (previous) =>
-          previous.role === "assistant" &&
-          parseToolCallsJson(previous.toolCallsJson)?.some(
-            (call) => call.id === message.toolCallId,
-          ),
-      );
-      const toolCalls = parseToolCallsJson(assistantMessage?.toolCallsJson);
-      const matchingCall = toolCalls?.find((call) => call.id === message.toolCallId);
-      if (matchingCall) apiMessage.name = matchingCall.function.name;
+      let toolName = toolNameByCallId.get(message.toolCallId);
+      if (toolName === undefined && !indexedForwardToolCalls) {
+        indexedForwardToolCalls = true;
+        for (let i = messageIndex + 1; i < messages.length; i++) {
+          const candidate = messages[i];
+          if (candidate?.role !== "assistant" || !candidate.toolCallsJson) continue;
+          const candidateCalls = parseToolCallsJson(candidate.toolCallsJson);
+          if (!candidateCalls) continue;
+          for (const call of candidateCalls) {
+            if (call.id && !toolNameByCallId.has(call.id)) {
+              toolNameByCallId.set(call.id, call.function.name);
+            }
+          }
+        }
+        toolName = toolNameByCallId.get(message.toolCallId);
+      }
+      if (toolName !== undefined) apiMessage.name = toolName;
     }
     apiMessages.push(apiMessage);
   }

@@ -10,6 +10,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import type { AppSettings } from "../shared/types";
 import * as api from "./api";
 import { clearComposerDraft } from "./components/chat/InputBar";
 import { queryKeys } from "./queryKeys";
@@ -29,7 +30,7 @@ export function useInfiniteChats(q?: string) {
   const query = q?.trim() ? q : undefined;
   return useInfiniteQuery({
     queryKey: queryKeys.chats(query),
-    queryFn: ({ pageParam = 0 }) => api.fetchChats(query, 300, pageParam),
+    queryFn: ({ pageParam = 0, signal }) => api.fetchChats(query, 300, pageParam, signal),
     initialPageParam: 0,
     placeholderData: keepPreviousData,
     staleTime: 30000, // 30 seconds of stability
@@ -82,7 +83,9 @@ export function useUpdateChat() {
           store.patchCurrentChatMetadata(metaUpdates);
         }
       }
-      qc.invalidateQueries({ queryKey: ["chats"] });
+      if ("name" in updates || "parentId" in updates || "isBranch" in updates) {
+        void qc.invalidateQueries({ queryKey: ["chats"] });
+      }
     },
   });
 }
@@ -395,19 +398,23 @@ export function useDeleteSystemPreset() {
 // --- Settings ---
 
 /**
- * Hook to retrieve full application settings.
+ * Hook to retrieve full application settings, or a projected slice via `select`
+ * so subscribers skip re-renders when unrelated settings fields change.
  *
- * @returns A query object containing {@link AppSettings}.
+ * @param select - Optional selector projecting {@link AppSettings} to a narrower value.
+ * @returns A query object containing {@link AppSettings} or the projected value.
  */
-export function useSettings() {
+export function useSettings<TSelected = AppSettings>(select?: (data: AppSettings) => TSelected) {
   return useQuery({
     queryKey: queryKeys.settings(),
     queryFn: ({ signal }) => api.fetchSettings(signal),
+    ...(select ? { select } : {}),
   });
 }
 
 /**
- * Hook to update application settings.
+ * Hook to update application settings, patching the cached query directly on
+ * success to avoid a redundant `GET /api/settings` round-trip.
  *
  * @returns A mutation object for update.
  */
@@ -415,6 +422,13 @@ export function useUpdateSettings() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: api.updateSettings,
-    onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.settings() }),
+    onSuccess: (_, updates) => {
+      const existing = qc.getQueryData<AppSettings>(queryKeys.settings());
+      if (existing) {
+        qc.setQueryData<AppSettings>(queryKeys.settings(), { ...existing, ...updates });
+      } else {
+        void qc.invalidateQueries({ queryKey: queryKeys.settings() });
+      }
+    },
   });
 }
