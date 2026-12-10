@@ -1,5 +1,5 @@
 # STRICTLY PROHIBITED:
-- ANY use of PowerShell scripts WHATSOEVER for tasks that specifically COULD more easily be accomplished via the specific native Agent tools that are available to you here in the specific context of the Cursor Grok Build IDE agents chat tab. Other use of Powershell is acceptable if actually necessary.
+- ANY use of PowerShell scripts WHATSOEVER for tasks that specifically COULD more easily be accomplished via the specific native Agent tools that are available to you here in the specific context of the Cursor Grok Build IDE agents chat tab or the VSCode Antigravity extension tab. Other use of Powershell is acceptable if actually necessary.
 - Stub code, placeholder code, todos, simplifications, and any other kind of deficient code.
 - Using any Git command whatsoever without explicit user permission (which you may directly request from them if necessary)
 # REMEMBER:

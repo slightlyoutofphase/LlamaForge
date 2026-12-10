@@ -331,6 +331,27 @@ describe("presetRepo", () => {
     expect(inferencePreset).toBeDefined();
     expect(inferencePreset?.name).toBe("Gemma");
     expect(inferencePresets.filter((preset) => preset.isDefault).length).toBeLessThanOrEqual(1);
+
+    // Text-only Gemma 4 (no mmProjPath and hasVisionEncoder: false) must keep default 512 ubatch, not 560.
+    await ensureModelDefaultPresets([
+      {
+        publisher: "Publisher",
+        modelName: "GemmaTextOnly",
+        primaryPath: "/models/gemma4-text-only.gguf",
+        metadata: ggufDisplayMetadata({
+          architecture: "gemma4",
+          name: "Gemma Text Only",
+          hasVisionEncoder: false,
+          hasAudioEncoder: false,
+        }),
+      },
+    ]);
+    const refreshedLoad = await getLoadPresets();
+    const textOnlyPreset = refreshedLoad.find(
+      (preset) => preset.modelPath === "/models/gemma4-text-only.gguf",
+    );
+    expect(textOnlyPreset?.config.microBatchSize).toBe(512);
+    expect(textOnlyPreset?.config.batchSize).toBe(2048);
   });
 
   it("caps seeded context when the GGUF advertises a huge native window", async () => {

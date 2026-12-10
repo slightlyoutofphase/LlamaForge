@@ -423,15 +423,16 @@ describe("llamaServer", () => {
     expect(args[args.indexOf("--ubatch-size") + 1]).toBe("1");
   });
 
-  it("raises Gemma 4 ubatch to n_tokens, not a multiple of the image budget", () => {
-    const config: ModelLoadConfig = {
+  it("raises Gemma 4 ubatch to n_tokens only when a vision projector is actively loaded", () => {
+    const withVision: ModelLoadConfig = {
       ...baseConfig,
+      mmProjPath: "/models/gemma4-mmproj.gguf",
       batchSize: 512,
       microBatchSize: 128,
       imageMaxTokens: 560,
     };
 
-    const args = buildArgs(config, 8080, "gemma4");
+    const args = buildArgs(withVision, 8080, "gemma4");
 
     expect(args[args.indexOf("--ubatch-size") + 1]).toBe("560");
     expect(Number(args[args.indexOf("--batch-size") + 1])).toBeGreaterThanOrEqual(560);
@@ -439,6 +440,21 @@ describe("llamaServer", () => {
     expect(args[args.indexOf("--image-min-tokens") + 1]).toBe("70");
     expect(args).toContain("--reasoning");
     expect(args[args.indexOf("--reasoning") + 1]).toBe("on");
+
+    // Text-only Gemma 4 (no mmProjPath or loadMmproj: false) keeps its configured ubatch untouched.
+    const textOnly = buildArgs(
+      { ...baseConfig, batchSize: 2048, microBatchSize: 512, imageMaxTokens: 560 },
+      8080,
+      "gemma4",
+    );
+    expect(textOnly[textOnly.indexOf("--ubatch-size") + 1]).toBe("512");
+
+    const disabledVision = buildArgs(
+      { ...withVision, loadMmproj: false, batchSize: 2048, microBatchSize: 512 },
+      8080,
+      "gemma4",
+    );
+    expect(disabledVision[disabledVision.indexOf("--ubatch-size") + 1]).toBe("512");
   });
 
   it("patches Gemma 4 load-preset Jinja so follow-up turns open thought", async () => {

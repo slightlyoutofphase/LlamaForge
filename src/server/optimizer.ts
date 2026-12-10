@@ -64,17 +64,16 @@ interface KvTier {
 
 const KV_TIER_F16: KvTier = { k: "f16", v: "f16", flashAttn: "auto", rank: 0, label: "F16 / F16" };
 const KV_TIER_Q8: KvTier = { k: "q8_0", v: "q8_0", flashAttn: "on", rank: 1, label: "Q8_0 / Q8_0" };
-const KV_TIER_Q8_Q4: KvTier = {
-  k: "q8_0",
-  v: "q4_0",
-  flashAttn: "on",
-  rank: 2,
-  label: "Q8_0 / Q4_0",
-};
-const KV_TIER_Q4: KvTier = { k: "q4_0", v: "q4_0", flashAttn: "on", rank: 3, label: "Q4_0 / Q4_0" };
+const KV_TIER_Q4: KvTier = { k: "q4_0", v: "q4_0", flashAttn: "on", rank: 2, label: "Q4_0 / Q4_0" };
 
-/** Ordered KV cache fidelity tiers from lossless (`f16`) to maximum compression (`q4_0`). */
-const KV_TIERS: readonly KvTier[] = [KV_TIER_F16, KV_TIER_Q8, KV_TIER_Q8_Q4, KV_TIER_Q4];
+/**
+ * Ordered symmetric KV cache fidelity tiers from lossless (`f16`) to maximum compression (`q4_0`).
+ *
+ * Asymmetric pairs such as `q8_0 / q4_0` are intentionally excluded because standard prebuilt
+ * `llama.cpp` CUDA binaries only compile symmetric `GGML_CUDA_FA_QUANTS` Flash Attention vector
+ * kernels; mixed K/V types fall back to dequantizing K and V to `f16` on every step.
+ */
+const KV_TIERS: readonly KvTier[] = [KV_TIER_F16, KV_TIER_Q8, KV_TIER_Q4];
 
 /**
  * Optional inputs refining {@link analyzeAndOptimizeLoadConfig} and {@link optimizeLoadConfig}.
@@ -116,6 +115,16 @@ interface ResolvedTensorLayout {
   perLayer: GgufLayerTensorBytes[];
 }
 
+/**
+ * Maximum FFN layers offloaded via `--n-cpu-ffn` before switching to contiguous layer
+ * auto-fit (`dense_auto_fit`). Per llama.cpp benchmarks (#26622 / #28287), spilling > 8
+ * dense FFN layers introduces excessive per-layer GPU↔CPU synchronization round-trips.
+ */
+const MAX_DENSE_N_CPU_FFN_LAYERS = 8;
+
+/** Maximum fraction of total transformer blocks allowed for `--n-cpu-ffn` before switching to contiguous offload. */
+const MAX_DENSE_N_CPU_FFN_FRACTION = 0.25;
+
 interface KvGeometrySummary {
   fullK: number;
   fullV: number;
@@ -124,6 +133,8 @@ interface KvGeometrySummary {
   slidingWindowSize: number;
   fullLayerCount: number;
   swaLayerCount: number;
+  recurrentLayerCount: number;
+  recurrentStateBytes: number;
   sharedKvLayers: number;
 }
 
@@ -203,6 +214,8 @@ function resolveKvGeometry(metadata: GgufDisplayMetadata): KvGeometrySummary {
   const sharedKvLayers = Math.min(blockCount, Math.max(0, metadata.sharedKvLayers ?? 0));
   const slidingWindowSize =
     metadata.slidingWindowSize && metadata.slidingWindowSize > 0 ? metadata.slidingWindowSize : 0;
+  const recurrentLayerCount = Math.max(0, metadata.recurrentLayerCount ?? 0);
+  const recurrentStateBytes = Math.max(0, metadata.recurrentStateBytes ?? 0);
 
   if (metadata.kvFullKeyDimsPerToken !== undefined || metadata.kvSwaKeyDimsPerToken !== undefined) {
     const fullK = Math.max(0, metadata.kvFullKeyDimsPerToken ?? 0);
@@ -219,11 +232,13 @@ function resolveKvGeometry(metadata: GgufDisplayMetadata): KvGeometrySummary {
       slidingWindowSize,
       fullLayerCount,
       swaLayerCount,
+      recurrentLayerCount,
+      recurrentStateBytes,
       sharedKvLayers,
     };
   }
 
-  const effectiveBlocks = Math.max(0, blockCount - sharedKvLayers);
+  const effectiveBlocks = Math.max(0, blockCount - sharedKvLayers - recurrentLayerCount);
   const embeddingLength = Math.max(256, metadata.embeddingLength ?? 4096);
   const headCount = Math.max(1, metadata.attentionHeadCount ?? 1);
   const headCountKv = Math.max(1, metadata.attentionHeadCountKv ?? headCount);
@@ -256,6 +271,8 @@ function resolveKvGeometry(metadata: GgufDisplayMetadata): KvGeometrySummary {
       slidingWindowSize,
       fullLayerCount,
       swaLayerCount,
+      recurrentLayerCount,
+      recurrentStateBytes,
       sharedKvLayers,
     };
   }
@@ -268,6 +285,8 @@ function resolveKvGeometry(metadata: GgufDisplayMetadata): KvGeometrySummary {
     slidingWindowSize,
     fullLayerCount: effectiveBlocks,
     swaLayerCount: 0,
+    recurrentLayerCount,
+    recurrentStateBytes,
     sharedKvLayers,
   };
 }
@@ -309,8 +328,9 @@ export function estimateKvCacheBytes(
 
   const fullBytes = safeCtx * (geom.fullK * bytesK + geom.fullV * bytesV);
   const swaBytes = swaSpan * (geom.swaK * bytesK + geom.swaV * bytesV);
-  // 4% alignment / cell metadata margin matching ggml backend buffer rounding.
-  return Math.ceil((fullBytes + swaBytes) * 1.04);
+  // 4% alignment / cell metadata margin matching ggml backend buffer rounding, plus any fixed
+  // recurrent/SSM state (e.g. Qwen 3.5 Gated DeltaNet) which is independent of context length.
+  return Math.ceil((fullBytes + swaBytes) * 1.04) + geom.recurrentStateBytes;
 }
 
 /**
@@ -489,43 +509,93 @@ function estimateGpuComputeBytes(
 }
 
 /**
- * Computes per-GPU VRAM safety margin (smaller when live `freeVramBytes` already
- * accounts for desktop/OS occupancy, larger when only total VRAM is known).
+ * Resolves baseline logical (`-b`) and physical (`-ub`) batch sizes for the execution regime.
+ *
+ * Matches `llama-server` defaults (`2048 / 512`) on >= 4 GiB GPUs, halves GPU scratch buffers
+ * on < 4 GiB cards, and uses `1024 / 256` on CPU hosts with comfortable RAM (`512 / 128` on
+ * tight RAM) for stronger SIMD/AVX2/NEON prompt-eval throughput.
+ *
+ * @param usedGpu - Whether any layers run on a confirmed GPU.
+ * @param vramTotalBytes - Combined VRAM across confirmed GPUs.
+ * @param ramAvailableBytes - Available host RAM in bytes.
+ * @returns Baseline `{ batchSize, microBatchSize }` before context clamping and vision flooring.
+ */
+function resolveBaseBatchSizes(
+  usedGpu: boolean,
+  vramTotalBytes: number,
+  ramAvailableBytes: number,
+): { batchSize: number; microBatchSize: number } {
+  if (usedGpu) {
+    return vramTotalBytes < 4 * GIB
+      ? { batchSize: 1024, microBatchSize: 256 }
+      : { batchSize: 2048, microBatchSize: 512 };
+  }
+  return ramAvailableBytes < 6 * GIB
+    ? { batchSize: 512, microBatchSize: 128 }
+    : { batchSize: 1024, microBatchSize: 256 };
+}
+
+/**
+ * Computes per-GPU VRAM safety margin accounting for host OS memory management.
+ *
+ * On Windows (WDDM), NVIDIA CUDA silently spills over-committed allocations across PCIe
+ * into Shared GPU Memory (Sysmem Fallback) instead of throwing OOM, collapsing prefill
+ * and decode throughput. Windows therefore keeps a wider per-GPU safety margin than
+ * Linux or Apple Silicon unified Metal.
  *
  * @param confirmedGpus - Confirmed accelerator GPUs.
+ * @param platform - Host OS platform (`process.platform`).
  * @returns Combined reserve margin in bytes.
  */
-function computeVramReserveBytes(confirmedGpus: HardwareInfo["gpus"]): number {
+function computeVramReserveBytes(
+  confirmedGpus: HardwareInfo["gpus"],
+  platform: NodeJS.Platform,
+): number {
   let reserve = 0;
   for (const gpu of confirmedGpus) {
     const hasLiveFree = typeof gpu.freeVramBytes === "number" && gpu.freeVramBytes >= 0;
-    if (hasLiveFree) {
-      reserve += Math.min(512 * MIB, Math.max(256 * MIB, Math.round(gpu.vramBytes * 0.03)));
+    if (platform === "win32") {
+      if (hasLiveFree) {
+        reserve += Math.min(1024 * MIB, Math.max(512 * MIB, Math.round(gpu.vramBytes * 0.06)));
+      } else {
+        reserve += Math.min(1280 * MIB, Math.max(768 * MIB, Math.round(gpu.vramBytes * 0.1)));
+      }
+    } else if (hasLiveFree) {
+      reserve += Math.min(512 * MIB, Math.max(256 * MIB, Math.round(gpu.vramBytes * 0.04)));
     } else {
-      reserve += Math.min(768 * MIB, Math.max(384 * MIB, Math.round(gpu.vramBytes * 0.05)));
+      reserve += Math.min(768 * MIB, Math.max(384 * MIB, Math.round(gpu.vramBytes * 0.06)));
     }
   }
   return reserve;
 }
 
 /**
- * Computes a tuned `--fit-target` margin in MiB for `--fit on` MoE auto-fitting,
- * reclaiming unnecessarily idle VRAM on 6–16 GiB GPUs while leaving llama-server's
- * 1024 MiB default untouched on >= 24 GiB cards.
+ * Computes a per-device `--fit-target` margin in MiB for `--fit on` auto-fitting.
  *
- * @param totalVramBytes - Total VRAM across confirmed GPUs.
+ * `llama_params_fit` subtracts exact weights, KV cache, and compute scratch buffers from
+ * `cudaMemGetInfo` (which already excludes VRAM used by desktop/apps) before enforcing
+ * `--fit-target` (default `1024 MiB`). On 6–8 GiB cards, leaving 1024 MiB idle throws away
+ * ~15–20% of the GPU; lowering to `512 MiB` reclaims 512 MiB for extra GPU layers while
+ * preserving a real half-gigabyte WDDM safety buffer on Windows (avoiding `< 512 MiB` on
+ * Windows display GPUs to prevent WDDM Shared GPU Memory spill). Cards >= 16 GiB keep
+ * llama-server's default `1024 MiB`.
+ *
+ * @param confirmedGpus - Confirmed accelerator GPUs.
  * @param goal - Active optimization goal.
- * @returns Tuned `--fit-target` in MiB, or `undefined` to keep llama-server's default (`1024`).
+ * @param platform - Host OS platform (`process.platform`).
+ * @returns Tuned per-device `--fit-target` in MiB, or `undefined` to keep llama-server's default (`1024`).
  */
 function computeTunedFitTargetMib(
-  totalVramBytes: number,
+  confirmedGpus: HardwareInfo["gpus"],
   goal: OptimizationGoal,
+  platform: NodeJS.Platform,
 ): number | undefined {
-  if (totalVramBytes >= 22 * GIB) return undefined;
-  if (totalVramBytes <= 8.5 * GIB) {
-    return goal === "balanced" ? 384 : 320;
-  }
-  if (totalVramBytes <= 13 * GIB) {
+  if (confirmedGpus.length === 0) return undefined;
+  const minGpuVramBytes = Math.min(...confirmedGpus.map((gpu) => Math.max(0, gpu.vramBytes)));
+
+  if (minGpuVramBytes >= 16 * GIB) return undefined;
+  if (minGpuVramBytes <= 8.5 * GIB) {
+    if (platform === "win32") return 512;
     return goal === "balanced" ? 512 : 384;
   }
   return goal === "balanced" ? 768 : 512;
@@ -556,6 +626,10 @@ function computeTensorSplit(confirmedGpus: HardwareInfo["gpus"]): number[] | und
  * Solves optimal generation (`--threads`) and prompt-processing (`--threads-batch`)
  * CPU thread counts from probed physical cores, hybrid P-cores, and logical threads.
  *
+ * Matches `llama.cpp`'s `cpu_get_num_math()` by using all physical cores (avoiding SMT
+ * contention, pinning decode to P-cores on hybrid CPUs) when model weights run on CPU,
+ * while capping full-GPU host threadpools at 8 threads to avoid idle `--poll` spin overhead.
+ *
  * @param hardware - Host hardware snapshot.
  * @param hasCpuWeights - Whether any model weights run on CPU.
  * @returns Recommended `threads`, optional `threadsBatch`, and a short rationale.
@@ -577,26 +651,42 @@ function solveCpuThreads(
       ? hardware.cpuPerformanceCores
       : undefined;
 
+  const decodeCap = hasCpuWeights ? 32 : 8;
   let threads: number;
   let threadsBatch: number | undefined;
   let rationale: string;
 
   if (perfCores !== undefined) {
-    threads = Math.max(1, perfCores);
+    threads = Math.max(1, Math.min(decodeCap, perfCores));
     if (hasCpuWeights && physical !== undefined && physical > threads) {
-      threadsBatch = Math.min(32, physical);
-      rationale = `Pinned decode to ${threads} P-cores to avoid E-core stalls; prompt prefill uses all ${threadsBatch} physical cores.`;
+      threadsBatch = Math.min(64, physical);
+      rationale = `Pinned decode to ${threads} P-cores to avoid E-core barrier stalls; prompt prefill uses all ${threadsBatch} physical cores.`;
     } else {
-      rationale = `Matched ${threads} high-performance CPU P-cores (hybrid CPU detected).`;
+      rationale = hasCpuWeights
+        ? `Matched ${threads} high-performance CPU P-cores (hybrid CPU detected).`
+        : `Capped host threadpool to ${threads} P-core${threads === 1 ? "" : "s"} for 100% GPU offload to avoid idle polling overhead.`;
     }
   } else if (physical !== undefined) {
-    threads = physical <= 4 ? Math.max(1, physical - 1) : Math.min(32, physical);
+    threads = Math.max(1, Math.min(decodeCap, physical));
     if (hasCpuWeights && physical > threads) {
-      threadsBatch = physical;
+      threadsBatch = Math.min(64, physical);
+      rationale = `Capped single-token decode to ${threads} physical cores to reduce barrier latency; prompt prefill scales across ${threadsBatch} physical cores.`;
+    } else {
+      rationale = hasCpuWeights
+        ? `Matched all ${threads} physical CPU core${threads === 1 ? "" : "s"} (${physical} physical / ${logical} logical) to maximize CPU throughput without SMT contention.`
+        : `Set ${threads} physical CPU thread${threads === 1 ? "" : "s"} (${physical} physical / ${logical} logical) for lightweight host work during full GPU offload.`;
     }
-    rationale = `Matched ${threads} physical CPU core${threads === 1 ? "" : "s"} (${physical} physical / ${logical} logical) to avoid SMT contention.`;
   } else {
-    threads = logical >= 8 ? Math.min(32, Math.floor(logical / 2)) : Math.max(1, logical - 1);
+    const estimatedPhysical =
+      logical >= 8
+        ? Math.floor(logical / 2)
+        : logical >= 4
+          ? Math.max(2, Math.floor(logical / 2))
+          : Math.max(1, logical);
+    threads = Math.max(1, Math.min(decodeCap, estimatedPhysical));
+    if (hasCpuWeights && estimatedPhysical > threads) {
+      threadsBatch = Math.min(64, estimatedPhysical);
+    }
     rationale = `Estimated ${threads} physical compute thread${threads === 1 ? "" : "s"} from ${logical} logical CPU threads.`;
   }
 
@@ -605,6 +695,115 @@ function solveCpuThreads(
     ...(threadsBatch !== undefined && threadsBatch !== threads ? { threadsBatch } : {}),
     rationale,
   };
+}
+
+/**
+ * Solves OS-aware model loading flags (`mlock` and `noMmap`, translated to `llama-server`'s
+ * `--load-mode`) based on whether weights live in host RAM and how much free RAM remains.
+ *
+ * Real-world invariants enforced:
+ * - Full GPU offload (`!hasCpuWeights`): `mlock` only pins host buffers in `llama.cpp`
+ *   (`ggml_backend_buffer_is_host`), so both `mlock` and `noMmap` stay `false` for fast load.
+ * - Linux: `mlock` stays `false` (64 KB default `RLIMIT_MEMLOCK` fails startup) and `mmap`
+ *   stays enabled (Linux page cache handles readahead without duplicating buffers).
+ * - Windows with CPU-resident weights:
+ *   - Wide headroom (`>= 4 GiB` spare and weights `<= 65%` of total RAM): `mlock: true, noMmap: false`
+ *     (`--load-mode mmap+mlock`), eagerly loading and pinning weights against working-set trimming.
+ *   - Moderate headroom (`>= 1 GiB` spare): `mlock: false, noMmap: true` (`--load-mode none`),
+ *     reading weights sequentially into private RAM at load time to eliminate multi-minute
+ *     first-prompt lazy page-fault stalls without tripping `VirtualLock` quotas.
+ *   - Overflow / ultra-tight (`< 1 GiB` spare): `mlock: false, noMmap: false` (`--load-mode auto`),
+ *     letting Windows demand-page from disk rather than OOM-crashing during eager load.
+ * - macOS: unified Metal stays on zero-copy `mmap` (`mlock: false, noMmap: false`) to respect
+ *   macOS wired-memory caps; non-unified Macs only enable `mlock` with >= 6 GiB headroom.
+ *
+ * @param params - Platform, residency, and host RAM footprint measurements.
+ * @returns Resolved `mlock`, `noMmap`, and optional explanation metadata.
+ */
+function solveMemoryLoadMode(params: {
+  platform: NodeJS.Platform;
+  hasCpuWeights: boolean;
+  isUnifiedMetal: boolean;
+  ramTotalBytes: number;
+  ramAvailableBytes: number;
+  ramWeightsBytes: number;
+  ramKvCacheBytes: number;
+  ramCompanionBytes: number;
+  unifiedGpuRamBytes: number;
+}): {
+  mlock: boolean;
+  noMmap: boolean;
+  explanation?: OptimizationExplanation | undefined;
+} {
+  const {
+    platform,
+    hasCpuWeights,
+    isUnifiedMetal,
+    ramTotalBytes,
+    ramAvailableBytes,
+    ramWeightsBytes,
+    ramKvCacheBytes,
+    ramCompanionBytes,
+    unifiedGpuRamBytes,
+  } = params;
+
+  if (!hasCpuWeights) {
+    return { mlock: false, noMmap: false };
+  }
+
+  const headroom =
+    ramAvailableBytes - ramWeightsBytes - ramKvCacheBytes - ramCompanionBytes - unifiedGpuRamBytes;
+
+  if (platform === "win32") {
+    if (headroom >= 4 * GIB && ramWeightsBytes <= ramTotalBytes * 0.65) {
+      return {
+        mlock: true,
+        noMmap: false,
+        explanation: {
+          field: "mlock",
+          summary: "Enabled mlock (--load-mode mmap+mlock) to pin CPU-resident weights in RAM.",
+          detail: `${formatBytes(headroom)} of free host RAM remains after pinning ${formatBytes(ramWeightsBytes)}, preventing Windows working-set trimming and lazy page-fault stalls.`,
+          kind: "change",
+        },
+      };
+    }
+    if (headroom >= 1 * GIB) {
+      return {
+        mlock: false,
+        noMmap: true,
+        explanation: {
+          field: "noMmap",
+          summary:
+            "Disabled mmap (--load-mode none) to load CPU-resident weights into RAM at startup.",
+          detail: `Prevents severe first-prompt demand-paging stalls and Windows file-cache trimming while leaving ~${formatBytes(headroom)} free without hard-locking RAM via VirtualLock.`,
+          kind: "change",
+        },
+      };
+    }
+    return { mlock: false, noMmap: false };
+  }
+
+  if (platform === "darwin") {
+    if (isUnifiedMetal) {
+      return { mlock: false, noMmap: false };
+    }
+    if (headroom >= 6 * GIB && ramWeightsBytes <= ramTotalBytes * 0.55) {
+      return {
+        mlock: true,
+        noMmap: false,
+        explanation: {
+          field: "mlock",
+          summary: "Enabled mlock (--load-mode mmap+mlock) to keep CPU-resident weights in RAM.",
+          detail: `${formatBytes(headroom)} of free host RAM remains after pinning ${formatBytes(ramWeightsBytes)}.`,
+          kind: "change",
+        },
+      };
+    }
+    return { mlock: false, noMmap: false };
+  }
+
+  // Linux and other POSIX hosts: avoid mlock (64 KB default RLIMIT_MEMLOCK) and keep page-cache mmap.
+  return { mlock: false, noMmap: false };
 }
 
 /**
@@ -674,15 +873,11 @@ function trySolveFullGpu(params: {
     tier: KV_TIER_Q8,
     ctx: largestFittingContext(metadata, vramAfterWeights, KV_TIER_Q8, autoCap, ubatch, swaFull),
   };
-  const q8q4 = {
-    tier: KV_TIER_Q8_Q4,
-    ctx: largestFittingContext(metadata, vramAfterWeights, KV_TIER_Q8_Q4, autoCap, ubatch, swaFull),
-  };
   const q4 = {
     tier: KV_TIER_Q4,
     ctx: largestFittingContext(metadata, vramAfterWeights, KV_TIER_Q4, autoCap, ubatch, swaFull),
   };
-  const tierResults = [f16, q8, q8q4, q4];
+  const tierResults = [f16, q8, q4];
 
   /**
    * Prevents downgrading KV fidelity when a higher-fidelity tier already achieves
@@ -704,48 +899,51 @@ function trySolveFullGpu(params: {
   let chosen: { tier: KvTier; ctx: number } | null = null;
 
   if (goal === "max_context") {
-    let bestCtx = 0;
-    for (const entry of tierResults) {
-      if (entry.ctx !== null && entry.ctx > bestCtx) {
-        bestCtx = entry.ctx;
-        chosen = { tier: entry.tier, ctx: entry.ctx };
-      }
+    // Stretch coherent context via lossless F16 -> near-lossless Q8_0.
+    // Never auto-drop to Q4_0 when Q8_0 already delivers a strong >= 16k window,
+    // because 4-bit K-cache noticeably degrades long-context recall.
+    const coherentFloor = Math.min(maxAllowedContext, 16384);
+    if (f16.ctx !== null && (q8.ctx === null || f16.ctx >= q8.ctx)) {
+      chosen = { tier: f16.tier, ctx: f16.ctx };
+    } else if (q8.ctx !== null && q8.ctx >= coherentFloor) {
+      chosen = upgradeTie({ tier: q8.tier, ctx: q8.ctx });
+    } else if (q4.ctx !== null && q4.ctx > Math.max(f16.ctx ?? 0, q8.ctx ?? 0)) {
+      chosen = upgradeTie({ tier: q4.tier, ctx: q4.ctx });
+    } else if (q8.ctx !== null) {
+      chosen = upgradeTie({ tier: q8.tier, ctx: q8.ctx });
+    } else if (f16.ctx !== null) {
+      chosen = { tier: f16.tier, ctx: f16.ctx };
     }
   } else if (goal === "max_speed") {
-    const speedFloor = Math.min(maxAllowedContext, 8192);
+    // On full GPU, lossless F16 KV avoids dequantization overhead and preserves 100% fidelity.
+    const speedCap = Math.min(maxAllowedContext, 16384);
     const minViable = Math.min(maxAllowedContext, 4096);
-    if (f16.ctx !== null && f16.ctx >= speedFloor) {
-      chosen = { tier: f16.tier, ctx: Math.min(f16.ctx, Math.min(maxAllowedContext, 16384)) };
-    } else if (q8.ctx !== null && q8.ctx >= speedFloor) {
-      chosen = upgradeTie({
-        tier: q8.tier,
-        ctx: Math.min(q8.ctx, Math.min(maxAllowedContext, 16384)),
-      });
-    } else if (q8q4.ctx !== null && q8q4.ctx >= minViable) {
-      chosen = upgradeTie({ tier: q8q4.tier, ctx: q8q4.ctx });
+    if (f16.ctx !== null && f16.ctx >= minViable) {
+      chosen = { tier: f16.tier, ctx: Math.min(f16.ctx, speedCap) };
+    } else if (q8.ctx !== null && q8.ctx >= minViable) {
+      chosen = upgradeTie({ tier: q8.tier, ctx: Math.min(q8.ctx, speedCap) });
     } else if (q4.ctx !== null && q4.ctx >= minViable) {
-      chosen = upgradeTie({ tier: q4.tier, ctx: q4.ctx });
+      chosen = upgradeTie({ tier: q4.tier, ctx: Math.min(q4.ctx, speedCap) });
     } else if (q4.ctx !== null && maxAllowedContext < 4096) {
       chosen = upgradeTie({ tier: q4.tier, ctx: q4.ctx });
     }
   } else {
-    // Balanced: preserve lossless F16 when >= 32k (or full native context) already fits;
-    // otherwise step smoothly to Q8_0/Q8_0 -> Q8_0/Q4_0 -> Q4_0/Q4_0 only when doing so unlocks context.
-    const softTarget = Math.min(maxAllowedContext, 32768);
+    // Balanced: stay on lossless F16 whenever >= 16k (or full native context) already fits;
+    // only step down to Q8_0 when F16 is cramped (< 16k) and Q8_0 unlocks meaningful context.
+    // Never use Q4_0 unless Q8_0 cannot even fit 4k.
+    const losslessComfort = Math.min(maxAllowedContext, 16384);
     const goodFloor = Math.min(maxAllowedContext, 8192);
     const minViable = Math.min(maxAllowedContext, 4096);
-    if (f16.ctx !== null && f16.ctx >= softTarget) {
+    if (f16.ctx !== null && f16.ctx >= losslessComfort) {
       chosen = { tier: f16.tier, ctx: f16.ctx };
-    } else if (q8.ctx !== null && q8.ctx >= goodFloor) {
-      chosen = upgradeTie({ tier: q8.tier, ctx: q8.ctx });
-    } else if (q8q4.ctx !== null && q8q4.ctx >= goodFloor) {
-      chosen = upgradeTie({ tier: q8q4.tier, ctx: q8q4.ctx });
-    } else if (q4.ctx !== null && q4.ctx >= minViable) {
-      chosen = upgradeTie({ tier: q4.tier, ctx: q4.ctx });
-    } else if (q8.ctx !== null && q8.ctx >= minViable) {
+    } else if (q8.ctx !== null && q8.ctx >= goodFloor && q8.ctx > (f16.ctx ?? 0)) {
       chosen = upgradeTie({ tier: q8.tier, ctx: q8.ctx });
     } else if (f16.ctx !== null && f16.ctx >= minViable) {
       chosen = { tier: f16.tier, ctx: f16.ctx };
+    } else if (q8.ctx !== null && q8.ctx >= minViable) {
+      chosen = upgradeTie({ tier: q8.tier, ctx: q8.ctx });
+    } else if (q4.ctx !== null && q4.ctx >= minViable) {
+      chosen = upgradeTie({ tier: q4.tier, ctx: q4.ctx });
     } else if (q4.ctx !== null && maxAllowedContext < 4096) {
       chosen = upgradeTie({ tier: q4.tier, ctx: q4.ctx });
     }
@@ -782,14 +980,16 @@ function trySolveFullGpu(params: {
 
 /**
  * Solves MoE placement when a Mixture-of-Experts model exceeds GPU VRAM:
- * uses `--n-gpu-layers auto --fit on` (with tuned `--fit-target`) for `balanced`/`max_context`,
- * and evaluates explicit `--n-cpu-moe` or `--cpu-moe --moe-cache-mib` for `max_speed`.
+ * uses `--n-gpu-layers auto --fit on` (with OS-safe `--fit-target`) for `balanced`/`max_context`,
+ * and evaluates explicit `--n-cpu-moe` or `--cpu-moe --moe-cache-mib` (discrete CUDA/ROCm only,
+ * sized >= 10% of CPU expert weights to prevent PCIe thrashing) for `max_speed`.
  *
  * @returns Solved MoE placement.
  */
 function solveMoeOffload(params: {
   metadata: GgufDisplayMetadata;
   layout: ResolvedTensorLayout;
+  confirmedGpus: HardwareInfo["gpus"];
   usableVram: number;
   vramTotalBytes: number;
   ramAvailableBytes: number;
@@ -798,10 +998,13 @@ function solveMoeOffload(params: {
   maxAllowedContext: number;
   ubatch: number;
   swaFull: boolean;
+  platform: NodeJS.Platform;
+  isUnifiedMetal: boolean;
 }): SolvedPlacement | null {
   const {
     metadata,
     layout,
+    confirmedGpus,
     usableVram,
     vramTotalBytes,
     goal,
@@ -809,14 +1012,23 @@ function solveMoeOffload(params: {
     maxAllowedContext,
     ubatch,
     swaFull,
+    platform,
+    isUnifiedMetal,
   } = params;
   if (usableVram < GIB) return null;
   const blockCount = layout.perLayer.length;
   const nonMoeBytes = layout.nonLayerBytes + layout.attentionBytes + layout.denseFfnBytes;
   const vramAfterNonMoe = usableVram - nonMoeBytes;
-  const fitTargetMib = computeTunedFitTargetMib(vramTotalBytes, goal);
+  const fitTargetMib = computeTunedFitTargetMib(confirmedGpus, goal, platform);
+  const isTightVram = vramTotalBytes <= 8.5 * GIB;
+  // `--moe-cache-mib` only helps discrete CUDA/ROCm cards: unified Metal shares host RAM already,
+  // and Vulkan has device buffer-size constraints with large expert caches.
+  const canUseMoeCache =
+    !isUnifiedMetal &&
+    confirmedGpus.length > 0 &&
+    confirmedGpus.every((gpu) => gpu.backend === "cuda" || gpu.backend === "rocm");
 
-  let chosenTier: KvTier = KV_TIER_Q8; // Q8_0/Q8_0 default for MoE
+  let chosenTier: KvTier = KV_TIER_Q8; // Symmetric Q8_0/Q8_0 default for spilling MoE
   let chosenCtx = Math.min(maxAllowedContext, 8192);
   let targetContextShortfall = false;
 
@@ -825,23 +1037,58 @@ function solveMoeOffload(params: {
       ? goal === "max_context"
         ? vramAfterNonMoe * 0.85
         : goal === "max_speed"
-          ? vramAfterNonMoe * 0.35
-          : vramAfterNonMoe * 0.45
+          ? vramAfterNonMoe * 0.3
+          : vramAfterNonMoe * 0.4
       : Math.max(0, usableVram * 0.35);
+
+  const avgExpertLayerBytes = blockCount > 0 ? layout.moeExpertBytes / blockCount : 0;
+  /**
+   * Keeps lossless F16 KV when F16 fits inside the KV budget AND quantizing to Q8_0 would
+   * reclaim less than 256 MiB / half an expert layer (i.e. wouldn't meaningfully keep more
+   * experts on GPU).
+   */
+  const upgradeToF16IfCheap = (ctx: number, budgetBytes: number): KvTier => {
+    const f16Bytes = estimateKvCacheBytes(metadata, ctx, KV_TIER_F16.k, KV_TIER_F16.v, {
+      microBatchSize: ubatch,
+      swaFull,
+    });
+    const q8Bytes = estimateKvCacheBytes(metadata, ctx, KV_TIER_Q8.k, KV_TIER_Q8.v, {
+      microBatchSize: ubatch,
+      swaFull,
+    });
+    const savingsThreshold =
+      avgExpertLayerBytes > 0 ? Math.min(256 * MIB, avgExpertLayerBytes * 0.5) : 256 * MIB;
+    if (f16Bytes <= budgetBytes && f16Bytes - q8Bytes < savingsThreshold) {
+      return KV_TIER_F16;
+    }
+    return KV_TIER_Q8;
+  };
 
   if (explicitCtx !== undefined) {
     const hardKvCap = vramAfterNonMoe > 0 ? vramAfterNonMoe : usableVram * 0.5;
     let matched = false;
-    for (const tier of KV_TIERS) {
-      const needed = estimateKvCacheBytes(metadata, explicitCtx, tier.k, tier.v, {
-        microBatchSize: ubatch,
-        swaFull,
-      });
-      if (needed <= hardKvCap) {
-        chosenTier = tier;
-        chosenCtx = explicitCtx;
-        matched = true;
-        break;
+    // Allow lossless F16 only when it stays within the normal KV allowance without starving experts;
+    // otherwise prefer symmetric Q8_0 -> Q4_0 across the full post-non-MoE budget.
+    const f16Needed = estimateKvCacheBytes(metadata, explicitCtx, KV_TIER_F16.k, KV_TIER_F16.v, {
+      microBatchSize: ubatch,
+      swaFull,
+    });
+    if (f16Needed <= kvAllowanceBytes) {
+      chosenTier = KV_TIER_F16;
+      chosenCtx = explicitCtx;
+      matched = true;
+    } else {
+      for (const tier of KV_TIERS.slice(1)) {
+        const needed = estimateKvCacheBytes(metadata, explicitCtx, tier.k, tier.v, {
+          microBatchSize: ubatch,
+          swaFull,
+        });
+        if (needed <= hardKvCap) {
+          chosenTier = tier;
+          chosenCtx = explicitCtx;
+          matched = true;
+          break;
+        }
       }
     }
     if (!matched) {
@@ -859,21 +1106,15 @@ function solveMoeOffload(params: {
     }
   } else if (goal === "max_context") {
     const cap = Math.min(maxAllowedContext, 262144);
-    let bestCtx = 0;
-    for (const tier of KV_TIERS) {
-      const ctx = largestFittingContext(metadata, kvAllowanceBytes, tier, cap, ubatch, swaFull);
-      if (ctx !== null && ctx > bestCtx) {
-        bestCtx = ctx;
-        chosenTier = tier;
-        chosenCtx = ctx;
-      }
-    }
-    if (bestCtx === 0) {
-      chosenTier = KV_TIER_Q4;
-      chosenCtx = Math.min(maxAllowedContext, 1024);
-    }
-  } else if (goal === "max_speed") {
-    const cap = Math.min(maxAllowedContext, 16384);
+    const coherentFloor = Math.min(maxAllowedContext, 16384);
+    const f16Ctx = largestFittingContext(
+      metadata,
+      kvAllowanceBytes,
+      KV_TIER_F16,
+      cap,
+      ubatch,
+      swaFull,
+    );
     const q8Ctx = largestFittingContext(
       metadata,
       kvAllowanceBytes,
@@ -882,37 +1123,79 @@ function solveMoeOffload(params: {
       ubatch,
       swaFull,
     );
-    if (q8Ctx !== null && q8Ctx >= Math.min(maxAllowedContext, 4096)) {
+    const q4Ctx = largestFittingContext(
+      metadata,
+      kvAllowanceBytes,
+      KV_TIER_Q4,
+      cap,
+      ubatch,
+      swaFull,
+    );
+    if (f16Ctx !== null && (q8Ctx === null || f16Ctx >= q8Ctx)) {
+      chosenTier = KV_TIER_F16;
+      chosenCtx = f16Ctx;
+    } else if (q8Ctx !== null && q8Ctx >= coherentFloor) {
+      chosenTier = KV_TIER_Q8;
+      chosenCtx = q8Ctx;
+    } else if (q4Ctx !== null && q4Ctx > Math.max(f16Ctx ?? 0, q8Ctx ?? 0)) {
+      chosenTier = KV_TIER_Q4;
+      chosenCtx = q4Ctx;
+    } else if (q8Ctx !== null) {
       chosenTier = KV_TIER_Q8;
       chosenCtx = q8Ctx;
     } else {
-      const q8q4Ctx = largestFittingContext(
+      chosenTier = KV_TIER_Q4;
+      chosenCtx = q4Ctx ?? Math.min(maxAllowedContext, 1024);
+    }
+  } else if (goal === "max_speed") {
+    const cap = Math.min(maxAllowedContext, isTightVram ? 8192 : 16384);
+    const minViable = Math.min(maxAllowedContext, 4096);
+    const q8Ctx = largestFittingContext(
+      metadata,
+      kvAllowanceBytes,
+      KV_TIER_Q8,
+      cap,
+      ubatch,
+      swaFull,
+    );
+    if (q8Ctx !== null && q8Ctx >= minViable) {
+      chosenCtx = q8Ctx;
+      chosenTier = upgradeToF16IfCheap(q8Ctx, kvAllowanceBytes);
+    } else {
+      const relaxedBudget = Math.max(kvAllowanceBytes, vramAfterNonMoe * 0.5);
+      const q8Relaxed = largestFittingContext(
         metadata,
-        Math.max(kvAllowanceBytes, vramAfterNonMoe * 0.5),
-        KV_TIER_Q8_Q4,
+        relaxedBudget,
+        KV_TIER_Q8,
         cap,
         ubatch,
         swaFull,
       );
-      if (q8q4Ctx !== null) {
-        chosenTier = KV_TIER_Q8_Q4;
-        chosenCtx = q8q4Ctx;
+      if (q8Relaxed !== null && q8Relaxed >= minViable) {
+        chosenCtx = q8Relaxed;
+        chosenTier = upgradeToF16IfCheap(q8Relaxed, relaxedBudget);
       } else {
-        chosenTier = KV_TIER_Q4;
-        chosenCtx =
-          largestFittingContext(
-            metadata,
-            Math.max(kvAllowanceBytes, vramAfterNonMoe * 0.65),
-            KV_TIER_Q4,
-            cap,
-            ubatch,
-            swaFull,
-          ) ?? Math.min(maxAllowedContext, 1024);
+        const q4Ctx = largestFittingContext(
+          metadata,
+          Math.max(kvAllowanceBytes, vramAfterNonMoe * 0.65),
+          KV_TIER_Q4,
+          cap,
+          ubatch,
+          swaFull,
+        );
+        if (q8Relaxed !== null && q8Relaxed >= (q4Ctx ?? 0)) {
+          chosenTier = KV_TIER_Q8;
+          chosenCtx = q8Relaxed;
+        } else {
+          chosenTier = KV_TIER_Q4;
+          chosenCtx = q4Ctx ?? Math.min(maxAllowedContext, 1024);
+        }
       }
     }
   } else {
-    // Balanced MoE
-    const cap = Math.min(maxAllowedContext, 32768);
+    // Balanced MoE: keep context practical (16k cap on <= 8.5 GiB GPUs, 32k on larger GPUs)
+    // so remaining VRAM stays available for GPU-resident expert layers.
+    const cap = Math.min(maxAllowedContext, isTightVram ? 16384 : 32768);
     const q8Ctx = largestFittingContext(
       metadata,
       kvAllowanceBytes,
@@ -922,8 +1205,8 @@ function solveMoeOffload(params: {
       swaFull,
     );
     if (q8Ctx !== null && q8Ctx >= Math.min(maxAllowedContext, 8192)) {
-      chosenTier = KV_TIER_Q8;
       chosenCtx = q8Ctx;
+      chosenTier = upgradeToF16IfCheap(q8Ctx, kvAllowanceBytes);
     } else {
       const relaxedBudget = vramAfterNonMoe > 0 ? vramAfterNonMoe * 0.6 : usableVram * 0.4;
       const q8Relaxed = largestFittingContext(
@@ -935,42 +1218,26 @@ function solveMoeOffload(params: {
         swaFull,
       );
       if (q8Relaxed !== null && q8Relaxed >= Math.min(maxAllowedContext, 4096)) {
-        chosenTier = KV_TIER_Q8;
         chosenCtx = q8Relaxed;
+        chosenTier = upgradeToF16IfCheap(q8Relaxed, relaxedBudget);
       } else {
-        const q8q4Ctx = largestFittingContext(
+        const q4Ctx = largestFittingContext(
           metadata,
           relaxedBudget,
-          KV_TIER_Q8_Q4,
+          KV_TIER_Q4,
           cap,
           ubatch,
           swaFull,
         );
-        if (q8q4Ctx !== null && q8q4Ctx >= Math.min(maxAllowedContext, 4096)) {
-          chosenTier = KV_TIER_Q8_Q4;
-          chosenCtx = q8q4Ctx;
+        if (q4Ctx !== null && q4Ctx >= Math.min(maxAllowedContext, 4096)) {
+          chosenTier = KV_TIER_Q4;
+          chosenCtx = q4Ctx;
+        } else if (q8Relaxed !== null && q8Relaxed >= (q4Ctx ?? 0)) {
+          chosenTier = KV_TIER_Q8;
+          chosenCtx = q8Relaxed;
         } else {
-          const q4Ctx = largestFittingContext(
-            metadata,
-            relaxedBudget,
-            KV_TIER_Q4,
-            cap,
-            ubatch,
-            swaFull,
-          );
-          if (q4Ctx !== null && q4Ctx >= Math.min(maxAllowedContext, 4096)) {
-            chosenTier = KV_TIER_Q4;
-            chosenCtx = q4Ctx;
-          } else if (q8Relaxed !== null && q8Relaxed >= (q4Ctx ?? 0)) {
-            chosenTier = KV_TIER_Q8;
-            chosenCtx = q8Relaxed;
-          } else if (q8q4Ctx !== null && q8q4Ctx >= (q4Ctx ?? 0)) {
-            chosenTier = KV_TIER_Q8_Q4;
-            chosenCtx = q8q4Ctx;
-          } else {
-            chosenTier = KV_TIER_Q4;
-            chosenCtx = q4Ctx ?? Math.min(maxAllowedContext, 512);
-          }
+          chosenTier = KV_TIER_Q4;
+          chosenCtx = q4Ctx ?? Math.min(maxAllowedContext, 512);
         }
       }
     }
@@ -1024,11 +1291,18 @@ function solveMoeOffload(params: {
   }
 
   // Max-speed mode: use explicit --n-cpu-moe or --cpu-moe + --moe-cache-mib when non-MoE + KV fit cleanly.
+  // Require at least 10% of CPU-resident expert bytes (>= 1 GiB) before enabling `--moe-cache-mib`
+  // so small caches never cause PCIe miss-thrashing, and keep `--moe-cache-cpu-share` at llama.cpp's 0.00 default.
+  const minUsefulCacheBytes = (remainingCpuExpertBytes: number): number =>
+    Math.max(1024 * MIB, Math.round(remainingCpuExpertBytes * 0.1));
+
   if (goal === "max_speed" && vramAfterNonMoe > kvBytes && blockCount > 0) {
     if (gpuExpertLayers >= 2 && nCpuMoe > 0 && nCpuMoe < blockCount) {
       const leftoverForCache = Math.max(0, spareVramForExperts - gpuExpertBytes);
       const cacheMib =
-        leftoverForCache >= 512 * MIB ? Math.floor(leftoverForCache / MIB / 128) * 128 : 0;
+        canUseMoeCache && leftoverForCache >= minUsefulCacheBytes(cpuExpertBytes)
+          ? Math.floor(leftoverForCache / MIB / 128) * 128
+          : 0;
       const cacheBytes = cacheMib * MIB;
       return {
         strategy: "moe_explicit_offload",
@@ -1038,7 +1312,7 @@ function solveMoeOffload(params: {
         cpuMoe: false,
         nCpuMoe,
         moeCacheMib: cacheMib,
-        moeCacheCpuShare: cacheMib > 0 ? 0.25 : 0,
+        moeCacheCpuShare: 0,
         contextSize: chosenCtx,
         kvTier: chosenTier,
         flashAttn: chosenTier.flashAttn,
@@ -1051,12 +1325,16 @@ function solveMoeOffload(params: {
         ...(targetContextShortfall ? { targetContextShortfall: true } : {}),
         strategyDetail:
           cacheMib > 0
-            ? `Explicit MoE placement: kept all attention/KV + top ${gpuExpertLayers} expert layers on GPU (--n-cpu-moe ${nCpuMoe}) plus a ${cacheMib} MiB hot expert cache.`
+            ? `Explicit MoE placement: kept all attention/KV + top ${gpuExpertLayers} expert layers on GPU (--n-cpu-moe ${nCpuMoe}) plus a ${cacheMib} MiB GPU expert cache.`
             : `Explicit MoE placement: kept all attention/KV + top ${gpuExpertLayers} of ${blockCount} expert layers on GPU (--n-cpu-moe ${nCpuMoe}).`,
       };
     }
 
-    if (nCpuMoe > 0 && spareVramForExperts >= 1024 * MIB) {
+    if (
+      nCpuMoe > 0 &&
+      canUseMoeCache &&
+      spareVramForExperts >= minUsefulCacheBytes(layout.moeExpertBytes)
+    ) {
       const cacheMib = Math.floor(spareVramForExperts / MIB / 128) * 128;
       const cacheBytes = cacheMib * MIB;
       return {
@@ -1067,7 +1345,7 @@ function solveMoeOffload(params: {
         cpuMoe: true,
         nCpuMoe: 0,
         moeCacheMib: cacheMib,
-        moeCacheCpuShare: 0.25,
+        moeCacheCpuShare: 0,
         contextSize: chosenCtx,
         kvTier: chosenTier,
         flashAttn: chosenTier.flashAttn,
@@ -1144,64 +1422,116 @@ function trySolveDenseNCpuFfn(params: {
 
   let chosenTier: KvTier | null = null;
   let chosenCtx: number | null = null;
+  const avgFfnLayerBytes = blockCount > 0 ? layout.denseFfnBytes / blockCount : 0;
+
+  const upgradeFfnKvToF16IfCheap = (ctx: number, budgetBytes: number): KvTier => {
+    const f16Bytes = estimateKvCacheBytes(metadata, ctx, KV_TIER_F16.k, KV_TIER_F16.v, {
+      microBatchSize: ubatch,
+      swaFull,
+    });
+    const q8Bytes = estimateKvCacheBytes(metadata, ctx, KV_TIER_Q8.k, KV_TIER_Q8.v, {
+      microBatchSize: ubatch,
+      swaFull,
+    });
+    if (f16Bytes <= budgetBytes && f16Bytes - q8Bytes < avgFfnLayerBytes) {
+      return KV_TIER_F16;
+    }
+    return KV_TIER_Q8;
+  };
 
   if (explicitCtx !== undefined) {
-    // Dense weights already overflow VRAM here, so start at Q8_0 rather than letting F16 KV starve GPU FFN layers.
-    for (const tier of KV_TIERS.slice(1)) {
-      const kvBytes = estimateKvCacheBytes(metadata, explicitCtx, tier.k, tier.v, {
-        microBatchSize: ubatch,
-        swaFull,
-      });
-      if (kvBytes <= budgetForFfnAndKv) {
-        chosenTier = tier;
-        chosenCtx = explicitCtx;
-        break;
+    const f16Bytes = estimateKvCacheBytes(metadata, explicitCtx, KV_TIER_F16.k, KV_TIER_F16.v, {
+      microBatchSize: ubatch,
+      swaFull,
+    });
+    const q8Bytes = estimateKvCacheBytes(metadata, explicitCtx, KV_TIER_Q8.k, KV_TIER_Q8.v, {
+      microBatchSize: ubatch,
+      swaFull,
+    });
+    if (f16Bytes <= budgetForFfnAndKv && f16Bytes - q8Bytes < avgFfnLayerBytes) {
+      chosenTier = KV_TIER_F16;
+      chosenCtx = explicitCtx;
+    } else {
+      for (const tier of KV_TIERS.slice(1)) {
+        const kvBytes = estimateKvCacheBytes(metadata, explicitCtx, tier.k, tier.v, {
+          microBatchSize: ubatch,
+          swaFull,
+        });
+        if (kvBytes <= budgetForFfnAndKv) {
+          chosenTier = tier;
+          chosenCtx = explicitCtx;
+          break;
+        }
       }
     }
     if (!chosenTier || chosenCtx === null) return null;
   } else if (goal === "max_context") {
     const kvBudget = budgetForFfnAndKv * 0.78;
     const cap = Math.min(maxAllowedContext, 131072);
-    let bestCtx = 0;
-    for (const tier of KV_TIERS) {
-      const ctx = largestFittingContext(metadata, kvBudget, tier, cap, ubatch, swaFull);
-      if (ctx !== null && ctx > bestCtx) {
-        bestCtx = ctx;
-        chosenTier = tier;
-        chosenCtx = ctx;
-      }
+    const coherentFloor = Math.min(maxAllowedContext, 16384);
+    const f16Ctx = largestFittingContext(metadata, kvBudget, KV_TIER_F16, cap, ubatch, swaFull);
+    const q8Ctx = largestFittingContext(metadata, kvBudget, KV_TIER_Q8, cap, ubatch, swaFull);
+    const q4Ctx = largestFittingContext(metadata, kvBudget, KV_TIER_Q4, cap, ubatch, swaFull);
+    if (f16Ctx !== null && (q8Ctx === null || f16Ctx >= q8Ctx)) {
+      chosenTier = KV_TIER_F16;
+      chosenCtx = f16Ctx;
+    } else if (q8Ctx !== null && q8Ctx >= coherentFloor) {
+      chosenTier = KV_TIER_Q8;
+      chosenCtx = q8Ctx;
+    } else if (q4Ctx !== null && q4Ctx > Math.max(f16Ctx ?? 0, q8Ctx ?? 0)) {
+      chosenTier = KV_TIER_Q4;
+      chosenCtx = q4Ctx;
+    } else if (q8Ctx !== null) {
+      chosenTier = KV_TIER_Q8;
+      chosenCtx = q8Ctx;
+    } else if (f16Ctx !== null) {
+      chosenTier = KV_TIER_F16;
+      chosenCtx = f16Ctx;
     }
     if (!chosenTier || chosenCtx === null) return null;
   } else {
-    const kvShare = goal === "max_speed" ? 0.35 : 0.45;
+    const kvShare = goal === "max_speed" ? 0.3 : 0.4;
     const cap =
       goal === "max_speed" ? Math.min(maxAllowedContext, 8192) : Math.min(maxAllowedContext, 16384);
     const preferredBudget = budgetForFfnAndKv * kvShare;
     const floorCtx = Math.min(maxAllowedContext, 4096);
 
-    for (const tier of KV_TIERS.slice(1)) {
-      const ctx = largestFittingContext(metadata, preferredBudget, tier, cap, ubatch, swaFull);
-      if (ctx !== null && ctx >= floorCtx) {
-        chosenTier = tier;
-        chosenCtx = ctx;
-        break;
-      }
-    }
-    if (!chosenTier || chosenCtx === null) {
-      // Relax KV share if model is tight so we still preserve a practical context window.
-      for (const tier of KV_TIERS.slice(1)) {
-        const ctx = largestFittingContext(
+    const q8Ctx = largestFittingContext(
+      metadata,
+      preferredBudget,
+      KV_TIER_Q8,
+      cap,
+      ubatch,
+      swaFull,
+    );
+    if (q8Ctx !== null && q8Ctx >= floorCtx) {
+      chosenCtx = q8Ctx;
+      chosenTier = upgradeFfnKvToF16IfCheap(q8Ctx, preferredBudget);
+    } else {
+      const relaxedBudget = budgetForFfnAndKv * 0.85;
+      const q8Relaxed = largestFittingContext(
+        metadata,
+        relaxedBudget,
+        KV_TIER_Q8,
+        cap,
+        ubatch,
+        swaFull,
+      );
+      if (q8Relaxed !== null && q8Relaxed >= Math.min(maxAllowedContext, 2048)) {
+        chosenCtx = q8Relaxed;
+        chosenTier = upgradeFfnKvToF16IfCheap(q8Relaxed, relaxedBudget);
+      } else {
+        const q4Relaxed = largestFittingContext(
           metadata,
-          budgetForFfnAndKv * 0.85,
-          tier,
+          relaxedBudget,
+          KV_TIER_Q4,
           cap,
           ubatch,
           swaFull,
         );
-        if (ctx !== null && ctx >= Math.min(maxAllowedContext, 2048)) {
-          chosenTier = tier;
-          chosenCtx = ctx;
-          break;
+        if (q4Relaxed !== null && q4Relaxed >= Math.min(maxAllowedContext, 2048)) {
+          chosenTier = KV_TIER_Q4;
+          chosenCtx = q4Relaxed;
         }
       }
     }
@@ -1230,6 +1560,15 @@ function trySolveDenseNCpuFfn(params: {
   const nCpuFfn = Math.max(0, blockCount - gpuFfnLayers);
   if (nCpuFfn <= 0) return null; // Everything fits; handled by full_gpu
 
+  // Cap `--n-cpu-ffn` to narrow overflows (<= 8 layers and <= 25% of blocks). Larger spills
+  // suffer severe per-layer GPU↔CPU synchronization overhead and run faster with contiguous
+  // layer offloading (`dense_auto_fit` / `--n-gpu-layers auto --fit on`).
+  const maxAllowedCpuFfn = Math.min(
+    MAX_DENSE_N_CPU_FFN_LAYERS,
+    Math.max(1, Math.ceil(blockCount * MAX_DENSE_N_CPU_FFN_FRACTION)),
+  );
+  if (nCpuFfn > maxAllowedCpuFfn) return null;
+
   const cpuFfnBytes = Math.max(0, layout.denseFfnBytes - gpuFfnBytes);
 
   return {
@@ -1255,8 +1594,283 @@ function trySolveDenseNCpuFfn(params: {
 }
 
 /**
- * Solves layer-by-layer partial GPU offload (`0 < gpuLayers < blockCount`) when a
- * dense model is far larger than VRAM (e.g. a 70B model on a 16–24 GiB card).
+ * Solves contiguous dense layer auto-fit (`--n-gpu-layers auto --fit on`) when a dense
+ * model exceeds VRAM by more than a narrow `--n-cpu-ffn` overflow.
+ *
+ * Delegating exact layer counting to `llama-server`'s `llama_params_fit` measures the real
+ * backend compute graph and KV buffers on the device, packing the maximum contiguous suffix
+ * of layers into VRAM with a single CPU→GPU handoff per token (avoiding per-layer sync
+ * ping-pong and static estimation waste).
+ *
+ * @returns Solved `dense_auto_fit` placement, or `null` when not even 1 contiguous layer fits.
+ */
+function trySolveDenseAutoFit(params: {
+  metadata: GgufDisplayMetadata;
+  layout: ResolvedTensorLayout;
+  confirmedGpus: HardwareInfo["gpus"];
+  usableVram: number;
+  vramTotalBytes: number;
+  ramAvailableBytes: number;
+  goal: OptimizationGoal;
+  explicitCtx: number | undefined;
+  maxAllowedContext: number;
+  ubatch: number;
+  swaFull: boolean;
+  platform: NodeJS.Platform;
+}): SolvedPlacement | null {
+  const {
+    metadata,
+    layout,
+    confirmedGpus,
+    usableVram,
+    vramTotalBytes,
+    ramAvailableBytes,
+    goal,
+    explicitCtx,
+    maxAllowedContext,
+    ubatch,
+    swaFull,
+    platform,
+  } = params;
+  const blockCount = layout.perLayer.length;
+  if (blockCount <= 0 || usableVram < GIB) return null;
+
+  const isTightVram = vramTotalBytes <= 8.5 * GIB;
+  const fitTargetMib = computeTunedFitTargetMib(confirmedGpus, goal, platform);
+  const avgLayerBytes =
+    blockCount > 0 ? Math.max(1, (layout.totalModelBytes - layout.nonLayerBytes) / blockCount) : 0;
+
+  // For spilling dense models, every extra MiB of VRAM spent on KV cache pushes dense
+  // weights read on EVERY token onto slow system RAM. Keep balanced/max_speed windows lean
+  // on <= 8.5 GiB GPUs, and only quantize KV from F16 -> Q8_0 when it buys >= 1 GPU layer.
+  const targetCap =
+    goal === "max_context"
+      ? Math.min(maxAllowedContext, 131072)
+      : goal === "max_speed"
+        ? Math.min(maxAllowedContext, isTightVram ? 4096 : 8192)
+        : Math.min(maxAllowedContext, isTightVram ? 8192 : 16384);
+
+  const kvVramCap =
+    goal === "max_context"
+      ? usableVram * 0.45
+      : goal === "max_speed"
+        ? usableVram * 0.16
+        : usableVram * 0.22;
+
+  let chosenTier: KvTier = KV_TIER_Q8;
+  let chosenCtx = Math.min(maxAllowedContext, 4096);
+  let targetContextShortfall = false;
+
+  if (explicitCtx !== undefined) {
+    const hardKvCap = usableVram * 0.65;
+    const f16Needed = estimateKvCacheBytes(metadata, explicitCtx, KV_TIER_F16.k, KV_TIER_F16.v, {
+      microBatchSize: ubatch,
+      swaFull,
+    });
+    const q8Needed = estimateKvCacheBytes(metadata, explicitCtx, KV_TIER_Q8.k, KV_TIER_Q8.v, {
+      microBatchSize: ubatch,
+      swaFull,
+    });
+    if (f16Needed <= kvVramCap && f16Needed - q8Needed < avgLayerBytes) {
+      chosenTier = KV_TIER_F16;
+      chosenCtx = explicitCtx;
+    } else if (q8Needed <= hardKvCap) {
+      chosenTier = KV_TIER_Q8;
+      chosenCtx = explicitCtx;
+    } else {
+      const q4Needed = estimateKvCacheBytes(metadata, explicitCtx, KV_TIER_Q4.k, KV_TIER_Q4.v, {
+        microBatchSize: ubatch,
+        swaFull,
+      });
+      if (q4Needed <= hardKvCap) {
+        chosenTier = KV_TIER_Q4;
+        chosenCtx = explicitCtx;
+      } else {
+        chosenTier = KV_TIER_Q4;
+        chosenCtx =
+          largestFittingContext(metadata, hardKvCap, KV_TIER_Q4, explicitCtx, ubatch, swaFull) ??
+          Math.min(maxAllowedContext, 512);
+        targetContextShortfall = chosenCtx < explicitCtx;
+      }
+    }
+  } else if (goal === "max_context") {
+    const coherentFloor = Math.min(maxAllowedContext, 16384);
+    const f16Ctx = largestFittingContext(
+      metadata,
+      kvVramCap,
+      KV_TIER_F16,
+      targetCap,
+      ubatch,
+      swaFull,
+    );
+    const q8Ctx = largestFittingContext(
+      metadata,
+      kvVramCap,
+      KV_TIER_Q8,
+      targetCap,
+      ubatch,
+      swaFull,
+    );
+    const q4Ctx = largestFittingContext(
+      metadata,
+      kvVramCap,
+      KV_TIER_Q4,
+      targetCap,
+      ubatch,
+      swaFull,
+    );
+    if (f16Ctx !== null && (q8Ctx === null || f16Ctx >= q8Ctx)) {
+      chosenTier = KV_TIER_F16;
+      chosenCtx = f16Ctx;
+    } else if (q8Ctx !== null && q8Ctx >= coherentFloor) {
+      chosenTier = KV_TIER_Q8;
+      chosenCtx = q8Ctx;
+    } else if (q4Ctx !== null && q4Ctx > Math.max(f16Ctx ?? 0, q8Ctx ?? 0)) {
+      chosenTier = KV_TIER_Q4;
+      chosenCtx = q4Ctx;
+    } else if (q8Ctx !== null) {
+      chosenTier = KV_TIER_Q8;
+      chosenCtx = q8Ctx;
+    } else {
+      chosenTier = KV_TIER_Q4;
+      chosenCtx = q4Ctx ?? Math.min(maxAllowedContext, 1024);
+    }
+  } else {
+    const q8Ctx = largestFittingContext(
+      metadata,
+      kvVramCap,
+      KV_TIER_Q8,
+      targetCap,
+      ubatch,
+      swaFull,
+    );
+    if (q8Ctx !== null && q8Ctx >= Math.min(maxAllowedContext, 4096)) {
+      chosenCtx = q8Ctx;
+      const f16AtCtx = estimateKvCacheBytes(metadata, q8Ctx, KV_TIER_F16.k, KV_TIER_F16.v, {
+        microBatchSize: ubatch,
+        swaFull,
+      });
+      const q8AtCtx = estimateKvCacheBytes(metadata, q8Ctx, KV_TIER_Q8.k, KV_TIER_Q8.v, {
+        microBatchSize: ubatch,
+        swaFull,
+      });
+      chosenTier =
+        f16AtCtx <= kvVramCap && f16AtCtx - q8AtCtx < avgLayerBytes ? KV_TIER_F16 : KV_TIER_Q8;
+    } else {
+      const relaxedCap = usableVram * 0.35;
+      const q8Relaxed = largestFittingContext(
+        metadata,
+        relaxedCap,
+        KV_TIER_Q8,
+        targetCap,
+        ubatch,
+        swaFull,
+      );
+      if (q8Relaxed !== null && q8Relaxed >= Math.min(maxAllowedContext, 2048)) {
+        chosenTier = KV_TIER_Q8;
+        chosenCtx = q8Relaxed;
+      } else {
+        const q4Relaxed = largestFittingContext(
+          metadata,
+          relaxedCap,
+          KV_TIER_Q4,
+          targetCap,
+          ubatch,
+          swaFull,
+        );
+        if (q8Relaxed !== null && q8Relaxed >= (q4Relaxed ?? 0)) {
+          chosenTier = KV_TIER_Q8;
+          chosenCtx = q8Relaxed;
+        } else {
+          chosenTier = KV_TIER_Q4;
+          chosenCtx = q4Relaxed ?? Math.min(maxAllowedContext, 512);
+        }
+      }
+    }
+  }
+
+  const totalKvBytes = estimateKvCacheBytes(metadata, chosenCtx, chosenTier.k, chosenTier.v, {
+    microBatchSize: ubatch,
+    swaFull,
+  });
+  const kvPerLayer = totalKvBytes / blockCount;
+  const outputHeadBytes = Math.round(layout.nonLayerBytes * 0.5);
+  if (usableVram <= outputHeadBytes) return null;
+
+  // Estimate contiguous GPU suffix layers matching llama_params_fit's placement order.
+  let estGpuLayers = 0;
+  let estGpuWeightBytes = outputHeadBytes;
+  let estGpuKvBytes = 0;
+  for (let i = blockCount - 1; i >= 0; i--) {
+    const layer = layout.perLayer[i];
+    if (!layer) continue;
+    const layerRaw = layer.attentionBytes + layer.denseFfnBytes + layer.moeExpertBytes;
+    if (estGpuWeightBytes + layerRaw + estGpuKvBytes + kvPerLayer <= usableVram) {
+      estGpuWeightBytes += layerRaw;
+      estGpuKvBytes += kvPerLayer;
+      estGpuLayers += 1;
+    } else {
+      break;
+    }
+  }
+
+  if (estGpuLayers <= 0) return null;
+  if (estGpuLayers >= blockCount) estGpuLayers = blockCount - 1;
+
+  const estRamWeightBytes = Math.max(0, layout.totalModelBytes - estGpuWeightBytes);
+  const gpuShare = estGpuLayers / blockCount;
+  const cpuShare = 1 - gpuShare;
+
+  // Ensure CPU KV slice also fits in host RAM when auto-sizing.
+  const ramOverhead = Math.min(2 * GIB, Math.max(512 * MIB, estRamWeightBytes * 0.05));
+  const maxKvCapRam = Math.max(0, ramAvailableBytes - estRamWeightBytes - ramOverhead);
+  if (explicitCtx === undefined && totalKvBytes * cpuShare > maxKvCapRam && maxKvCapRam > 0) {
+    const maxRamTotalKv = maxKvCapRam / Math.max(0.05, cpuShare);
+    const shrunk = largestFittingContext(
+      metadata,
+      maxRamTotalKv,
+      chosenTier,
+      chosenCtx,
+      ubatch,
+      swaFull,
+    );
+    if (shrunk !== null && shrunk < chosenCtx) {
+      chosenCtx = shrunk;
+    }
+  }
+
+  const finalTotalKv = estimateKvCacheBytes(metadata, chosenCtx, chosenTier.k, chosenTier.v, {
+    microBatchSize: ubatch,
+    swaFull,
+  });
+
+  return {
+    strategy: "dense_auto_fit",
+    gpuLayers: "auto",
+    fit: "on",
+    ...(fitTargetMib !== undefined ? { fitTargetMib } : {}),
+    nCpuFfn: 0,
+    cpuMoe: false,
+    nCpuMoe: 0,
+    moeCacheMib: 0,
+    moeCacheCpuShare: 0,
+    contextSize: chosenCtx,
+    kvTier: chosenTier,
+    flashAttn: chosenTier.flashAttn,
+    vramWeightsBytes: Math.round(estGpuWeightBytes),
+    vramKvCacheBytes: Math.round(finalTotalKv * gpuShare),
+    ramWeightsBytes: Math.round(estRamWeightBytes),
+    ramKvCacheBytes: Math.round(finalTotalKv * cpuShare),
+    ramCompanionBytes: 0,
+    usedGpu: true,
+    ...(targetContextShortfall ? { targetContextShortfall: true } : {}),
+    strategyDetail: `Dense Auto-Fit (~${estGpuLayers} of ${blockCount} contiguous layers on GPU, ~${formatBytes(estRamWeightBytes)} in RAM) — single CPU→GPU handoff with exact VRAM fitting.`,
+  };
+}
+
+/**
+ * Solves layer-by-layer partial GPU offload (`0 < gpuLayers < blockCount`) as a fallback
+ * when `--fit` cannot be used (e.g. very small < 1 GiB usable VRAM).
  *
  * Reserves per-layer KV cache before counting layers so context never collapses.
  *
@@ -1287,12 +1901,7 @@ function trySolveDensePartialGpu(params: {
   const blockCount = layout.perLayer.length;
   if (blockCount <= 0 || usableVram <= 0) return null;
 
-  const kvTier: KvTier =
-    goal === "max_context"
-      ? KV_TIER_Q4
-      : explicitCtx !== undefined && explicitCtx >= 32768
-        ? KV_TIER_Q8_Q4
-        : KV_TIER_Q8;
+  const kvTier: KvTier = goal === "max_context" ? KV_TIER_Q4 : KV_TIER_Q8;
 
   const targetCtx =
     explicitCtx ??
@@ -1306,13 +1915,18 @@ function trySolveDensePartialGpu(params: {
     swaFull,
   });
   const kvPerLayer = kvAtTarget / blockCount;
+  // In llama.cpp partial offload (`0 < ngl < blockCount`), `output.weight` (~half of non-layer
+  // tensors) is offloaded alongside the suffix GPU layers while `token_embd` remains on CPU.
+  const outputHeadBytes = Math.round(layout.nonLayerBytes * 0.5);
+  const vramAfterOutputHead = usableVram - outputHeadBytes;
+  if (vramAfterOutputHead <= 0) return null;
 
   // Walk from the last block backwards (matching llama.cpp's suffix offload order).
-  // Account for ~1.06 safety padding on partial layer buffers to prevent CUDA allocation spikes,
+  // Account for ~1.06 safety padding on partial layer buffers to prevent allocation spikes,
   // while keeping unpadded raw bytes for accurate VRAM/RAM budget reporting.
   let gpuLayers = 0;
-  let paddedGpuWeightBytes = 0;
-  let rawGpuWeightBytes = 0;
+  let paddedGpuWeightBytes = outputHeadBytes;
+  let rawGpuWeightBytes = outputHeadBytes;
   let gpuKvBytes = 0;
   for (let i = blockCount - 1; i >= 0; i--) {
     const layer = layout.perLayer[i];
@@ -1451,33 +2065,34 @@ function solveCpuOnly(params: {
     ramAvailableBytes - layout.totalModelBytes - companionBytes - cpuScratchBytes,
   );
 
-  // On CPU, F16 KV avoids software dequantization latency unless RAM is tight or max_context needs Q8_0.
+  // On CPU, F16 KV avoids software dequantization overhead unless RAM is tight or max_context
+  // needs quantized KV. Quantized V cache (`q8_0`/`q4_0`) strictly requires `--flash-attn on`.
   const f16Tier = KV_TIER_F16;
   const q8Tier = KV_TIER_Q8;
+  const q4Tier = KV_TIER_Q4;
 
   let chosenTier: KvTier = f16Tier;
-  let chosenCtx: number;
+  let chosenCtx = Math.min(maxAllowedContext, 512);
   let targetContextShortfall = false;
 
   if (explicitCtx !== undefined) {
-    const f16Bytes = estimateKvCacheBytes(metadata, explicitCtx, f16Tier.k, f16Tier.v, {
-      microBatchSize: ubatch,
-      swaFull,
-    });
-    const q8Bytes = estimateKvCacheBytes(metadata, explicitCtx, q8Tier.k, q8Tier.v, {
-      microBatchSize: ubatch,
-      swaFull,
-    });
-    if (f16Bytes <= ramForKv) {
-      chosenTier = f16Tier;
-      chosenCtx = explicitCtx;
-    } else if (q8Bytes <= ramForKv) {
-      chosenTier = q8Tier;
-      chosenCtx = explicitCtx;
-    } else {
-      chosenTier = q8Tier;
+    let matched = false;
+    for (const tier of KV_TIERS) {
+      const needed = estimateKvCacheBytes(metadata, explicitCtx, tier.k, tier.v, {
+        microBatchSize: ubatch,
+        swaFull,
+      });
+      if (needed <= ramForKv) {
+        chosenTier = tier;
+        chosenCtx = explicitCtx;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      chosenTier = q4Tier;
       chosenCtx =
-        largestFittingContext(metadata, ramForKv, q8Tier, explicitCtx, ubatch, swaFull) ??
+        largestFittingContext(metadata, ramForKv, q4Tier, explicitCtx, ubatch, swaFull) ??
         Math.min(maxAllowedContext, 512);
       targetContextShortfall = chosenCtx < explicitCtx;
     }
@@ -1490,16 +2105,40 @@ function solveCpuOnly(params: {
           : Math.min(maxAllowedContext, 32768);
     const f16Ctx = largestFittingContext(metadata, ramForKv, f16Tier, cap, ubatch, swaFull);
     const q8Ctx = largestFittingContext(metadata, ramForKv, q8Tier, cap, ubatch, swaFull);
+    const q4Ctx = largestFittingContext(metadata, ramForKv, q4Tier, cap, ubatch, swaFull);
 
-    if (goal === "max_context" && q8Ctx !== null && q8Ctx > (f16Ctx ?? 0)) {
-      chosenTier = q8Tier;
-      chosenCtx = q8Ctx;
+    if (goal === "max_context") {
+      const coherentFloor = Math.min(maxAllowedContext, 16384);
+      if (f16Ctx !== null && (q8Ctx === null || f16Ctx >= q8Ctx)) {
+        chosenTier = f16Tier;
+        chosenCtx = f16Ctx;
+      } else if (q8Ctx !== null && q8Ctx >= coherentFloor) {
+        chosenTier = q8Tier;
+        chosenCtx = q8Ctx;
+      } else if (q4Ctx !== null && q4Ctx > Math.max(f16Ctx ?? 0, q8Ctx ?? 0)) {
+        chosenTier = q4Tier;
+        chosenCtx = q4Ctx;
+      } else if (q8Ctx !== null && q8Ctx > (f16Ctx ?? 0)) {
+        chosenTier = q8Tier;
+        chosenCtx = q8Ctx;
+      } else {
+        chosenTier = f16Tier;
+        chosenCtx = f16Ctx ?? Math.min(maxAllowedContext, 512);
+      }
     } else if (f16Ctx !== null && f16Ctx >= Math.min(maxAllowedContext, 4096)) {
       chosenTier = f16Tier;
       chosenCtx = f16Ctx;
     } else if (q8Ctx !== null && q8Ctx > (f16Ctx ?? 0)) {
       chosenTier = q8Tier;
       chosenCtx = q8Ctx;
+    } else if (
+      f16Ctx === null &&
+      q8Ctx === null &&
+      q4Ctx !== null &&
+      q4Ctx >= Math.min(maxAllowedContext, 512)
+    ) {
+      chosenTier = q4Tier;
+      chosenCtx = q4Ctx;
     } else {
       chosenTier = f16Tier;
       chosenCtx = f16Ctx ?? Math.min(maxAllowedContext, 512);
@@ -1522,7 +2161,7 @@ function solveCpuOnly(params: {
     moeCacheCpuShare: 0,
     contextSize: chosenCtx,
     kvTier: chosenTier,
-    flashAttn: chosenTier.k === "f16" && chosenTier.v === "f16" ? "off" : "auto",
+    flashAttn: chosenTier.flashAttn,
     vramWeightsBytes: 0,
     vramKvCacheBytes: 0,
     ramWeightsBytes: layout.totalModelBytes,
@@ -1542,6 +2181,7 @@ function solveCpuOnly(params: {
 interface PlacementSolveContext {
   metadata: GgufDisplayMetadata;
   layout: ResolvedTensorLayout;
+  confirmedGpus: HardwareInfo["gpus"];
   hasGpu: boolean;
   confirmedGpuCount: number;
   vramTotalBytes: number;
@@ -1557,6 +2197,8 @@ interface PlacementSolveContext {
   loraEffectiveBytes: number;
   draftEffectiveBytes: number;
   preferredImageMaxTokens: number | undefined;
+  platform: NodeJS.Platform;
+  isUnifiedMetal: boolean;
 }
 
 /**
@@ -1581,6 +2223,7 @@ function solvePlacementForMmproj(
   const {
     metadata,
     layout,
+    confirmedGpus,
     hasGpu,
     confirmedGpuCount,
     vramTotalBytes,
@@ -1596,17 +2239,18 @@ function solvePlacementForMmproj(
     loraEffectiveBytes,
     draftEffectiveBytes,
     preferredImageMaxTokens,
+    platform,
+    isUnifiedMetal,
   } = ctx;
 
-  const baseBatchSize = hasGpu ? (vramTotalBytes < 4 * GIB ? 1024 : 2048) : 512;
-  const baseMicroBatchSize = hasGpu ? (vramTotalBytes < 4 * GIB ? 256 : 512) : 128;
+  const baseBatch = resolveBaseBatchSizes(hasGpu, vramTotalBytes, ramAvailableBytes);
   const activeVision = metadata.hasVisionEncoder && loadMmproj;
   const imageBudget = activeVision
     ? (preferredImageMaxTokens ?? DEFAULT_IMAGE_MAX_TOKENS)
     : undefined;
   const flooredBatch = applyImageTokenBatchFloor(
-    baseBatchSize,
-    baseMicroBatchSize,
+    baseBatch.batchSize,
+    baseBatch.microBatchSize,
     imageBudget,
     metadata.architecture,
   );
@@ -1643,7 +2287,7 @@ function solvePlacementForMmproj(
       goal === "max_context" &&
       explicitCtx === undefined &&
       fullGpuCandidate !== null &&
-      fullGpuCandidate.contextSize < Math.min(maxAllowedContext, 16384);
+      fullGpuCandidate.contextSize < Math.min(maxAllowedContext, 32768);
 
     if (fullGpuCandidate && !maxCtxNeedsMoreRoom) {
       solved = fullGpuCandidate;
@@ -1653,6 +2297,7 @@ function solvePlacementForMmproj(
         spilledCandidate = solveMoeOffload({
           metadata,
           layout,
+          confirmedGpus,
           usableVram,
           vramTotalBytes,
           ramAvailableBytes,
@@ -1661,6 +2306,8 @@ function solvePlacementForMmproj(
           maxAllowedContext,
           ubatch: flooredBatch.microBatchSize,
           swaFull,
+          platform,
+          isUnifiedMetal,
         });
       } else {
         spilledCandidate =
@@ -1673,6 +2320,20 @@ function solvePlacementForMmproj(
             maxAllowedContext,
             ubatch: flooredBatch.microBatchSize,
             swaFull,
+          }) ??
+          trySolveDenseAutoFit({
+            metadata,
+            layout,
+            confirmedGpus,
+            usableVram,
+            vramTotalBytes,
+            ramAvailableBytes,
+            goal,
+            explicitCtx,
+            maxAllowedContext,
+            ubatch: flooredBatch.microBatchSize,
+            swaFull,
+            platform,
           }) ??
           trySolveDensePartialGpu({
             metadata,
@@ -1700,7 +2361,13 @@ function solvePlacementForMmproj(
   }
 
   if (!solved) {
-    const cpuFloored = applyImageTokenBatchFloor(512, 128, imageBudget, metadata.architecture);
+    const cpuBaseBatch = resolveBaseBatchSizes(false, 0, ramAvailableBytes);
+    const cpuFloored = applyImageTokenBatchFloor(
+      cpuBaseBatch.batchSize,
+      cpuBaseBatch.microBatchSize,
+      imageBudget,
+      metadata.architecture,
+    );
     solved = solveCpuOnly({
       metadata,
       layout,
@@ -1872,7 +2539,13 @@ export function analyzeAndOptimizeLoadConfig(
     metadata.hasAudioEncoder ||
     Boolean(currentCfg?.mmProjPath?.trim());
 
-  const vramReserveBytes = computeVramReserveBytes(confirmedGpus);
+  // On Apple Silicon unified memory, GPU-allocated weights/KV/companions share host RAM.
+  const isUnifiedMetal =
+    platform === "darwin" &&
+    confirmedGpus.some((gpu) => gpu.backend === "metal") &&
+    vramTotalBytes >= ramTotalBytes * 0.5;
+
+  const vramReserveBytes = computeVramReserveBytes(confirmedGpus, platform);
   const mmprojEffectiveBytes =
     loadMmproj && (options.mmprojBytes ?? 0) > 0
       ? Math.round((options.mmprojBytes ?? 0) * 1.15)
@@ -1885,6 +2558,7 @@ export function analyzeAndOptimizeLoadConfig(
   const solveContext: PlacementSolveContext = {
     metadata,
     layout,
+    confirmedGpus,
     hasGpu,
     confirmedGpuCount: confirmedGpus.length,
     vramTotalBytes,
@@ -1900,6 +2574,8 @@ export function analyzeAndOptimizeLoadConfig(
     loraEffectiveBytes,
     draftEffectiveBytes,
     preferredImageMaxTokens,
+    platform,
+    isUnifiedMetal,
   };
 
   const { solved, imageBudget, vramComputeBytes, vramCompanionBytes } = solvePlacementForMmproj(
@@ -1910,10 +2586,9 @@ export function analyzeAndOptimizeLoadConfig(
 
   // Final batch sizes matching the actual execution regime (GPU vs CPU-only), clamped so
   // batch sizes never exceed the chosen context window (before Gemma 4's vision ubatch floor).
-  const rawBaseBatch = solved.usedGpu ? (vramTotalBytes < 4 * GIB ? 1024 : 2048) : 512;
-  const rawBaseUbatch = solved.usedGpu ? (vramTotalBytes < 4 * GIB ? 256 : 512) : 128;
-  const finalBaseBatch = Math.min(solved.contextSize, rawBaseBatch);
-  const finalBaseUbatch = Math.min(finalBaseBatch, rawBaseUbatch);
+  const rawBaseBatch = resolveBaseBatchSizes(solved.usedGpu, vramTotalBytes, ramAvailableBytes);
+  const finalBaseBatch = Math.min(solved.contextSize, rawBaseBatch.batchSize);
+  const finalBaseUbatch = Math.min(finalBaseBatch, rawBaseBatch.microBatchSize);
   const finalBatch = applyImageTokenBatchFloor(
     finalBaseBatch,
     finalBaseUbatch,
@@ -1926,32 +2601,29 @@ export function analyzeAndOptimizeLoadConfig(
   const threadPlan = solveCpuThreads(hardware, hasCpuWeights);
   const resolvedThreadsBatch = threadPlan.threadsBatch ?? threadPlan.threads;
 
-  // On Apple Silicon unified memory, GPU-allocated weights/KV/companions share host RAM.
-  const isUnifiedMetal =
-    platform === "darwin" &&
-    confirmedGpus.some((gpu) => gpu.backend === "metal") &&
-    vramTotalBytes >= ramTotalBytes * 0.5;
   const unifiedGpuRamBytes =
     isUnifiedMetal && solved.usedGpu
       ? solved.vramWeightsBytes + solved.vramKvCacheBytes + vramCompanionBytes
       : 0;
 
   // Host RAM prompt cache (--cache-ram) protection against swapping on tight RAM hosts.
-  const ramLeftAfterLoad = Math.max(
+  // `--cache-ram` is a lazy upper bound (default 8192 MiB). Keep the 8192 MiB default only when
+  // >= 12 GiB spare RAM remains (leaving >= 4 GiB even if full), and step down cleanly while
+  // preserving a compact 512–4096 MiB cap whenever >= 1.5 GiB spare RAM remains after weights+KV.
+  const spareRamAfterLoad = Math.max(
     0,
     ramAvailableBytes -
       solved.ramWeightsBytes -
       solved.ramKvCacheBytes -
       solved.ramCompanionBytes -
-      unifiedGpuRamBytes -
-      2 * GIB,
+      unifiedGpuRamBytes,
   );
   let cacheRamMib: number | undefined;
-  if (ramLeftAfterLoad < 10 * GIB) {
-    if (ramLeftAfterLoad >= 4 * GIB) cacheRamMib = 4096;
-    else if (ramLeftAfterLoad >= 2 * GIB) cacheRamMib = 2048;
-    else if (ramLeftAfterLoad >= 1 * GIB) cacheRamMib = 1024;
-    else if (ramLeftAfterLoad >= 512 * MIB) cacheRamMib = 512;
+  if (spareRamAfterLoad < 12 * GIB) {
+    if (spareRamAfterLoad >= 6 * GIB) cacheRamMib = 4096;
+    else if (spareRamAfterLoad >= 3.5 * GIB) cacheRamMib = 2048;
+    else if (spareRamAfterLoad >= 2.25 * GIB) cacheRamMib = 1024;
+    else if (spareRamAfterLoad >= 1.5 * GIB) cacheRamMib = 512;
     else cacheRamMib = 0;
   }
 
@@ -1961,25 +2633,24 @@ export function analyzeAndOptimizeLoadConfig(
       ? cacheRamMib * MIB
       : Math.min(8192 * MIB, Math.max(totalKvBytes * 2, 512 * MIB));
 
-  // Platform-aware mlock:
-  // - Never on Linux (64 KB default RLIMIT_MEMLOCK causes startup failure).
-  // - Never when 100% GPU offloaded (no host weights to pin).
-  // - On Windows/macOS with CPU-resident weights and >= 8 GiB spare RAM, enable mlock
-  //   to protect mmap-backed CPU/MoE weights from OS pageouts.
-  const mlockHeadroom =
-    ramAvailableBytes -
-    solved.ramWeightsBytes -
-    solved.ramKvCacheBytes -
-    solved.ramCompanionBytes -
-    unifiedGpuRamBytes;
-  const mlock =
-    platform !== "linux" &&
-    hasCpuWeights &&
-    mlockHeadroom >= 8 * GIB &&
-    solved.ramWeightsBytes + unifiedGpuRamBytes <= ramTotalBytes * 0.6;
+  // Platform-aware memory load mode (`mlock` / `noMmap` -> `--load-mode`).
+  const loadModePlan = solveMemoryLoadMode({
+    platform,
+    hasCpuWeights,
+    isUnifiedMetal,
+    ramTotalBytes,
+    ramAvailableBytes,
+    ramWeightsBytes: solved.ramWeightsBytes,
+    ramKvCacheBytes: solved.ramKvCacheBytes,
+    ramCompanionBytes: solved.ramCompanionBytes,
+    unifiedGpuRamBytes,
+  });
 
   // Multi-GPU proportional split across confirmed accelerators.
-  const tensorSplit = solved.usedGpu ? computeTensorSplit(confirmedGpus) : undefined;
+  // NEVER pass `--tensor-split` alongside `--fit on`: llama_params_fit aborts when tensor_split
+  // is explicitly set by the user, whereas `--fit on` balances across GPUs natively.
+  const tensorSplit =
+    solved.usedGpu && solved.fit === "off" ? computeTensorSplit(confirmedGpus) : undefined;
 
   const includeMoeFields =
     isMoe ||
@@ -2032,7 +2703,8 @@ export function analyzeAndOptimizeLoadConfig(
     threadsBatch: resolvedThreadsBatch,
     batchSize: finalBatch.batchSize,
     microBatchSize: finalBatch.microBatchSize,
-    mlock,
+    mlock: loadModePlan.mlock,
+    noMmap: loadModePlan.noMmap,
     ...(cacheRamMib !== undefined ? { cacheRamMib } : {}),
     ...(tensorSplit !== undefined ? { tensorSplit } : {}),
     ...(includeLoadMmproj ? { loadMmproj: options.loadMmproj } : {}),
@@ -2057,28 +2729,68 @@ export function analyzeAndOptimizeLoadConfig(
     explanations.push({
       field: "fitTargetMib",
       summary: `Tuned --fit-target to ${solved.fitTargetMib} MiB (down from 1024 MiB default).`,
-      detail: `Reclaims ${1024 - solved.fitTargetMib} MiB of GPU VRAM for extra MoE experts or context headroom.`,
+      detail: `Reclaims ${1024 - solved.fitTargetMib} MiB of GPU VRAM for extra layers or context while preserving a ${solved.fitTargetMib} MiB safety buffer after weights, KV, and compute buffers.`,
       kind: "change",
     });
   }
 
-  const swaNotes: string[] = [];
+  const kvGeomNotes: string[] = [];
+  if (kvGeom.recurrentLayerCount > 0) {
+    kvGeomNotes.push(
+      `${kvGeom.fullLayerCount} attention + ${kvGeom.recurrentLayerCount} recurrent/SSM layers (${formatBytes(kvGeom.recurrentStateBytes)} fixed state)`,
+    );
+  }
   if (kvGeom.swaLayerCount > 0 && kvGeom.slidingWindowSize > 0 && !swaFull) {
-    swaNotes.push(
+    kvGeomNotes.push(
       `${kvGeom.fullLayerCount} full + ${kvGeom.swaLayerCount} sliding-window (${formatTokens(kvGeom.slidingWindowSize)} span) layers`,
     );
   }
   if (kvGeom.sharedKvLayers > 0) {
-    swaNotes.push(`${kvGeom.sharedKvLayers} KV-shared layers`);
+    kvGeomNotes.push(`${kvGeom.sharedKvLayers} KV-shared layers`);
   }
+  const kvFidelityNote =
+    solved.kvTier.k === "f16" && solved.kvTier.v === "f16"
+      ? "Lossless F16 KV cache."
+      : solved.kvTier.k === "q8_0" && solved.kvTier.v === "q8_0"
+        ? "Q8_0 KV cache halves KV VRAM vs F16 (~0.00–0.01 PPL typical delta) to fit longer context or extra GPU layers."
+        : undefined;
+  const kvDetails = [
+    ...(kvGeomNotes.length > 0
+      ? [`Exact hybrid geometry (${kvGeomNotes.join(", ")}) reduced KV footprint.`]
+      : []),
+    ...(kvFidelityNote ? [kvFidelityNote] : []),
+  ];
   explanations.push({
     field: "contextSize",
     summary: `Sized context to ${formatTokens(solved.contextSize)} tokens with ${solved.kvTier.label} KV cache (${formatBytes(totalKvBytes)}).`,
-    ...(swaNotes.length > 0
-      ? { detail: `Exact hybrid KV geometry (${swaNotes.join(", ")}) reduced KV cache footprint.` }
-      : {}),
+    ...(kvDetails.length > 0 ? { detail: kvDetails.join(" ") } : {}),
     kind: "change",
   });
+
+  if (solved.kvTier.k === "q4_0" || solved.kvTier.v === "q4_0") {
+    explanations.push({
+      field: "kvCacheTypeK",
+      summary: `Using 4-bit (Q4_0) KV cache to fit ${formatTokens(solved.contextSize)} tokens.`,
+      detail:
+        "4-bit KV quantization (especially K-cache) can degrade long-context recall and reasoning quality; lower Target Ctx if you prefer Q8_0 or lossless F16.",
+      kind: "warning",
+    });
+  }
+
+  if (
+    !isMoe &&
+    solved.usedGpu &&
+    layout.totalModelBytes > 0 &&
+    solved.ramWeightsBytes >= layout.totalModelBytes * 0.2
+  ) {
+    explanations.push({
+      field: "gpuLayers",
+      summary: `~${formatBytes(solved.ramWeightsBytes)} of dense weights must stream from system RAM on every token.`,
+      detail:
+        "Unlike sparse MoE models, dense models read all parameters per token, so decode speed is bounded by host RAM bandwidth. Consider a smaller quant or a sparse MoE model for higher tok/s.",
+      kind: "tip",
+    });
+  }
 
   explanations.push({
     field: "threads",
@@ -2102,13 +2814,8 @@ export function analyzeAndOptimizeLoadConfig(
     });
   }
 
-  if (mlock) {
-    explanations.push({
-      field: "mlock",
-      summary: "Enabled mlock (lock in RAM) to keep CPU-resident weights from paging out.",
-      detail: `${formatBytes(mlockHeadroom)} of free host RAM remains after locking ${formatBytes(solved.ramWeightsBytes)}.`,
-      kind: "change",
-    });
+  if (loadModePlan.explanation) {
+    explanations.push(loadModePlan.explanation);
   }
 
   if (shouldClearNoKvOffload) {
@@ -2126,6 +2833,14 @@ export function analyzeAndOptimizeLoadConfig(
       field: "tensorSplit",
       summary: `Split weights proportionally across ${confirmedGpus.length} GPUs (${tensorSplit.join(" / ")}).`,
       detail: "Weighted by each GPU's live available VRAM to prevent uneven OOMs.",
+      kind: "change",
+    });
+  } else if (solved.usedGpu && solved.fit === "on" && confirmedGpus.length >= 2) {
+    explanations.push({
+      field: "tensorSplit",
+      summary: `Left --tensor-split unset so --fit on balances across all ${confirmedGpus.length} GPUs natively.`,
+      detail:
+        "Setting --tensor-split explicitly alongside --fit on causes llama-server's fitter to abort.",
       kind: "change",
     });
   }

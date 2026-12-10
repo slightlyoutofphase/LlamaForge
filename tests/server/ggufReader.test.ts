@@ -168,6 +168,49 @@ mock.module("@huggingface/gguf", () => {
           },
         };
       }
+      if (filePath === "qwen35-hybrid-ssm.gguf") {
+        return {
+          metadata: {
+            "general.architecture": "qwen35",
+            "general.name": "Qwen 3.5 4B Hybrid",
+            "qwen35.context_length": 262144,
+            "qwen35.block_count": 32,
+            "qwen35.embedding_length": 2560,
+            "qwen35.attention.head_count": 16,
+            "qwen35.attention.head_count_kv": 4,
+            "qwen35.attention.key_length": 256,
+            "qwen35.attention.value_length": 256,
+            "qwen35.ssm.conv_kernel": 4,
+            "qwen35.ssm.state_size": 128,
+            "qwen35.ssm.inner_size": 4096,
+            "qwen35.full_attention_interval": 4,
+          },
+          tensorInfos: Array.from({ length: 32 }, (_, idx) =>
+            (idx + 1) % 4 === 0
+              ? { name: `blk.${idx}.attn_k.weight`, shape: [1024n, 2560n], dtype: 14, offset: 0n }
+              : { name: `blk.${idx}.ssm_a`, shape: [32n], dtype: 0, offset: 0n },
+          ),
+        };
+      }
+      if (filePath === "qwen35-hybrid-ssm-meta-only.gguf") {
+        return {
+          metadata: {
+            "general.architecture": "qwen35",
+            "general.name": "Qwen 3.5 4B Meta Only",
+            "qwen35.context_length": 262144,
+            "qwen35.block_count": 32,
+            "qwen35.embedding_length": 2560,
+            "qwen35.attention.head_count": 16,
+            "qwen35.attention.head_count_kv": 4,
+            "qwen35.attention.key_length": 256,
+            "qwen35.attention.value_length": 256,
+            "qwen35.ssm.conv_kernel": 4,
+            "qwen35.ssm.state_size": 128,
+            "qwen35.ssm.inner_size": 4096,
+            "qwen35.full_attention_interval": 4,
+          },
+        };
+      }
       if (filePath === "test.gguf") {
         return {
           metadata: {
@@ -359,5 +402,21 @@ describe("ggufReader", () => {
       denseFfnBytes: 250,
       moeExpertBytes: 400,
     });
+  });
+
+  it("detects Qwen 3.5 hybrid SSM/DeltaNet recurrent layers from both tensors and full_attention_interval metadata", async () => {
+    const withTensors = await parseGgufMetadata("qwen35-hybrid-ssm.gguf");
+    expect(withTensors.fullAttentionLayerCount).toBe(8);
+    expect(withTensors.swaLayerCount).toBe(0);
+    expect(withTensors.recurrentLayerCount).toBe(24);
+    expect(withTensors.recurrentStateBytes ?? 0).toBeGreaterThan(40 * 1024 * 1024);
+    expect(withTensors.kvFullKeyDimsPerToken).toBe(8 * 4 * 256);
+    expect(withTensors.kvFullValueDimsPerToken).toBe(8 * 4 * 256);
+    expect(withTensors.kvGeometryVersion).toBeGreaterThanOrEqual(2);
+
+    const metaOnly = await parseGgufMetadata("qwen35-hybrid-ssm-meta-only.gguf");
+    expect(metaOnly.fullAttentionLayerCount).toBe(8);
+    expect(metaOnly.recurrentLayerCount).toBe(24);
+    expect(metaOnly.kvFullKeyDimsPerToken).toBe(8 * 4 * 256);
   });
 });

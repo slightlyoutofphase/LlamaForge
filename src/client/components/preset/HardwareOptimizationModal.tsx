@@ -67,7 +67,7 @@ const GOAL_OPTIONS: ReadonlyArray<{
 }> = [
   { value: "balanced", label: "Balanced", hint: "Best mix of context, speed & KV fidelity" },
   { value: "max_context", label: "Max Context", hint: "Stretches context & KV compression" },
-  { value: "max_speed", label: "Max Speed", hint: "Maximizes GPU weights & hot MoE cache" },
+  { value: "max_speed", label: "Max Speed", hint: "Maximizes GPU weights & decode throughput" },
 ];
 
 const TARGET_CONTEXT_OPTIONS: ReadonlyArray<{
@@ -139,6 +139,7 @@ const DIFF_FIELD_ORDER: ReadonlyArray<{
   { key: "microBatchSize", label: "Micro-Batch Size (-ub)" },
   { key: "cacheRamMib", label: "RAM Prompt Cache (--cache-ram)" },
   { key: "mlock", label: "Lock in RAM (mlock)" },
+  { key: "noMmap", label: "Disable mmap (no-mmap)" },
   { key: "tensorSplit", label: "Multi-GPU Split (--tensor-split)" },
   { key: "loadMmproj", label: "Load Vision/Audio Projector" },
   { key: "imageMaxTokens", label: "Image Max Tokens" },
@@ -233,7 +234,7 @@ function configValuesEqual(key: keyof ModelLoadConfig, a: unknown, b: unknown): 
   ) {
     return (a ?? 0) === (b ?? 0);
   }
-  if (key === "cpuMoe" || key === "noKvOffload" || key === "mlock") {
+  if (key === "cpuMoe" || key === "noKvOffload" || key === "mlock" || key === "noMmap") {
     return Boolean(a) === Boolean(b);
   }
   if (key === "tensorSplit") {
@@ -308,6 +309,9 @@ function buildLegacySuggestions(
   }
   if (config.mlock) {
     suggestions.push("Enabling mlock to prevent memory swapping.");
+  }
+  if (config.noMmap) {
+    suggestions.push("Disabling mmap (--load-mode none) to load weights into RAM at startup.");
   }
   if (config.kvCacheTypeK === "q8_0") {
     suggestions.push("Using 8-bit quantized KV cache to save memory.");
@@ -563,6 +567,18 @@ export function HardwareOptimizationModal({
         "nCpuMoe" in result.config
       ) {
         const sibling: keyof ModelLoadConfig = key === "cpuMoe" ? "nCpuMoe" : "cpuMoe";
+        if (willSelect) next.add(sibling);
+        else next.delete(sibling);
+      }
+      // Keep `--fit on` synchronized with clearing a stale `tensorSplit` so users cannot
+      // apply `--fit on` alongside an explicit `--tensor-split` (which aborts llama_params_fit).
+      if (
+        result &&
+        result.config.fit === "on" &&
+        clearFieldSet.has("tensorSplit") &&
+        (key === "fit" || key === "tensorSplit")
+      ) {
+        const sibling: keyof ModelLoadConfig = key === "fit" ? "tensorSplit" : "fit";
         if (willSelect) next.add(sibling);
         else next.delete(sibling);
       }

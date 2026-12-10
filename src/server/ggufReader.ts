@@ -16,7 +16,14 @@ const BLK_TENSOR_RE = /^blk\.(\d+)\.(.+)$/;
 const PER_LAYER_TENSOR_RE = /per_layer_/i;
 const MOE_EXPERT_SUFFIX_RE = /(?:^|\.)ffn_.*_exps(?:\.|$)|(?:^|\.)ffn_(?:gate|up|down)\.\d+\./;
 const DENSE_FFN_SUFFIX_RE = /(?:^|\.)ffn_(?:gate|up|down|gate_up)(?:_shexp)?(?:\.|$)/;
+const RECURRENT_LAYER_SUFFIX_RE = /(?:^|\.)(?:ssm_|shortconv_|time_mix_|rwkv_)/;
 const SPLIT_SHARD_PARSE_CONCURRENCY = 4;
+
+/**
+ * Schema version of parsed KV geometry (`kvFullKeyDimsPerToken`, SWA, recurrent/SSM layers).
+ * Bumping this forces {@link enrichMetadataForOptimization} to refresh older cached rows.
+ */
+export const KV_GEOMETRY_VERSION = 2;
 
 /**
  * llama.cpp `LlamaFileType` names, in the same display style as the GGUF reader.
@@ -452,12 +459,39 @@ function readPerLayerNumericArray(value: unknown): number[] | undefined {
 }
 
 /**
- * Computes exact full-attention and sliding-window KV dimension totals per token,
- * accounting for per-layer `head_count_kv` arrays, `sliding_window_pattern`,
- * `key_length_swa`/`value_length_swa`, and Gemma 4 `shared_kv_layers`.
+ * Identifies block indices that contain recurrent / SSM / linear-attention tensors
+ * (e.g. Qwen 3.5 Gated DeltaNet `ssm_*`, Mamba, Jamba, LFM2 `shortconv_*`, RWKV `time_mix_*`).
  *
- * @param params - Parsed architecture hyperparameters.
- * @returns Layer counts and per-token K/V element totals for full and SWA caches.
+ * Recurrent layers hold a fixed-size state independent of `n_ctx` and allocate zero KV cache.
+ *
+ * @param tensorInfos - Tensor descriptors from a GGUF header, when available.
+ * @returns Set of zero-based recurrent layer indices.
+ */
+function detectRecurrentLayersFromTensors(
+  tensorInfos: readonly GGUFTensorInfo[] | undefined,
+): Set<number> {
+  const recurrent = new Set<number>();
+  if (!Array.isArray(tensorInfos)) return recurrent;
+  for (let i = 0; i < tensorInfos.length; i++) {
+    const tensor = tensorInfos[i];
+    if (!tensor) continue;
+    const match = BLK_TENSOR_RE.exec(tensor.name);
+    if (!match?.[1] || !match[2]) continue;
+    if (RECURRENT_LAYER_SUFFIX_RE.test(match[2])) {
+      recurrent.add(Number.parseInt(match[1], 10));
+    }
+  }
+  return recurrent;
+}
+
+/**
+ * Computes exact full-attention, sliding-window, and recurrent/SSM KV geometry per token,
+ * accounting for per-layer `head_count_kv` arrays, `sliding_window_pattern`,
+ * `key_length_swa`/`value_length_swa`, hybrid SSM/DeltaNet `full_attention_interval`,
+ * actual per-layer `ssm_*` tensors, and Gemma 4 `shared_kv_layers`.
+ *
+ * @param params - Parsed architecture hyperparameters and optional tensor descriptors.
+ * @returns Layer counts, fixed recurrent state bytes, and per-token K/V element totals.
  */
 function computeKvGeometry(params: {
   arch: string;
@@ -474,9 +508,16 @@ function computeKvGeometry(params: {
   rawSlidingWindowPattern: unknown;
   fullAttentionInterval: number | undefined;
   sharedKvLayers: number | undefined;
+  hasSsmMetadata: boolean;
+  ssmStateSize: number | undefined;
+  ssmInnerSize: number | undefined;
+  ssmConvKernel: number | undefined;
+  tensorInfos: readonly GGUFTensorInfo[] | undefined;
 }): {
   fullAttentionLayerCount?: number;
   swaLayerCount?: number;
+  recurrentLayerCount?: number;
+  recurrentStateBytes?: number;
   kvFullKeyDimsPerToken?: number;
   kvFullValueDimsPerToken?: number;
   kvSwaKeyDimsPerToken?: number;
@@ -497,6 +538,11 @@ function computeKvGeometry(params: {
     rawSlidingWindowPattern,
     fullAttentionInterval,
     sharedKvLayers,
+    hasSsmMetadata,
+    ssmStateSize,
+    ssmInnerSize,
+    ssmConvKernel,
+    tensorInfos,
   } = params;
 
   if (!blockCount || blockCount <= 0) return {};
@@ -523,6 +569,23 @@ function computeKvGeometry(params: {
       : undefined;
   const hasSwa = typeof slidingWindowSize === "number" && slidingWindowSize > 0;
   const archLower = arch.toLowerCase();
+  const recurrentFromTensors = detectRecurrentLayersFromTensors(tensorInfos);
+
+  const isRecurrentLayer = (layerIdx: number): boolean => {
+    if (recurrentFromTensors.size > 0) {
+      return recurrentFromTensors.has(layerIdx);
+    }
+    // Metadata fallback for hybrid SSM / Gated DeltaNet architectures (e.g. Qwen 3.5, Qwen3-Next,
+    // Jamba, Granite Hybrid) when tensor headers are unavailable (e.g. synthetic fixtures).
+    if (hasSsmMetadata && !hasSwa) {
+      if (fullAttentionInterval && fullAttentionInterval > 1) {
+        return (layerIdx + 1) % fullAttentionInterval !== 0;
+      }
+      // Pure SSM model (no attention KV heads).
+      if (fallbackKvHeads <= 0) return true;
+    }
+    return false;
+  };
 
   const isSwaLayer = (layerIdx: number): boolean => {
     if (!hasSwa) return false;
@@ -546,14 +609,22 @@ function computeKvGeometry(params: {
 
   let fullAttentionLayerCount = 0;
   let swaLayerCount = 0;
+  let recurrentLayerCount = 0;
   let kvFullKeyDimsPerToken = 0;
   let kvFullValueDimsPerToken = 0;
   let kvSwaKeyDimsPerToken = 0;
   let kvSwaValueDimsPerToken = 0;
 
   for (let i = 0; i < activeBlockLimit; i++) {
+    if (isRecurrentLayer(i)) {
+      recurrentLayerCount += 1;
+      continue;
+    }
     const kvHeads = kvHeadArray ? (kvHeadArray[i] ?? 0) : fallbackKvHeads;
-    if (!Number.isFinite(kvHeads) || kvHeads <= 0) continue;
+    if (!Number.isFinite(kvHeads) || kvHeads <= 0) {
+      if (hasSsmMetadata) recurrentLayerCount += 1;
+      continue;
+    }
     if (isSwaLayer(i)) {
       swaLayerCount += 1;
       kvSwaKeyDimsPerToken += kvHeads * kSwa;
@@ -565,9 +636,20 @@ function computeKvGeometry(params: {
     }
   }
 
+  let recurrentStateBytes = 0;
+  if (recurrentLayerCount > 0) {
+    const stateDim = ssmStateSize ?? 128;
+    const innerDim = ssmInnerSize ?? (embeddingLength ? embeddingLength * 2 : 2048);
+    const convKernel = Math.max(1, ssmConvKernel ?? 4);
+    // F32 recurrent state + short conv ring buffer per recurrent layer (fixed, independent of n_ctx).
+    const perLayerStateBytes = stateDim * innerDim * 4 + (convKernel - 1) * innerDim * 2 * 4;
+    recurrentStateBytes = Math.ceil(recurrentLayerCount * perLayerStateBytes * 1.05);
+  }
+
   return {
     fullAttentionLayerCount,
     swaLayerCount,
+    ...(recurrentLayerCount > 0 ? { recurrentLayerCount, recurrentStateBytes } : {}),
     kvFullKeyDimsPerToken,
     kvFullValueDimsPerToken,
     kvSwaKeyDimsPerToken,
@@ -604,6 +686,15 @@ export async function parseGgufMetadata(fileAbsolutePath: string): Promise<GgufD
   const slidingWindow = metadata?.[`${arch}.attention.sliding_window`];
   const slidingWindowPattern = metadata?.[`${arch}.attention.sliding_window_pattern`];
   const fullAttentionIntervalRaw = metadata?.[`${arch}.full_attention_interval`];
+  const ssmStateSizeRaw = metadata?.[`${arch}.ssm.state_size`];
+  const ssmInnerSizeRaw = metadata?.[`${arch}.ssm.inner_size`];
+  const ssmConvKernelRaw = metadata?.[`${arch}.ssm.conv_kernel`];
+  const hasSsmMetadata =
+    ssmStateSizeRaw !== undefined ||
+    ssmInnerSizeRaw !== undefined ||
+    ssmConvKernelRaw !== undefined ||
+    metadata?.[`${arch}.ssm.time_step_rank`] !== undefined ||
+    metadata?.[`${arch}.ssm.group_count`] !== undefined;
   const perLayerInputEmb = metadata?.[`${arch}.embedding_length_per_layer_input`];
   const sharedKv = metadata?.[`${arch}.attention.shared_kv_layers`];
   const blockCount = metadata?.[`${arch}.block_count`];
@@ -641,6 +732,9 @@ export async function parseGgufMetadata(fileAbsolutePath: string): Promise<GgufD
   const attentionValueLengthSwa = readGgufNumericOrAverage(valueLenSwa, true);
   const slidingWindowSize = readGgufNumericOrAverage(slidingWindow, true);
   const fullAttentionInterval = readGgufNumericOrAverage(fullAttentionIntervalRaw, true);
+  const ssmStateSize = readGgufNumericOrAverage(ssmStateSizeRaw, true);
+  const ssmInnerSize = readGgufNumericOrAverage(ssmInnerSizeRaw, true);
+  const ssmConvKernel = readGgufNumericOrAverage(ssmConvKernelRaw, true);
   const perLayerInputEmbeddingLength = readGgufNumericOrAverage(perLayerInputEmb, true);
   const sharedKvLayers = readGgufNumericOrAverage(sharedKv, true);
   const parsedExpertCount = readGgufNumericOrAverage(expertCountRaw, true);
@@ -662,6 +756,11 @@ export async function parseGgufMetadata(fileAbsolutePath: string): Promise<GgufD
     rawSlidingWindowPattern: slidingWindowPattern,
     fullAttentionInterval,
     sharedKvLayers,
+    hasSsmMetadata,
+    ssmStateSize,
+    ssmInnerSize,
+    ssmConvKernel,
+    tensorInfos,
   });
 
   let shardSizeBytes: number | undefined;
@@ -696,6 +795,13 @@ export async function parseGgufMetadata(fileAbsolutePath: string): Promise<GgufD
       ? { fullAttentionLayerCount: kvGeometry.fullAttentionLayerCount }
       : {}),
     ...(kvGeometry.swaLayerCount !== undefined ? { swaLayerCount: kvGeometry.swaLayerCount } : {}),
+    ...(kvGeometry.recurrentLayerCount !== undefined
+      ? { recurrentLayerCount: kvGeometry.recurrentLayerCount }
+      : {}),
+    ...(kvGeometry.recurrentStateBytes !== undefined
+      ? { recurrentStateBytes: kvGeometry.recurrentStateBytes }
+      : {}),
+    kvGeometryVersion: KV_GEOMETRY_VERSION,
     ...(kvGeometry.kvFullKeyDimsPerToken !== undefined
       ? { kvFullKeyDimsPerToken: kvGeometry.kvFullKeyDimsPerToken }
       : {}),
@@ -829,6 +935,7 @@ export async function enrichMetadataForOptimization(
   const needsHeaderRefresh =
     cachedMetadata.tensorBreakdown === undefined ||
     cachedMetadata.kvFullKeyDimsPerToken === undefined ||
+    (cachedMetadata.kvGeometryVersion ?? 0) < KV_GEOMETRY_VERSION ||
     cachedMetadata.fileSizeBytes <= 0 ||
     missingSplitShards;
 
@@ -923,6 +1030,13 @@ export async function enrichMetadataForOptimization(
       ...(freshPrimary.swaLayerCount !== undefined
         ? { swaLayerCount: freshPrimary.swaLayerCount }
         : {}),
+      ...(freshPrimary.recurrentLayerCount !== undefined
+        ? { recurrentLayerCount: freshPrimary.recurrentLayerCount }
+        : {}),
+      ...(freshPrimary.recurrentStateBytes !== undefined
+        ? { recurrentStateBytes: freshPrimary.recurrentStateBytes }
+        : {}),
+      kvGeometryVersion: KV_GEOMETRY_VERSION,
       ...(freshPrimary.kvFullKeyDimsPerToken !== undefined
         ? { kvFullKeyDimsPerToken: freshPrimary.kvFullKeyDimsPerToken }
         : {}),

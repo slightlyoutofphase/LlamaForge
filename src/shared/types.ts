@@ -295,6 +295,12 @@ export interface GgufDisplayMetadata {
   fullAttentionLayerCount?: number | undefined;
   /** Number of non-shared layers using sliding-window attention (allocating bounded SWA KV). */
   swaLayerCount?: number | undefined;
+  /** Number of recurrent/SSM/linear-attention layers (fixed state, zero token-growing KV cache). */
+  recurrentLayerCount?: number | undefined;
+  /** Fixed recurrent/SSM state footprint in bytes across recurrent layers (independent of context length). */
+  recurrentStateBytes?: number | undefined;
+  /** Schema version of parsed KV geometry so cached GGUF rows auto-refresh after parser upgrades. */
+  kvGeometryVersion?: number | undefined;
   /** Total K elements per context token across all non-shared full-attention layers. */
   kvFullKeyDimsPerToken?: number | undefined;
   /** Total V elements per context token across all non-shared full-attention layers. */

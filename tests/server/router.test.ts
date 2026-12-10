@@ -2011,9 +2011,9 @@ describe("router", () => {
         budget: { ramTotalBytes: number };
         explanations: Array<{ summary: string }>;
       };
-      // beforeAll injected 4 CPU threads and 0 GPUs; verify optimize used that probe.
+      // beforeAll injected 4 logical CPU threads (no cpuPhysicalCores) and 0 GPUs; verify optimize used that probe.
       expect(body.config.gpuLayers).toBe(0);
-      expect(body.config.threads).toBe(3);
+      expect(body.config.threads).toBe(2);
       expect(body.strategy).toBe("cpu_only");
       expect(body.goal).toBe("balanced");
       expect(body.budget.ramTotalBytes).toBeGreaterThan(0);

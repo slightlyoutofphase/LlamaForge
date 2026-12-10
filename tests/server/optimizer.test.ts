@@ -44,17 +44,19 @@ describe("optimizer", () => {
     expect(config.contextSize).toBe(8192);
   });
 
-  it("suggests partial offload for giant model", () => {
+  it("uses contiguous dense_auto_fit (--n-gpu-layers auto --fit on) for giant dense models", () => {
     const giantMeta: GgufDisplayMetadata = {
       ...mockMeta,
       fileSizeBytes: 100 * 1024 * 1024 * 1024, // 100GB
       blockCount: 80,
     };
-    // Layer weights are inflated by 1.1 and a 4096-token KV reserve is taken
-    // before layers are counted, so this offload stays well under a full fit.
-    const config = optimizeLoadConfig(mockHardware, giantMeta);
-    expect(config.gpuLayers).toBeLessThan(18);
-    expect(config.gpuLayers).toBeGreaterThan(0);
+    const result = analyzeAndOptimizeLoadConfig(mockHardware, giantMeta);
+    expect(result.strategy).toBe("dense_auto_fit");
+    expect(result.config.gpuLayers).toBe("auto");
+    expect(result.config.fit).toBe("on");
+    expect(result.config.nCpuFfn).toBe(0);
+    expect(result.budget.vramWeightsBytes).toBeGreaterThan(0);
+    expect(result.budget.ramWeightsBytes).toBeGreaterThan(result.budget.vramWeightsBytes);
   });
 
   it("suggests 0 layers if no GPU", () => {
@@ -79,9 +81,22 @@ describe("optimizer", () => {
 
     const config = optimizeLoadConfig(descriptiveOnlyGpu, mockMeta);
     expect(config.gpuLayers).toBe(0);
-    expect(config.flashAttn).toBe("off");
-    expect(config.batchSize).toBe(512);
-    expect(config.microBatchSize).toBe(128);
+    // F16 KV on CPU uses llama-server's default `auto` Flash Attention and 1024/256 batching on ample RAM.
+    expect(config.flashAttn).toBe("auto");
+    expect(config.batchSize).toBe(1024);
+    expect(config.microBatchSize).toBe(256);
+
+    // Tight host RAM (< 6 GiB available) steps CPU batching down to 512 / 128.
+    const tightCpuOnly: HardwareInfo = {
+      cpuThreads: 8,
+      cpuPhysicalCores: 4,
+      totalRamBytes: 8 * 1024 * 1024 * 1024,
+      availableRamBytes: 5 * 1024 * 1024 * 1024,
+      gpus: [],
+    };
+    const tightCpuConfig = optimizeLoadConfig(tightCpuOnly, mockMeta);
+    expect(tightCpuConfig.batchSize).toBe(512);
+    expect(tightCpuConfig.microBatchSize).toBe(128);
   });
 
   it("raises ubatch to fit the default vision image-token budget", () => {
@@ -140,7 +155,9 @@ describe("optimizer", () => {
     const tinyGqaConfig = optimizeLoadConfig(constrainedGpu, { ...gqaMeta, ...compactWeights });
     const tinyMhaConfig = optimizeLoadConfig(constrainedGpu, { ...mockMeta, ...compactWeights });
 
-    expect(tinyGqaConfig.contextSize ?? 0).toBeGreaterThanOrEqual(32768);
+    expect(tinyGqaConfig.contextSize ?? 0).toBeGreaterThanOrEqual(24576);
+    expect(tinyGqaConfig.kvCacheTypeK).toBe("f16");
+    expect(tinyGqaConfig.kvCacheTypeV).toBe("f16");
     expect(tinyMhaConfig.contextSize ?? 0).toBeGreaterThanOrEqual(8192);
     expect(tinyGqaConfig.contextSize ?? 0).toBeGreaterThan(tinyMhaConfig.contextSize ?? 0);
   });
@@ -239,7 +256,7 @@ describe("optimizer", () => {
     const config = optimizeLoadConfig(midGpu, moeMeta, { platform: "linux" });
     expect(config.gpuLayers).toBe("auto");
     expect(config.fit).toBe("on");
-    expect(config.fitTargetMib).toBe(384);
+    expect(config.fitTargetMib).toBe(512);
     expect(config.cpuMoe).toBe(false);
     expect(config.nCpuMoe).toBe(0);
     expect(config.kvCacheTypeK).toBe("q8_0");
@@ -247,6 +264,14 @@ describe("optimizer", () => {
     expect(config.flashAttn).toBe("on");
     expect(config.batchSize).toBe(2048);
     expect(config.mlock).toBe(false);
+    expect(config.noMmap).toBe(false);
+
+    // On Windows 6 GiB GPU, balanced MoE uses --fit-target 512 MiB (reclaiming 512 MiB for extra
+    // GPU layers while keeping a 512 MiB WDDM safety margin after weights, KV, and compute).
+    const winConfig = optimizeLoadConfig(midGpu, moeMeta, { platform: "win32" });
+    expect(winConfig.gpuLayers).toBe("auto");
+    expect(winConfig.fit).toBe("on");
+    expect(winConfig.fitTargetMib).toBe(512);
 
     // When the same MoE model fits completely in a 24 GiB GPU, offload all layers directly.
     const fullVramConfig = optimizeLoadConfig(mockHardware, moeMeta);
@@ -306,17 +331,18 @@ describe("optimizer", () => {
     expect(result.config.contextSize ?? 0).toBeGreaterThanOrEqual(32768);
   });
 
-  it("uses --n-cpu-ffn to keep all attention and KV on GPU for dense models that slightly exceed VRAM", () => {
+  it("uses --n-cpu-ffn only for narrow dense overflows (<= 8 layers) and switches to dense_auto_fit for larger spills", () => {
     const GIB = 1024 * 1024 * 1024;
-    const perLayer = Array.from({ length: 40 }, () => ({
-      attentionBytes: 0.09 * GIB, // 3.6 GiB total
-      denseFfnBytes: 0.34 * GIB, // 13.6 GiB total
+    // Narrow overflow: 15.8 GiB model on 16 GiB GPU (15.2 GiB free) -> only ~6 FFN layers spill.
+    const narrowPerLayer = Array.from({ length: 40 }, () => ({
+      attentionBytes: 0.08 * GIB, // 3.2 GiB total
+      denseFfnBytes: 0.29 * GIB, // 11.6 GiB total
       moeExpertBytes: 0,
     }));
-    const dense31bMeta: GgufDisplayMetadata = ggufDisplayMetadata({
+    const narrowDenseMeta: GgufDisplayMetadata = ggufDisplayMetadata({
       architecture: "gemma4",
-      name: "Gemma 4 31B",
-      fileSizeBytes: 18.4 * GIB,
+      name: "Gemma 4 27B Narrow Overflow",
+      fileSizeBytes: 15.8 * GIB,
       blockCount: 40,
       contextLength: 131072,
       embeddingLength: 5120,
@@ -330,13 +356,13 @@ describe("optimizer", () => {
       kvSwaKeyDimsPerToken: 32 * 8 * 256,
       kvSwaValueDimsPerToken: 32 * 8 * 256,
       tensorBreakdown: {
-        totalBytes: 18.4 * GIB,
-        nonLayerBytes: 1.2 * GIB,
+        totalBytes: 15.8 * GIB,
+        nonLayerBytes: 1.0 * GIB,
         perLayerEmbeddingBytes: 0,
-        attentionBytes: 3.6 * GIB,
-        denseFfnBytes: 13.6 * GIB,
+        attentionBytes: 3.2 * GIB,
+        denseFfnBytes: 11.6 * GIB,
         moeExpertBytes: 0,
-        perLayer,
+        perLayer: narrowPerLayer,
       },
     });
     const gpu16Gb: HardwareInfo = {
@@ -354,14 +380,77 @@ describe("optimizer", () => {
       ],
     };
 
-    const result = analyzeAndOptimizeLoadConfig(gpu16Gb, dense31bMeta);
-    expect(result.strategy).toBe("dense_n_cpu_ffn");
-    expect(result.usedExactTensorLayout).toBe(true);
-    expect(result.config.gpuLayers).toBe(-1);
-    expect(result.config.fit).toBe("off");
-    expect(result.config.nCpuFfn ?? 0).toBeGreaterThan(0);
-    expect(result.config.nCpuFfn ?? 0).toBeLessThan(40);
-    expect(result.config.contextSize ?? 0).toBeGreaterThanOrEqual(8192);
+    const narrowResult = analyzeAndOptimizeLoadConfig(gpu16Gb, narrowDenseMeta, {
+      platform: "linux",
+    });
+    expect(narrowResult.strategy).toBe("dense_n_cpu_ffn");
+    expect(narrowResult.usedExactTensorLayout).toBe(true);
+    expect(narrowResult.config.gpuLayers).toBe(-1);
+    expect(narrowResult.config.fit).toBe("off");
+    expect(narrowResult.config.nCpuFfn ?? 0).toBeGreaterThan(0);
+    expect(narrowResult.config.nCpuFfn ?? 0).toBeLessThanOrEqual(8);
+    expect(narrowResult.config.contextSize ?? 0).toBeGreaterThanOrEqual(8192);
+
+    // Wide overflow: Gemma 4 12B (6.5 GiB, 48 layers) on 6 GiB GTX 1660 Ti (5.38 GiB free).
+    // Must NOT emit --n-cpu-ffn 26 (26 GPU<->CPU sync barriers/token); must use dense_auto_fit.
+    const gemma12bPerLayer = Array.from({ length: 48 }, () => ({
+      attentionBytes: (1.26 / 48) * GIB,
+      denseFfnBytes: (4.47 / 48) * GIB,
+      moeExpertBytes: 0,
+    }));
+    const gemma12bMeta: GgufDisplayMetadata = ggufDisplayMetadata({
+      architecture: "gemma4",
+      name: "Gemma 4 12B Q4_0",
+      fileSizeBytes: 6.52 * GIB,
+      blockCount: 48,
+      contextLength: 262144,
+      embeddingLength: 3840,
+      attentionHeadCount: 16,
+      attentionHeadCountKv: 8,
+      slidingWindowSize: 1024,
+      fullAttentionLayerCount: 8,
+      swaLayerCount: 40,
+      kvFullKeyDimsPerToken: 4096,
+      kvFullValueDimsPerToken: 4096,
+      kvSwaKeyDimsPerToken: 81920,
+      kvSwaValueDimsPerToken: 81920,
+      tensorBreakdown: {
+        totalBytes: 6.5 * GIB,
+        nonLayerBytes: 0.77 * GIB,
+        perLayerEmbeddingBytes: 0,
+        attentionBytes: 1.26 * GIB,
+        denseFfnBytes: 4.47 * GIB,
+        moeExpertBytes: 0,
+        perLayer: gemma12bPerLayer,
+      },
+    });
+    const gpu6Gb: HardwareInfo = {
+      cpuThreads: 8,
+      cpuPhysicalCores: 4,
+      totalRamBytes: 24 * GIB,
+      availableRamBytes: 18 * GIB,
+      gpus: [
+        {
+          name: "NVIDIA GeForce GTX 1660 Ti",
+          vramBytes: 6 * GIB,
+          freeVramBytes: 5.38 * GIB,
+          backend: "cuda",
+        },
+      ],
+    };
+    const wideResult = analyzeAndOptimizeLoadConfig(gpu6Gb, gemma12bMeta, {
+      goal: "balanced",
+      platform: "win32",
+    });
+    expect(wideResult.strategy).toBe("dense_auto_fit");
+    expect(wideResult.config.gpuLayers).toBe("auto");
+    expect(wideResult.config.fit).toBe("on");
+    expect(wideResult.config.fitTargetMib).toBe(512);
+    expect(wideResult.config.nCpuFfn).toBe(0);
+    expect(wideResult.config.contextSize).toBeLessThanOrEqual(8192);
+    expect(
+      wideResult.explanations.some((e) => e.summary.includes("dense weights must stream")),
+    ).toBe(true);
   });
 
   it("uses explicit MoE offload (--n-cpu-moe or --cpu-moe + --moe-cache-mib) in max_speed mode without conflicting flags", () => {
@@ -427,12 +516,24 @@ describe("optimizer", () => {
     expect(speedResult.config.threads).toBe(8);
     expect(speedResult.config.threadsBatch).toBe(16);
 
-    // Balanced goal uses --fit on with tuned --fit-target.
-    const balancedResult = analyzeAndOptimizeLoadConfig(gpu12Gb, moeMeta, { goal: "balanced" });
-    expect(balancedResult.strategy).toBe("moe_auto_fit");
-    expect(balancedResult.config.gpuLayers).toBe("auto");
-    expect(balancedResult.config.fit).toBe("on");
-    expect(balancedResult.config.fitTargetMib).toBe(512);
+    // Balanced goal uses --fit on with consistent per-device --fit-target (768 MiB on 12 GiB).
+    const balancedLinux = analyzeAndOptimizeLoadConfig(gpu12Gb, moeMeta, {
+      goal: "balanced",
+      platform: "linux",
+    });
+    expect(balancedLinux.strategy).toBe("moe_auto_fit");
+    expect(balancedLinux.config.gpuLayers).toBe("auto");
+    expect(balancedLinux.config.fit).toBe("on");
+    expect(balancedLinux.config.fitTargetMib).toBe(768);
+
+    const balancedWin = analyzeAndOptimizeLoadConfig(gpu12Gb, moeMeta, {
+      goal: "balanced",
+      platform: "win32",
+    });
+    expect(balancedWin.strategy).toBe("moe_auto_fit");
+    expect(balancedWin.config.fit).toBe("on");
+    expect(balancedWin.config.fitTargetMib).toBe(768);
+    expect(speedResult.config.moeCacheCpuShare).toBe(0);
   });
 
   it("caps --cache-ram on tight host RAM, splits multi-GPU VRAM proportionally, and reports mmproj tradeoff", () => {
@@ -566,5 +667,274 @@ describe("optimizer", () => {
     expect(tinyCtx.config.contextSize).toBe(1024);
     expect(tinyCtx.config.batchSize).toBeLessThanOrEqual(1024);
     expect(tinyCtx.config.microBatchSize).toBeLessThanOrEqual(tinyCtx.config.batchSize ?? 1024);
+  });
+
+  it("enforces real-world llama.cpp invariants across OSes, multi-GPU --fit, symmetric KV, and Windows MoE loading", () => {
+    const GIB = 1024 * 1024 * 1024;
+    const perLayer = Array.from({ length: 30 }, () => ({
+      attentionBytes: 0.04 * GIB,
+      denseFfnBytes: 0.02 * GIB,
+      moeExpertBytes: 0.45 * GIB, // 13.5 GiB routed experts
+    }));
+    const gemma26bMeta: GgufDisplayMetadata = ggufDisplayMetadata({
+      architecture: "gemma4",
+      name: "Gemma 4 26B-A4B",
+      fileSizeBytes: 15.9 * GIB,
+      blockCount: 30,
+      expertCount: 128,
+      expertUsedCount: 8,
+      contextLength: 262144,
+      embeddingLength: 2816,
+      attentionHeadCount: 16,
+      attentionHeadCountKv: 8,
+      slidingWindowSize: 1024,
+      fullAttentionLayerCount: 5,
+      swaLayerCount: 25,
+      kvFullKeyDimsPerToken: 5 * 2 * 512,
+      kvFullValueDimsPerToken: 5 * 2 * 512,
+      kvSwaKeyDimsPerToken: 25 * 8 * 256,
+      kvSwaValueDimsPerToken: 25 * 8 * 256,
+      tensorBreakdown: {
+        totalBytes: 15.9 * GIB,
+        nonLayerBytes: 0.6 * GIB,
+        perLayerEmbeddingBytes: 0,
+        attentionBytes: 1.2 * GIB,
+        denseFfnBytes: 0.6 * GIB,
+        moeExpertBytes: 13.5 * GIB,
+        perLayer,
+      },
+    });
+
+    // 1. Windows 4C/8T + 24 GiB RAM (14.6 GiB free) + GTX 1660 Ti 6 GiB (5.26 GiB free)
+    const winMidPc: HardwareInfo = {
+      cpuThreads: 8,
+      cpuPhysicalCores: 4,
+      totalRamBytes: 23.94 * GIB,
+      availableRamBytes: 14.58 * GIB,
+      gpus: [
+        {
+          name: "NVIDIA GeForce GTX 1660 Ti",
+          vramBytes: 6 * GIB,
+          freeVramBytes: 5.26 * GIB,
+          backend: "cuda",
+        },
+      ],
+    };
+
+    const winBalanced = analyzeAndOptimizeLoadConfig(winMidPc, gemma26bMeta, {
+      goal: "balanced",
+      platform: "win32",
+    });
+    expect(winBalanced.strategy).toBe("moe_auto_fit");
+    expect(winBalanced.config.gpuLayers).toBe("auto");
+    expect(winBalanced.config.fit).toBe("on");
+    // Windows 6 GiB balanced uses --fit-target 512 MiB (safe WDDM floor, reclaiming 512 MiB).
+    expect(winBalanced.config.fitTargetMib).toBe(512);
+    // Uses all 4 physical cores (not 3).
+    expect(winBalanced.config.threads).toBe(4);
+    expect(winBalanced.config.threadsBatch).toBe(4);
+    // Tight 6 GiB GPU caps balanced spilling MoE context at 16k so VRAM stays available for experts.
+    expect(winBalanced.config.contextSize).toBeLessThanOrEqual(16384);
+    // Symmetric KV cache only (never mixed q8_0/q4_0) with flashAttn on.
+    expect(winBalanced.config.kvCacheTypeK).toBe(winBalanced.config.kvCacheTypeV);
+    expect(winBalanced.config.flashAttn).toBe("on");
+    // Moderate Windows RAM headroom (~2–3 GiB left): disables mmap (--load-mode none) without hard VirtualLock.
+    expect(winBalanced.config.mlock).toBe(false);
+    expect(winBalanced.config.noMmap).toBe(true);
+    // Preserves a small lazy prompt cache instead of dropping straight to 0.
+    expect(winBalanced.config.cacheRamMib ?? 0).toBeGreaterThanOrEqual(512);
+
+    const winSpeed = analyzeAndOptimizeLoadConfig(winMidPc, gemma26bMeta, {
+      goal: "max_speed",
+      platform: "win32",
+    });
+    expect(winSpeed.strategy).toBe("moe_explicit_offload");
+    expect(winSpeed.config.fit).toBe("off");
+    expect(winSpeed.config.contextSize).toBeLessThanOrEqual(8192);
+    expect(winSpeed.config.kvCacheTypeK).toBe(winSpeed.config.kvCacheTypeV);
+    expect(winSpeed.config.moeCacheCpuShare).toBe(0);
+    // Never enables a tiny < 10% thrashing MoE cache.
+    expect(winSpeed.config.moeCacheMib).toBe(0);
+
+    const winMaxCtx = analyzeAndOptimizeLoadConfig(winMidPc, gemma26bMeta, {
+      goal: "max_context",
+      platform: "win32",
+    });
+    expect(winMaxCtx.strategy).toBe("moe_auto_fit");
+    expect(winMaxCtx.config.fit).toBe("on");
+    expect(winMaxCtx.config.fitTargetMib).toBe(512);
+    // Stops at Q8_0 once coherent long context (>= 16k) fits; never auto-degrades to Q4_0.
+    expect(winMaxCtx.config.kvCacheTypeK).toBe("q8_0");
+    expect(winMaxCtx.config.kvCacheTypeV).toBe("q8_0");
+    expect(winMaxCtx.config.contextSize ?? 0).toBeGreaterThan(winBalanced.config.contextSize ?? 0);
+
+    // 2. Multi-GPU + --fit on NEVER passes --tensor-split (would abort llama_params_fit) and clears stale split.
+    const dualGpu: HardwareInfo = {
+      cpuThreads: 16,
+      cpuPhysicalCores: 8,
+      totalRamBytes: 64 * GIB,
+      availableRamBytes: 48 * GIB,
+      gpus: [
+        { name: "RTX 3060 #0", vramBytes: 6 * GIB, freeVramBytes: 5.5 * GIB, backend: "cuda" },
+        { name: "RTX 3060 #1", vramBytes: 6 * GIB, freeVramBytes: 5.5 * GIB, backend: "cuda" },
+      ],
+    };
+    const multiGpuFit = analyzeAndOptimizeLoadConfig(dualGpu, gemma26bMeta, {
+      goal: "balanced",
+      platform: "linux",
+      currentConfig: { tensorSplit: [50, 50] },
+    });
+    expect(multiGpuFit.config.fit).toBe("on");
+    expect(multiGpuFit.config.tensorSplit).toBeUndefined();
+    expect(multiGpuFit.clearFields).toContain("tensorSplit");
+
+    // 3. Apple Silicon unified Metal never enables mlock, noMmap, or redundant moeCacheMib.
+    const appleSilicon: HardwareInfo = {
+      cpuThreads: 12,
+      cpuPhysicalCores: 12,
+      cpuPerformanceCores: 6,
+      totalRamBytes: 16 * GIB,
+      availableRamBytes: 12 * GIB,
+      gpus: [
+        { name: "Apple M3 Pro", vramBytes: 12 * GIB, freeVramBytes: 10.8 * GIB, backend: "metal" },
+      ],
+    };
+    const macMoe = analyzeAndOptimizeLoadConfig(appleSilicon, gemma26bMeta, {
+      goal: "max_speed",
+      platform: "darwin",
+    });
+    expect(macMoe.config.mlock).toBe(false);
+    expect(macMoe.config.noMmap).toBe(false);
+    expect(macMoe.config.moeCacheMib).toBe(0);
+
+    // 4. Vulkan never enables moeCacheMib (avoids device buffer-limit crashes).
+    const vulkanGpu: HardwareInfo = {
+      cpuThreads: 16,
+      cpuPhysicalCores: 8,
+      totalRamBytes: 32 * GIB,
+      availableRamBytes: 24 * GIB,
+      gpus: [
+        { name: "Radeon RX 7600", vramBytes: 8 * GIB, freeVramBytes: 7.4 * GIB, backend: "vulkan" },
+      ],
+    };
+    const vulkanSpeed = analyzeAndOptimizeLoadConfig(vulkanGpu, gemma26bMeta, {
+      goal: "max_speed",
+      platform: "linux",
+    });
+    expect(vulkanSpeed.config.moeCacheMib).toBe(0);
+
+    // 5. CPU-only with quantized KV always enables flashAttn "on" (required by llama-server for quantized V cache).
+    const cpuMaxCtxHost: HardwareInfo = {
+      cpuThreads: 16,
+      cpuPhysicalCores: 8,
+      totalRamBytes: 12 * GIB,
+      availableRamBytes: 8 * GIB,
+      gpus: [],
+    };
+    const cpuMaxCtx = analyzeAndOptimizeLoadConfig(
+      cpuMaxCtxHost,
+      { ...mockMeta, fileSizeBytes: 5 * GIB, contextLength: 131072 },
+      { goal: "max_context", platform: "linux" },
+    );
+    expect(cpuMaxCtx.strategy).toBe("cpu_only");
+    expect(cpuMaxCtx.config.kvCacheTypeK).toBe(cpuMaxCtx.config.kvCacheTypeV);
+    if (cpuMaxCtx.config.kvCacheTypeV !== "f16") {
+      expect(cpuMaxCtx.config.flashAttn).toBe("on");
+    }
+
+    // 6. Full GPU offload caps host threads to <= 8 to avoid idle spin-polling worker overhead.
+    const highCoreHost: HardwareInfo = {
+      cpuThreads: 64,
+      cpuPhysicalCores: 32,
+      totalRamBytes: 64 * GIB,
+      availableRamBytes: 48 * GIB,
+      gpus: [
+        { name: "NVIDIA RTX 4090", vramBytes: 24 * GIB, freeVramBytes: 23 * GIB, backend: "cuda" },
+      ],
+    };
+    const fullGpuHighCore = analyzeAndOptimizeLoadConfig(highCoreHost, mockMeta, {
+      platform: "win32",
+    });
+    expect(fullGpuHighCore.strategy).toBe("full_gpu");
+    expect(fullGpuHighCore.config.threads).toBe(8);
+    expect(fullGpuHighCore.config.mlock).toBe(false);
+    expect(fullGpuHighCore.config.noMmap).toBe(false);
+
+    // 7. Qwen 3.5 4B hybrid SSM (3.22 GiB, 8 attention + 24 DeltaNet layers) on 6 GiB GPU:
+    // Balanced and Max Speed keep lossless F16 KV, Max Context reaches 64k Q8_0 (never Q4_0),
+    // and explicit huge target forcing Q4_0 emits a quality warning.
+    const qwen35Meta: GgufDisplayMetadata = ggufDisplayMetadata({
+      architecture: "qwen35",
+      name: "Palette RP 4B",
+      fileSizeBytes: 3.23 * GIB,
+      blockCount: 32,
+      contextLength: 262144,
+      embeddingLength: 2560,
+      attentionHeadCount: 16,
+      attentionHeadCountKv: 4,
+      attentionKeyLength: 256,
+      attentionValueLength: 256,
+      fullAttentionLayerCount: 8,
+      swaLayerCount: 0,
+      recurrentLayerCount: 24,
+      recurrentStateBytes: 53 * 1024 * 1024,
+      kvFullKeyDimsPerToken: 8192,
+      kvFullValueDimsPerToken: 8192,
+      kvSwaKeyDimsPerToken: 0,
+      kvSwaValueDimsPerToken: 0,
+      tensorBreakdown: {
+        totalBytes: 3.22 * GIB,
+        nonLayerBytes: 0.49 * GIB,
+        perLayerEmbeddingBytes: 0,
+        attentionBytes: 1.0 * GIB,
+        denseFfnBytes: 1.73 * GIB,
+        moeExpertBytes: 0,
+      },
+    });
+    const qwenBalanced = analyzeAndOptimizeLoadConfig(winMidPc, qwen35Meta, {
+      goal: "balanced",
+      platform: "win32",
+    });
+    expect(qwenBalanced.strategy).toBe("full_gpu");
+    expect(qwenBalanced.config.kvCacheTypeK).toBe("f16");
+    expect(qwenBalanced.config.kvCacheTypeV).toBe("f16");
+    expect(qwenBalanced.config.contextSize).toBeGreaterThanOrEqual(32768);
+    expect(
+      qwenBalanced.explanations.some((e) => e.detail?.includes("24 recurrent/SSM layers")),
+    ).toBe(true);
+
+    const qwenSpeed = analyzeAndOptimizeLoadConfig(winMidPc, qwen35Meta, {
+      goal: "max_speed",
+      platform: "win32",
+    });
+    expect(qwenSpeed.strategy).toBe("full_gpu");
+    expect(qwenSpeed.config.kvCacheTypeK).toBe("f16");
+    expect(qwenSpeed.config.kvCacheTypeV).toBe("f16");
+    expect(qwenSpeed.config.contextSize).toBe(16384);
+
+    const qwenMaxCtx = analyzeAndOptimizeLoadConfig(winMidPc, qwen35Meta, {
+      goal: "max_context",
+      platform: "win32",
+    });
+    expect(qwenMaxCtx.strategy).toBe("full_gpu");
+    expect(qwenMaxCtx.config.kvCacheTypeK).toBe("q8_0");
+    expect(qwenMaxCtx.config.kvCacheTypeV).toBe("q8_0");
+    expect(qwenMaxCtx.config.contextSize).toBeGreaterThanOrEqual(49152);
+    expect(qwenMaxCtx.config.contextSize ?? 0).toBeGreaterThan(
+      qwenBalanced.config.contextSize ?? 0,
+    );
+
+    const qwenExplicitQ4 = analyzeAndOptimizeLoadConfig(winMidPc, qwen35Meta, {
+      goal: "max_context",
+      targetContextSize: 98304,
+      platform: "win32",
+    });
+    expect(qwenExplicitQ4.strategy).toBe("full_gpu");
+    expect(qwenExplicitQ4.config.kvCacheTypeK).toBe("q4_0");
+    expect(
+      qwenExplicitQ4.explanations.some(
+        (e) => e.kind === "warning" && e.summary.includes("4-bit (Q4_0)"),
+      ),
+    ).toBe(true);
   });
 });

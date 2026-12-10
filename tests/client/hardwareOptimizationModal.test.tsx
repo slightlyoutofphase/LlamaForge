@@ -427,6 +427,7 @@ describe("HardwareOptimizationModal", () => {
                 cpuMoe: false,
                 nCpuMoe: 18,
                 mlock: false,
+                noMmap: true,
                 threads: 8,
                 threadsBatch: 8,
               },
@@ -496,6 +497,7 @@ describe("HardwareOptimizationModal", () => {
     });
 
     expect(await screen.findByText("Lock in RAM (mlock)")).toBeTruthy();
+    expect(screen.getByText("Disable mmap (no-mmap)")).toBeTruthy();
     expect(screen.queryByText(/auto \(mmap\)/i)).toBeNull();
     expect(screen.getByText("unlimited (-1)")).toBeTruthy();
     expect(screen.getByText("default (8192 MiB)")).toBeTruthy();
@@ -525,6 +527,7 @@ describe("HardwareOptimizationModal", () => {
     const appliedClear = onApply.mock.calls[0]?.[1] as string[];
     expect("cpuMoe" in appliedConfig).toBe(false);
     expect("nCpuMoe" in appliedConfig).toBe(false);
+    expect(appliedConfig["noMmap"]).toBe(true);
     expect(appliedClear).toEqual(expect.arrayContaining(["cacheRamMib", "fitTargetMib"]));
   });
 });

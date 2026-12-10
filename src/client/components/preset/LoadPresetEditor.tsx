@@ -1169,8 +1169,10 @@ export function LoadPresetEditor() {
               className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-md px-2 py-1 outline-none font-mono text-sm disabled:opacity-50"
             />
             <p className="text-[11px] text-[var(--color-text-muted)]">
-              Free VRAM safety margin per GPU for `--fit` (default 1024 MiB). Lowering to 300–512
-              MiB on 6–8 GiB GPUs lets `--n-gpu-layers auto` keep more layers in VRAM.
+              Free VRAM safety margin left idle per GPU after weights, KV cache, and compute buffers
+              (default 1024 MiB). Lowering to 512 MiB on 6–8 GiB GPUs lets `--n-gpu-layers auto`
+              keep more layers in VRAM; avoid going below 512 MiB on Windows display GPUs to prevent
+              WDDM Shared GPU Memory spill.
             </p>
           </div>
           <div className="space-y-1">
@@ -1254,10 +1256,17 @@ export function LoadPresetEditor() {
                 setLocalState((prev) => {
                   if (!prev?.config) return prev;
                   const existing = prev.config;
+                  const hasVisionProjector = Boolean(
+                    existing.mmProjPath?.trim() ||
+                    matchingModel?.mmProjPath ||
+                    matchingModel?.metadata?.hasVisionEncoder,
+                  );
                   const floored = applyImageTokenBatchFloor(
                     existing.batchSize,
                     existing.microBatchSize,
-                    imageMaxTokens,
+                    hasVisionProjector && existing.loadMmproj !== false
+                      ? imageMaxTokens
+                      : undefined,
                     matchingModel?.metadata?.architecture,
                   );
                   const imageMinTokens = Math.min(

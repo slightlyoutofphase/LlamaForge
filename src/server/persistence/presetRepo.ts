@@ -1812,6 +1812,7 @@ export async function ensureModelDefaultPresets(
         const baseConfig = createDefaultLoadConfig(m.primaryPath);
         const now = Date.now();
         const uniqueName = allocateUniqueNameIntoSet(desiredAutoName, usedLoadNameKeys);
+        const hasVisionProjector = Boolean(m.mmProjPath || m.metadata.hasVisionEncoder);
         const newLoadPreset: LoadPreset = {
           id: Bun.randomUUIDv7(),
           name: uniqueName,
@@ -1827,12 +1828,14 @@ export async function ensureModelDefaultPresets(
             ...baseConfig,
             mmProjPath: m.mmProjPath,
             contextSize: seededLoadContextSize(m.metadata.contextLength),
-            ...applyImageTokenBatchFloor(
-              baseConfig.batchSize,
-              baseConfig.microBatchSize,
-              baseConfig.imageMaxTokens,
-              m.metadata.architecture,
-            ),
+            ...(hasVisionProjector
+              ? applyImageTokenBatchFloor(
+                  baseConfig.batchSize,
+                  baseConfig.microBatchSize,
+                  baseConfig.imageMaxTokens,
+                  m.metadata.architecture,
+                )
+              : {}),
           },
           createdAt: now,
           updatedAt: now,

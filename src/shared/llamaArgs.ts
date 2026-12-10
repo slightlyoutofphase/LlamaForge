@@ -137,10 +137,11 @@ export function buildLlamaServerArgs(
   options: BuildLlamaServerArgsOptions,
 ): readonly string[] {
   const { port, architecture, mediaPath, slotSavePath, appLogLevel } = options;
+  const hasActiveMmproj = config.loadMmproj !== false && Boolean(config.mmProjPath?.trim());
   const { batchSize, microBatchSize } = applyImageTokenBatchFloor(
     config.batchSize,
     config.microBatchSize,
-    config.imageMaxTokens,
+    hasActiveMmproj ? config.imageMaxTokens : undefined,
     architecture,
   );
   const args: string[] = [
