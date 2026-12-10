@@ -508,4 +508,63 @@ describe("optimizer", () => {
     expect(shortfall.config.contextSize ?? 0).toBeLessThan(65536);
     expect(shortfall.explanations.some((e) => e.kind === "warning")).toBe(true);
   });
+
+  it("keeps suggested fields clean, preserves user vision budgets, clears stale fields, and clamps batchSize to contextSize", () => {
+    const GIB = 1024 * 1024 * 1024;
+    // Dense text-only model with stale MoE/cache/noKvOffload/tensorSplit fields on currentConfig.
+    const denseWithStale = analyzeAndOptimizeLoadConfig(mockHardware, mockMeta, {
+      loadMmproj: true,
+      currentConfig: {
+        loadMmproj: true,
+        noKvOffload: true,
+        fitTargetMib: 384,
+        cacheRamMib: 1024,
+        tensorSplit: [50, 50],
+        threadsBatch: -1,
+      },
+    });
+    expect(denseWithStale.config.loadMmproj).toBeUndefined();
+    expect(denseWithStale.config.cpuMoe).toBeUndefined();
+    expect(denseWithStale.config.nCpuMoe).toBeUndefined();
+    expect(denseWithStale.config.moeCacheMib).toBeUndefined();
+    expect(denseWithStale.config.noKvOffload).toBe(false);
+    expect(denseWithStale.config.threadsBatch).toBe(denseWithStale.config.threads);
+    expect(denseWithStale.clearFields).toEqual(
+      expect.arrayContaining(["fitTargetMib", "cacheRamMib", "tensorSplit"]),
+    );
+
+    // Gemma 4 vision model preserves user's chosen 1120 imageMaxTokens and floors ubatch to 1120.
+    const gemmaVisionMeta: GgufDisplayMetadata = {
+      ...mockMeta,
+      architecture: "gemma4",
+      hasVisionEncoder: true,
+      contextLength: 32768,
+    };
+    const visionResult = analyzeAndOptimizeLoadConfig(mockHardware, gemmaVisionMeta, {
+      mmprojBytes: 0.8 * GIB,
+      loadMmproj: true,
+      currentConfig: { imageMaxTokens: 1120, imageMinTokens: 140 },
+    });
+    expect(visionResult.config.imageMaxTokens).toBe(1120);
+    expect(visionResult.config.imageMinTokens).toBe(140);
+    expect(visionResult.config.microBatchSize).toBe(1120);
+
+    // Native context cap warning when requested target exceeds model contextLength.
+    const capped = analyzeAndOptimizeLoadConfig(mockHardware, mockMeta, {
+      targetContextSize: 65536,
+    });
+    expect(capped.config.contextSize).toBe(8192);
+    expect(
+      capped.explanations.some((e) => e.kind === "warning" && e.summary.includes("native 8k")),
+    ).toBe(true);
+
+    // Small native context never gets a larger batchSize than contextSize.
+    const tinyCtx = analyzeAndOptimizeLoadConfig(mockHardware, {
+      ...mockMeta,
+      contextLength: 1024,
+    });
+    expect(tinyCtx.config.contextSize).toBe(1024);
+    expect(tinyCtx.config.batchSize).toBeLessThanOrEqual(1024);
+    expect(tinyCtx.config.microBatchSize).toBeLessThanOrEqual(tinyCtx.config.batchSize ?? 1024);
+  });
 });

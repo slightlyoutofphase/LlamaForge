@@ -206,6 +206,7 @@ const GGML_QUANT_TRAITS: Readonly<Record<number, readonly [number, number]>> = {
   40: [64, 36], // NVFP4
   41: [128, 18], // Q1_0
   42: [32, 10], // Q2_0
+  43: [1, 1], // F8_E4M3
 };
 
 /**
@@ -366,6 +367,7 @@ export function summarizeGgufTensorBreakdown(
     denseFfnBytes,
     moeExpertBytes,
     ...(perLayer.length > 0 ? { perLayer } : {}),
+    shardCount: 1,
   };
 }
 
@@ -425,6 +427,7 @@ export function mergeGgufTensorBreakdowns(
     denseFfnBytes,
     moeExpertBytes,
     ...(perLayer.length > 0 ? { perLayer } : {}),
+    shardCount: breakdowns.length,
   };
 }
 
@@ -535,7 +538,7 @@ function computeKvGeometry(params: {
     if (archLower === "gemma2") {
       return layerIdx % 2 === 0;
     }
-    if (archLower === "gemma3" || archLower === "gemma3n") {
+    if (archLower === "gemma3" || archLower === "gemma3n" || archLower === "gemma4") {
       return (layerIdx + 1) % 6 !== 0;
     }
     return true;
@@ -818,10 +821,16 @@ export async function enrichMetadataForOptimization(
 ): Promise<GgufDisplayMetadata> {
   const shardPaths = resolveGgufShardPaths(fileAbsolutePath);
   const isSplit = shardPaths.length > 1;
+  const missingSplitShards =
+    isSplit &&
+    cachedMetadata.tensorBreakdown !== undefined &&
+    ((cachedMetadata.tensorBreakdown.shardCount ?? 1) < shardPaths.length ||
+      cachedMetadata.tensorBreakdown.totalBytes < cachedMetadata.fileSizeBytes * 0.85);
   const needsHeaderRefresh =
     cachedMetadata.tensorBreakdown === undefined ||
     cachedMetadata.kvFullKeyDimsPerToken === undefined ||
-    (isSplit && cachedMetadata.tensorBreakdown.totalBytes < cachedMetadata.fileSizeBytes * 0.85);
+    cachedMetadata.fileSizeBytes <= 0 ||
+    missingSplitShards;
 
   if (!needsHeaderRefresh) {
     return cachedMetadata;
@@ -837,11 +846,14 @@ export async function enrichMetadataForOptimization(
     if (freshPrimary.tensorBreakdown) {
       breakdowns.push(freshPrimary.tensorBreakdown);
     }
+    let combinedFileSizeBytes =
+      Number.isFinite(primaryFile.size) && primaryFile.size > 0 ? primaryFile.size : 0;
 
     if (isSplit) {
       const siblingPaths = shardPaths.slice(1);
       const blockCount = freshPrimary.blockCount ?? cachedMetadata.blockCount;
       const siblingBreakdowns = new Array<GgufTensorBreakdown | undefined>(siblingPaths.length);
+      const siblingSizes = new Array<number>(siblingPaths.length).fill(0);
       let nextIdx = 0;
       const workerCount = Math.min(SPLIT_SHARD_PARSE_CONCURRENCY, siblingPaths.length);
       await Promise.all(
@@ -859,6 +871,9 @@ export async function enrichMetadataForOptimization(
                 tensorDataOffset?: bigint;
               };
               const shardSize = shardFile.size;
+              if (Number.isFinite(shardSize) && shardSize > 0) {
+                siblingSizes[currentIdx] = shardSize;
+              }
               siblingBreakdowns[currentIdx] = summarizeGgufTensorBreakdown(
                 shardParsed.tensorInfos,
                 blockCount,
@@ -871,14 +886,22 @@ export async function enrichMetadataForOptimization(
           }
         }),
       );
+      for (const size of siblingSizes) combinedFileSizeBytes += size;
       for (const shardBreakdown of siblingBreakdowns) {
         if (shardBreakdown) breakdowns.push(shardBreakdown);
       }
     }
 
     const mergedBreakdown = mergeGgufTensorBreakdowns(breakdowns);
+    const resolvedFileSizeBytes =
+      cachedMetadata.fileSizeBytes > 0
+        ? cachedMetadata.fileSizeBytes
+        : combinedFileSizeBytes > 0
+          ? combinedFileSizeBytes
+          : cachedMetadata.fileSizeBytes;
     const enriched: GgufDisplayMetadata = {
       ...cachedMetadata,
+      fileSizeBytes: resolvedFileSizeBytes,
       ...(freshPrimary.attentionKeyLength !== undefined
         ? { attentionKeyLength: freshPrimary.attentionKeyLength }
         : {}),

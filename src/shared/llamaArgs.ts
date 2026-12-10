@@ -8,7 +8,7 @@
 import { clampVideoFps, DEFAULT_VIDEO_FPS } from "./defaults";
 import { applyImageTokenBatchFloor, resolveImageMinTokens } from "./imageTokens";
 import { isGemma4Architecture } from "./thinkingTags";
-import type { GpuLayersValue, LoraAdapterConfig, ModelLoadConfig } from "./types";
+import type { AppSettings, GpuLayersValue, LoraAdapterConfig, ModelLoadConfig } from "./types";
 
 /**
  * Options controlling server-runtime fields appended to {@link buildLlamaServerArgs}.
@@ -22,6 +22,51 @@ export interface BuildLlamaServerArgsOptions {
   mediaPath?: string | undefined;
   /** Optional disk KV cache directory passed as `--slot-save-path`. */
   slotSavePath?: string | undefined;
+  /**
+   * Application log level from settings, mapped to llama-server `--log-verbosity` /
+   * `--log-verbose` whenever the load preset does not set an explicit numeric override.
+   */
+  appLogLevel?: AppSettings["logLevel"] | undefined;
+}
+
+/**
+ * Resolves the llama-server logging CLI flags from an optional per-preset numeric
+ * verbosity override and the application-wide log level.
+ *
+ * Per `llama-server --help`, `--log-verbosity N` accepts `0` (generic), `1` (error),
+ * `2` (warning), `3` (info, default), `4` (trace), and `5` (debug), while
+ * `--log-verbose` enables full unbounded diagnostic output. When `appLogLevel` is
+ * `"off"`, verbosity is set to `1` (errors only) rather than `--log-disable` so
+ * startup crash and port-conflict diagnostics remain readable in boot logs while
+ * the application logger suppresses broadcasting.
+ *
+ * @param presetLogLevel - Optional per-preset `--log-verbosity` override (`0..5`).
+ * @param appLogLevel - Optional global application log level from settings.
+ * @returns Zero, one, or two CLI tokens to append to the llama-server invocation.
+ */
+export function resolveLlamaServerLogArgs(
+  presetLogLevel: number | undefined,
+  appLogLevel?: AppSettings["logLevel"] | undefined,
+): readonly string[] {
+  if (typeof presetLogLevel === "number" && Number.isFinite(presetLogLevel)) {
+    const clamped = Math.min(5, Math.max(0, Math.trunc(presetLogLevel)));
+    return ["--log-verbosity", String(clamped)];
+  }
+  switch (appLogLevel) {
+    case "off":
+    case "error":
+      return ["--log-verbosity", "1"];
+    case "warn":
+      return ["--log-verbosity", "2"];
+    case "info":
+      return ["--log-verbosity", "3"];
+    case "debug":
+      return ["--log-verbosity", "5"];
+    case "verbose":
+      return ["--log-verbose"];
+    default:
+      return [];
+  }
 }
 
 /**
@@ -91,7 +136,7 @@ export function buildLlamaServerArgs(
   config: ModelLoadConfig,
   options: BuildLlamaServerArgsOptions,
 ): readonly string[] {
-  const { port, architecture, mediaPath, slotSavePath } = options;
+  const { port, architecture, mediaPath, slotSavePath, appLogLevel } = options;
   const { batchSize, microBatchSize } = applyImageTokenBatchFloor(
     config.batchSize,
     config.microBatchSize,
@@ -220,8 +265,9 @@ export function buildLlamaServerArgs(
   if (config.numa !== undefined) {
     args.push("--numa", config.numa);
   }
-  if (config.logLevel !== undefined) {
-    args.push("--log-verbosity", String(config.logLevel));
+  const logArgs = resolveLlamaServerLogArgs(config.logLevel, appLogLevel);
+  if (logArgs.length > 0) {
+    args.push(...logArgs);
   }
   if (config.seedOverride !== undefined) {
     args.push("--seed", String(config.seedOverride));

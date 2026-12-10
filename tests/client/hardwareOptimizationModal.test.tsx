@@ -412,4 +412,119 @@ describe("HardwareOptimizationModal", () => {
     expect(applied["loadMmproj"]).toBe(false);
     expect("threads" in applied).toBe(false);
   });
+
+  it("formats mlock, unlimited cacheRamMib, clearFields, native context ceiling, and couples cpuMoe/nCpuMoe cleanly", async () => {
+    const GIB = 1024 * 1024 * 1024;
+    const onApply = mock();
+    globalThis.fetch = asFetch(
+      mock(() =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              config: {
+                gpuLayers: -1,
+                fit: "off",
+                cpuMoe: false,
+                nCpuMoe: 18,
+                mlock: false,
+                threads: 8,
+                threadsBatch: 8,
+              },
+              clearFields: ["cacheRamMib", "fitTargetMib"],
+              modelContextLength: 32768,
+              goal: "max_speed",
+              strategy: "moe_explicit_offload",
+              budget: {
+                vramBudgetBytes: 11 * GIB,
+                vramTotalBytes: 12 * GIB,
+                vramWeightsBytes: 8 * GIB,
+                vramKvCacheBytes: 1 * GIB,
+                vramCompanionBytes: 0,
+                vramComputeBytes: 0.4 * GIB,
+                vramReserveBytes: 0.4 * GIB,
+                ramTotalBytes: 32 * GIB,
+                ramAvailableBytes: 20 * GIB,
+                ramWeightsBytes: 6 * GIB,
+                ramKvCacheBytes: 0,
+                ramPromptCacheBytes: 2 * GIB,
+              },
+              explanations: [
+                { field: "gpuLayers", summary: "Explicit MoE placement", kind: "change" },
+              ],
+              hardware: {
+                totalRamBytes: 32 * GIB,
+                availableRamBytes: 20 * GIB,
+                cpuThreads: 16,
+                cpuPhysicalCores: 8,
+                gpus: [
+                  {
+                    name: "RTX 4070",
+                    vramBytes: 12 * GIB,
+                    freeVramBytes: 11 * GIB,
+                    backend: "cuda",
+                  },
+                ],
+              },
+              usedExactTensorLayout: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        ),
+      ),
+    );
+
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <HardwareOptimizationModal
+            modelPath="/models/moe.gguf"
+            currentConfig={{
+              gpuLayers: "auto",
+              cpuMoe: true,
+              nCpuMoe: 0,
+              mlock: true,
+              cacheRamMib: -1,
+              fitTargetMib: 384,
+              threads: 3,
+              threadsBatch: -1,
+            }}
+            onApply={onApply}
+            onClose={() => {}}
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(await screen.findByText("Lock in RAM (mlock)")).toBeTruthy();
+    expect(screen.queryByText(/auto \(mmap\)/i)).toBeNull();
+    expect(screen.getByText("unlimited (-1)")).toBeTruthy();
+    expect(screen.getByText("default (8192 MiB)")).toBeTruthy();
+    expect(screen.getByText("auto (-1)")).toBeTruthy();
+    expect(screen.getByText("OS / Other Apps:")).toBeTruthy();
+
+    // Options exceeding modelContextLength (32768) are disabled in Target Ctx select.
+    const ctx64k = screen.getByRole("option", { name: /64k/i }) as HTMLOptionElement;
+    expect(ctx64k.disabled).toBe(true);
+
+    // Unchecking cpuMoe also unchecks nCpuMoe so partial selection never leaves cpuMoe=true + nCpuMoe>0.
+    const cpuMoeCheckbox = screen.getByLabelText(/All MoE Experts on CPU/i) as HTMLInputElement;
+    const nCpuMoeCheckbox = screen.getByLabelText(/CPU MoE Layers/i) as HTMLInputElement;
+    expect(cpuMoeCheckbox.checked).toBe(true);
+    expect(nCpuMoeCheckbox.checked).toBe(true);
+    await act(async () => {
+      fireEvent.click(cpuMoeCheckbox);
+    });
+    expect(cpuMoeCheckbox.checked).toBe(false);
+    expect(nCpuMoeCheckbox.checked).toBe(false);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /apply settings/i }));
+    });
+    expect(onApply).toHaveBeenCalledTimes(1);
+    const appliedConfig = onApply.mock.calls[0]?.[0] as Record<string, unknown>;
+    const appliedClear = onApply.mock.calls[0]?.[1] as string[];
+    expect("cpuMoe" in appliedConfig).toBe(false);
+    expect("nCpuMoe" in appliedConfig).toBe(false);
+    expect(appliedClear).toEqual(expect.arrayContaining(["cacheRamMib", "fitTargetMib"]));
+  });
 });

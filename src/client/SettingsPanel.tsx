@@ -677,6 +677,10 @@ export const SettingsPanel = memo(function SettingsPanel() {
               <option value="debug">Debug</option>
               <option value="verbose">Verbose</option>
             </select>
+            <p className="text-[10px] text-[var(--color-text-muted)] leading-tight">
+              Controls both LlamaForge console logs and llama-server verbosity (applied on next
+              model load; individual load presets can override under Advanced).
+            </p>
           </div>
           <div className="space-y-2">
             <label htmlFor="fontSize" className="text-sm font-medium flex justify-between">

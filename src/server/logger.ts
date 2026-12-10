@@ -26,7 +26,7 @@ const EMITTED_LEVEL_PRIORITY: Record<EmittedLogLevel, number> = {
   info: 2,
   debug: 3,
   verbose: 4,
-  server: 3,
+  server: 2,
 };
 
 let isSilent = Bun.env.NODE_ENV === "test";
@@ -51,6 +51,15 @@ export function setSilent(silent: boolean): void {
  */
 export function setConfiguredLogLevel(level: LogLevel): void {
   configuredLogLevel = level;
+}
+
+/**
+ * Returns the currently active backend log level from application settings.
+ *
+ * @returns The configured {@link LogLevel}.
+ */
+export function getConfiguredLogLevel(): LogLevel {
+  return configuredLogLevel;
 }
 
 /**

@@ -347,6 +347,7 @@ export async function startServer(
         settings.llamaPortRangeMin,
         settings.llamaPortRangeMax,
         settings.lastLoadThinkingTagOverride,
+        settings.logLevel,
       );
       logInfo("Autoload completed successfully.");
     } catch (err) {

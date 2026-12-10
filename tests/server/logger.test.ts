@@ -76,8 +76,19 @@ describe("server logger and request message formatting", () => {
       setSilent(false);
       setConfiguredLogLevel("debug");
       expect(shouldEmitLog("info")).toBe(true);
+      expect(shouldEmitLog("server")).toBe(true);
       expect(shouldEmitLog("debug")).toBe(true);
       expect(shouldEmitLog("verbose")).toBe(false);
+
+      setConfiguredLogLevel("info");
+      expect(shouldEmitLog("server")).toBe(true);
+      expect(shouldEmitLog("debug")).toBe(false);
+
+      setConfiguredLogLevel("warn");
+      expect(shouldEmitLog("server")).toBe(false);
+      expect(shouldEmitLog("warn")).toBe(true);
+
+      setConfiguredLogLevel("debug");
 
       logVerbose("Should not emit at debug", { hidden: true });
       expect(debugSpy).not.toHaveBeenCalled();

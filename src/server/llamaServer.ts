@@ -21,6 +21,7 @@ import {
 import { modelPathsMatch } from "../shared/templateCapabilities";
 import { isGemma4Architecture } from "../shared/thinkingTags";
 import type {
+  AppSettings,
   LlamaServerStatus,
   LoraAdapterConfig,
   ModelLoadConfig,
@@ -30,6 +31,7 @@ import type {
 
 export { needsPostBootLoraScaleApply, resolveEnabledLoraAdapters };
 import { parseGgufMetadata } from "./ggufReader";
+import { invalidateHardwareCache } from "./hardwareProbe";
 import { logDebug, logError, logInfo, logWarn, shouldEmitLog } from "./logger";
 import {
   formatLoadStageDetail,
@@ -637,6 +639,7 @@ export function buildArgs(
   config: ModelLoadConfig,
   port: number,
   architecture?: string,
+  appLogLevel?: AppSettings["logLevel"],
 ): readonly string[] {
   const appRoot = getAppDataDir();
   return buildLlamaServerArgs(config, {
@@ -644,6 +647,7 @@ export function buildArgs(
     architecture,
     mediaPath: path.join(appRoot, "attachments"),
     slotSavePath: config.slotCacheEnabled === true ? getSlotCacheDir() : undefined,
+    appLogLevel,
   });
 }
 
@@ -800,6 +804,7 @@ export function loadModel(
   minPort: number,
   maxPort: number,
   thinkingTagOverride?: ThinkingTagConfig,
+  appLogLevel?: AppSettings["logLevel"],
 ): Promise<number> {
   if (!Number.isInteger(minPort) || !Number.isInteger(maxPort) || minPort <= 0 || maxPort <= 0) {
     return Promise.reject(
@@ -906,7 +911,7 @@ export function loadModel(
           throw new LoadCancelledError();
         }
 
-        const args = [...buildArgs(persistedConfig, port, architecture)];
+        const args = [...buildArgs(persistedConfig, port, architecture, appLogLevel)];
         if (tempJinjaPath) {
           args.push("--chat-template-file", tempJinjaPath);
         }
@@ -1008,6 +1013,7 @@ export function loadModel(
 
       resetTokenCountCache();
       resetActiveSlotState();
+      invalidateHardwareCache();
       setStatus("running");
       logInfo("Model server running", { port: boundPort, model: config.modelPath });
 
@@ -1396,6 +1402,30 @@ function evaluateHealthResponse(raw: string, streamEnded: boolean): "ok" | "fail
 type ServerLogLevel = "server" | "info" | "warn" | "error" | "debug";
 
 /**
+ * Infers an appropriate console log level from a plain-text llama-server output line
+ * so error and warning lines remain visible when the app log level is `"error"` or `"warn"`.
+ *
+ * @param line - Plain-text log line emitted by llama-server.
+ * @param defaultLevel - Fallback level when no explicit severity token is detected.
+ * @returns Classified {@link ServerLogLevel}.
+ */
+function classifyPlainServerLogLine(line: string, defaultLevel: ServerLogLevel): ServerLogLevel {
+  if (
+    /^(?:E\s|\s*(?:error|fatal)\b[:\s-]|srv\s+.*error)/i.test(line) ||
+    /\b(?:CUDA error|out of memory|failed to load model)\b/i.test(line)
+  ) {
+    return "error";
+  }
+  if (/^(?:W\s|\s*warn(?:ing)?\b[:\s-])/i.test(line)) {
+    return "warn";
+  }
+  if (/^(?:D\s|\s*(?:debug|trace)\b[:\s-])/i.test(line)) {
+    return "debug";
+  }
+  return defaultLevel;
+}
+
+/**
  * Records one llama-server log line and broadcasts it when the level is enabled.
  *
  * Blank lines are ignored. Complete lines and a final partial line share this path
@@ -1436,15 +1466,17 @@ function handleLogLine(line: string, defaultLevel: ServerLogLevel): void {
       }
       return;
     } catch {
-      if (shouldEmitLog(defaultLevel)) {
-        broadcastLog(defaultLevel, line);
+      const classified = classifyPlainServerLogLine(line, defaultLevel);
+      if (shouldEmitLog(classified)) {
+        broadcastLog(classified, line);
       }
       return;
     }
   }
 
-  if (shouldEmitLog(defaultLevel)) {
-    broadcastLog(defaultLevel, line);
+  const classified = classifyPlainServerLogLine(line, defaultLevel);
+  if (shouldEmitLog(classified)) {
+    broadcastLog(classified, line);
   }
 }
 
@@ -1558,6 +1590,7 @@ async function stopCurrentServerProcess(): Promise<void> {
   } finally {
     activeServerPid = null;
     resetTokenCountCache();
+    invalidateHardwareCache();
     const tempPath = activeTempJinjaPath;
     activeTempJinjaPath = undefined;
     if (tempPath) {

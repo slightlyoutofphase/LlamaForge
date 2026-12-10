@@ -851,4 +851,33 @@ describe("llamaServer", () => {
       clearBootLogs();
     }
   });
+
+  it("maps application logLevel to llama-server verbosity flags unless overridden on the preset", () => {
+    const baseWithoutOverride: ModelLoadConfig = { ...baseConfig };
+    delete baseWithoutOverride.logLevel;
+
+    expect(buildArgs(baseWithoutOverride, 8080, undefined, "off")).toEqual(
+      expect.arrayContaining(["--log-verbosity", "1"]),
+    );
+    expect(buildArgs(baseWithoutOverride, 8080, undefined, "error")).toEqual(
+      expect.arrayContaining(["--log-verbosity", "1"]),
+    );
+    expect(buildArgs(baseWithoutOverride, 8080, undefined, "warn")).toEqual(
+      expect.arrayContaining(["--log-verbosity", "2"]),
+    );
+    expect(buildArgs(baseWithoutOverride, 8080, undefined, "info")).toEqual(
+      expect.arrayContaining(["--log-verbosity", "3"]),
+    );
+    expect(buildArgs(baseWithoutOverride, 8080, undefined, "debug")).toEqual(
+      expect.arrayContaining(["--log-verbosity", "5"]),
+    );
+    const verboseArgs = buildArgs(baseWithoutOverride, 8080, undefined, "verbose");
+    expect(verboseArgs).toContain("--log-verbose");
+    expect(verboseArgs).not.toContain("--log-verbosity");
+
+    // Explicit per-preset numeric override wins over appLogLevel.
+    const overrideArgs = buildArgs({ ...baseWithoutOverride, logLevel: 4 }, 8080, undefined, "off");
+    expect(overrideArgs).toContain("--log-verbosity");
+    expect(overrideArgs[overrideArgs.indexOf("--log-verbosity") + 1]).toBe("4");
+  });
 });

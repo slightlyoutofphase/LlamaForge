@@ -73,6 +73,7 @@ import {
   useDeleteLoadPreset,
   useDiscoveredLoras,
   useLoadPresets,
+  useSettings,
   useUpdateLoadPreset,
 } from "../../queries";
 import {
@@ -366,6 +367,7 @@ export function LoadPresetEditor() {
   const serverStatus = useAppStore((s) => s.serverStatus);
   const { data: presets } = useLoadPresets();
   const { data: discoveredLoras = [] } = useDiscoveredLoras();
+  const { data: appLogLevel } = useSettings((s) => s.logLevel);
   const createMut = useCreateLoadPreset();
   const updateMut = useUpdateLoadPreset();
   const deleteMut = useDeleteLoadPreset();
@@ -609,19 +611,38 @@ export function LoadPresetEditor() {
   };
 
   /**
-   * Applies the optimizer's suggested configuration values to the current preset.
+   * Applies the optimizer's suggested configuration values to the current preset,
+   * clearing any stale optional fields returned in `clearFields`.
    *
    * @param optimizedConfig - Partial load configuration returned by the hardware optimizer.
+   * @param clearFields - Optional stale fields to reset back to unset/llama-server defaults.
    * @returns No return value.
    */
-  const handleApplyOptimization = (optimizedConfig: Partial<ModelLoadConfig>) => {
+  const handleApplyOptimization = (
+    optimizedConfig: Partial<ModelLoadConfig>,
+    clearFields?: ReadonlyArray<keyof ModelLoadConfig>,
+  ) => {
     setLocalState((prev) => {
       if (!prev?.config) return prev;
       const merged = { ...prev.config, ...optimizedConfig } as ModelLoadConfig;
+      if (clearFields) {
+        const mutable = merged as unknown as Record<string, unknown>;
+        for (const key of clearFields) {
+          delete mutable[key];
+        }
+      }
+      if (merged.cpuMoe && (merged.nCpuMoe ?? 0) > 0) {
+        merged.nCpuMoe = 0;
+      }
+      const hasVisionProjector = Boolean(
+        merged.mmProjPath?.trim() ||
+        matchingModel?.mmProjPath ||
+        matchingModel?.metadata?.hasVisionEncoder,
+      );
       const floored = applyImageTokenBatchFloor(
         merged.batchSize,
         merged.microBatchSize,
-        merged.loadMmproj === false ? undefined : merged.imageMaxTokens,
+        hasVisionProjector && merged.loadMmproj !== false ? merged.imageMaxTokens : undefined,
         matchingModel?.metadata?.architecture,
       );
       return {
@@ -734,6 +755,11 @@ export function LoadPresetEditor() {
         fitTargetMib: next.config.fitTargetMib ?? null,
         cacheRamMib: next.config.cacheRamMib ?? null,
         mainGpu: next.config.mainGpu ?? null,
+        logLevel: next.config.logLevel ?? null,
+        tensorSplit:
+          next.config.tensorSplit && next.config.tensorSplit.length > 0
+            ? next.config.tensorSplit
+            : null,
       } as unknown as ModelLoadConfig,
     };
   };
@@ -970,6 +996,7 @@ export function LoadPresetEditor() {
               modelPath={config.modelPath}
               currentConfig={config}
               hasMmproj={Boolean(config.mmProjPath?.trim() || matchingModel?.mmProjPath)}
+              nativeContextLength={matchingModel?.metadata?.contextLength}
               onClose={handleCloseOptimization}
               onApply={handleApplyOptimization}
             />
@@ -2252,19 +2279,26 @@ export function LoadPresetEditor() {
               className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded"
               placeholder="e.g. 3,2"
             />
-            <label htmlFor="logLevel" className="block font-medium mt-2">
-              Log Level
+            <label htmlFor="presetLogLevel" className="block font-medium mt-2">
+              llama-server Log Verbosity (--log-verbosity)
             </label>
-            <NumberDraftInput
-              id="logLevel"
-              integer
-              min={LOAD_PRESET_BOUNDS.logLevel.min}
-              max={LOAD_PRESET_BOUNDS.logLevel.max}
-              value={config.logLevel ?? 3}
-              onCommit={(value) => updateConfigField("logLevel", value ?? 3)}
+            <select
+              id="presetLogLevel"
+              value={config.logLevel !== undefined ? String(config.logLevel) : ""}
+              onChange={(e) => {
+                const raw = e.target.value;
+                updateConfigField("logLevel", raw === "" ? undefined : Number.parseInt(raw, 10));
+              }}
               disabled={isReadonly}
-              className="w-full bg-[var(--color-bg)] px-2 py-1 border border-[var(--color-border)] rounded"
-            />
+              className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] p-1 rounded">
+              <option value="">Follow App Log Level (default)</option>
+              <option value="0">0 — Generic output only</option>
+              <option value="1">1 — Error</option>
+              <option value="2">2 — Warning</option>
+              <option value="3">3 — Info</option>
+              <option value="4">4 — Trace (more info)</option>
+              <option value="5">5 — Debug</option>
+            </select>
             <label htmlFor="seedOverride" className="block font-medium mt-2">
               Seed Override (-1 = random)
             </label>
@@ -2474,6 +2508,7 @@ export function LoadPresetEditor() {
             const previewArgs = buildLlamaServerArgs(previewConfig, {
               port: 8080,
               architecture: matchingModel?.metadata?.architecture,
+              appLogLevel,
             });
             const previewCmd = formatLlamaServerCommand(previewArgs);
             const enabledPreviewLoras = resolveEnabledLoraAdapters(previewConfig);

@@ -42,14 +42,22 @@ const GIB = 1024 * 1024 * 1024;
 interface HardwareOptimizationModalProps {
   /** Callback to close the modal without applying changes. */
   onClose: () => void;
-  /** Callback invoked when settings are applied, receiving the selected partial configuration. */
-  onApply: (config: Partial<ModelLoadConfig>) => void;
+  /**
+   * Callback invoked when settings are applied, receiving the selected partial
+   * configuration and any stale optional fields selected to be cleared to defaults.
+   */
+  onApply: (
+    config: Partial<ModelLoadConfig>,
+    clearFields?: ReadonlyArray<keyof ModelLoadConfig>,
+  ) => void;
   /** Path to the model file for which optimization is being calculated. */
   modelPath: string;
   /** Optional current preset configuration used for companion sizing and Before -> After diffs. */
   currentConfig?: Partial<ModelLoadConfig> | undefined;
   /** Whether a companion multimodal projector (`--mmproj`) is available for this model. */
   hasMmproj?: boolean | undefined;
+  /** Optional model native context ceiling from GGUF metadata, used to guide Target Ctx choices. */
+  nativeContextLength?: number | undefined;
 }
 
 const GOAL_OPTIONS: ReadonlyArray<{
@@ -67,12 +75,14 @@ const TARGET_CONTEXT_OPTIONS: ReadonlyArray<{
   label: string;
 }> = [
   { value: "auto", label: "Auto" },
+  { value: 2048, label: "2k (2,048)" },
   { value: 4096, label: "4k (4,096)" },
   { value: 8192, label: "8k (8,192)" },
   { value: 16384, label: "16k (16,384)" },
   { value: 32768, label: "32k (32,768)" },
   { value: 65536, label: "64k (65,536)" },
   { value: 131072, label: "128k (131,072)" },
+  { value: 262144, label: "256k (262,144)" },
 ];
 
 const STRATEGY_LABELS: Record<OptimizationStrategy, { label: string; tone: string }> = {
@@ -122,12 +132,13 @@ const DIFF_FIELD_ORDER: ReadonlyArray<{
   { key: "kvCacheTypeK", label: "KV Cache Type K (-ctk)" },
   { key: "kvCacheTypeV", label: "KV Cache Type V (-ctv)" },
   { key: "flashAttn", label: "Flash Attention (-fa)" },
+  { key: "noKvOffload", label: "Disable KV Offload (--no-kv-offload)" },
   { key: "threads", label: "Decode Threads (-t)" },
   { key: "threadsBatch", label: "Prompt Batch Threads (-tb)" },
   { key: "batchSize", label: "Batch Size (-b)" },
   { key: "microBatchSize", label: "Micro-Batch Size (-ub)" },
   { key: "cacheRamMib", label: "RAM Prompt Cache (--cache-ram)" },
-  { key: "mlock", label: "Memory Lock (--load-mode)" },
+  { key: "mlock", label: "Lock in RAM (mlock)" },
   { key: "tensorSplit", label: "Multi-GPU Split (--tensor-split)" },
   { key: "loadMmproj", label: "Load Vision/Audio Projector" },
   { key: "imageMaxTokens", label: "Image Max Tokens" },
@@ -171,16 +182,20 @@ function formatConfigFieldValue(key: keyof ModelLoadConfig, value: unknown): str
   if (key === "contextSize" && typeof value === "number") {
     return value.toLocaleString("en-US");
   }
+  if ((key === "threads" || key === "threadsBatch") && value === -1) {
+    return "auto (-1)";
+  }
   if (
     (key === "fitTargetMib" || key === "moeCacheMib" || key === "cacheRamMib") &&
     typeof value === "number"
   ) {
+    if (key === "cacheRamMib" && value === -1) return "unlimited (-1)";
     if (key === "cacheRamMib" && value === 0) return "0 MiB (off)";
     if (key === "moeCacheMib" && value === 0) return "off (0)";
     return `${value} MiB`;
   }
-  if (key === "mlock") {
-    return value ? "mmap+mlock" : "auto (mmap)";
+  if (key === "moeCacheCpuShare" && typeof value === "number") {
+    return value.toFixed(2);
   }
   if (key === "loadMmproj") {
     return value === false ? "off" : "on";
@@ -189,7 +204,7 @@ function formatConfigFieldValue(key: keyof ModelLoadConfig, value: unknown): str
     return value ? "on" : "off";
   }
   if (Array.isArray(value)) {
-    return value.join(", ");
+    return value.length > 0 ? value.join(", ") : "unset";
   }
   return String(value);
 }
@@ -218,8 +233,13 @@ function configValuesEqual(key: keyof ModelLoadConfig, a: unknown, b: unknown): 
   ) {
     return (a ?? 0) === (b ?? 0);
   }
-  if (key === "cpuMoe") {
+  if (key === "cpuMoe" || key === "noKvOffload" || key === "mlock") {
     return Boolean(a) === Boolean(b);
+  }
+  if (key === "tensorSplit") {
+    const arrA = Array.isArray(a) ? a : [];
+    const arrB = Array.isArray(b) ? b : [];
+    return arrA.length === arrB.length && arrA.every((v, i) => v === arrB[i]);
   }
   if (Array.isArray(a) && Array.isArray(b)) {
     return a.length === b.length && a.every((v, i) => v === b[i]);
@@ -370,6 +390,7 @@ export function HardwareOptimizationModal({
   modelPath,
   currentConfig,
   hasMmproj,
+  nativeContextLength,
 }: HardwareOptimizationModalProps) {
   const storeHardware = useAppStore((state) => state.hardware);
   const trimmedModelPath = modelPath.trim();
@@ -435,7 +456,10 @@ export function HardwareOptimizationModal({
       .then((data) => {
         if (cancelled) return;
         setResult(data);
-        const keys = Object.keys(data.config) as Array<keyof ModelLoadConfig>;
+        const keys = [
+          ...(Object.keys(data.config) as Array<keyof ModelLoadConfig>),
+          ...(data.clearFields ?? []),
+        ];
         setSelectedFields(new Set(keys));
         setIsPending(false);
       })
@@ -456,6 +480,18 @@ export function HardwareOptimizationModal({
       ? result.hardware
       : storeHardware;
 
+  const effectiveNativeContext =
+    result?.modelContextLength && result.modelContextLength > 0
+      ? result.modelContextLength
+      : nativeContextLength && nativeContextLength > 0
+        ? nativeContextLength
+        : undefined;
+
+  const clearFieldSet = useMemo(
+    () => new Set<keyof ModelLoadConfig>(result?.clearFields ?? []),
+    [result?.clearFields],
+  );
+
   const diffRows = useMemo(() => {
     if (!result) return [];
     const suggested = result.config;
@@ -469,10 +505,12 @@ export function HardwareOptimizationModal({
     }> = [];
 
     for (const def of DIFF_FIELD_ORDER) {
-      if (!(def.key in suggested) || suggested[def.key] === undefined) continue;
+      const isClear = clearFieldSet.has(def.key);
+      const hasValue = def.key in suggested && suggested[def.key] !== undefined;
+      if (!hasValue && !isClear) continue;
       orderedKeys.add(def.key);
       const currentVal = currentConfig?.[def.key];
-      const nextVal = suggested[def.key];
+      const nextVal = isClear ? undefined : suggested[def.key];
       const changed = currentConfig ? !configValuesEqual(def.key, currentVal, nextVal) : true;
       rows.push({ key: def.key, label: def.label, currentVal, nextVal, changed });
     }
@@ -485,13 +523,25 @@ export function HardwareOptimizationModal({
       const changed = currentConfig ? !configValuesEqual(rawKey, currentVal, nextVal) : true;
       rows.push({ key: rawKey, label: String(rawKey), currentVal, nextVal, changed });
     }
+    for (const clearKey of clearFieldSet) {
+      if (orderedKeys.has(clearKey)) continue;
+      const currentVal = currentConfig?.[clearKey];
+      const changed = currentConfig ? !configValuesEqual(clearKey, currentVal, undefined) : true;
+      rows.push({
+        key: clearKey,
+        label: String(clearKey),
+        currentVal,
+        nextVal: undefined,
+        changed,
+      });
+    }
 
     // Put changed fields ahead of unchanged fields when diffing against currentConfig.
     if (currentConfig) {
       rows.sort((a, b) => Number(b.changed) - Number(a.changed));
     }
     return rows;
-  }, [result, currentConfig]);
+  }, [result, currentConfig, clearFieldSet]);
 
   const legacySuggestions = useMemo(() => {
     if (!result || result.explanations.length > 0) return [];
@@ -501,8 +551,21 @@ export function HardwareOptimizationModal({
   const toggleField = (key: keyof ModelLoadConfig) => {
     setSelectedFields((prev) => {
       const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      const willSelect = !next.has(key);
+      if (willSelect) next.add(key);
+      else next.delete(key);
+      // Keep mutually exclusive MoE placement fields (`cpuMoe` / `nCpuMoe`) synchronized
+      // when both are present so partial unchecking cannot leave an illegal combination.
+      if (
+        result &&
+        (key === "cpuMoe" || key === "nCpuMoe") &&
+        "cpuMoe" in result.config &&
+        "nCpuMoe" in result.config
+      ) {
+        const sibling: keyof ModelLoadConfig = key === "cpuMoe" ? "nCpuMoe" : "cpuMoe";
+        if (willSelect) next.add(sibling);
+        else next.delete(sibling);
+      }
       return next;
     });
   };
@@ -511,12 +574,28 @@ export function HardwareOptimizationModal({
     if (!result) return;
     const filtered: Partial<ModelLoadConfig> = {};
     const mutable = filtered as Record<string, unknown>;
+    const appliedClearFields: Array<keyof ModelLoadConfig> = [];
     for (const key of selectedFields) {
-      if (key in result.config && result.config[key] !== undefined) {
+      if (clearFieldSet.has(key)) {
+        appliedClearFields.push(key);
+      } else if (key in result.config && result.config[key] !== undefined) {
         mutable[key] = result.config[key];
       }
     }
-    onApply(filtered);
+    // Enforce llama-server mutual exclusivity invariants even for partial selections.
+    if (filtered.cpuMoe === true && (filtered.nCpuMoe ?? 0) > 0) {
+      filtered.nCpuMoe = 0;
+    } else if (typeof filtered.nCpuMoe === "number" && filtered.nCpuMoe > 0) {
+      filtered.cpuMoe = false;
+    }
+    if (filtered.moeCacheMib === 0) {
+      filtered.moeCacheCpuShare = 0;
+    }
+    if (appliedClearFields.length > 0) {
+      onApply(filtered, appliedClearFields);
+    } else {
+      onApply(filtered);
+    }
   };
 
   const hasBudgetMetrics = Boolean(
@@ -561,11 +640,22 @@ export function HardwareOptimizationModal({
       return `${singleGpu.name} (${mem})`;
     }
     const totalVram = effectiveHardware.gpus.reduce((sum, g) => sum + g.vramBytes, 0);
+    const allHaveFree = effectiveHardware.gpus.every((g) => typeof g.freeVramBytes === "number");
+    if (allHaveFree) {
+      const totalFree = effectiveHardware.gpus.reduce(
+        (sum, g) => sum + Math.min(g.vramBytes, g.freeVramBytes ?? g.vramBytes),
+        0,
+      );
+      return `${effectiveHardware.gpus.length} Devices (${formatMemoryBytes(totalFree)} / ${formatMemoryBytes(totalVram)})`;
+    }
     return `${effectiveHardware.gpus.length} Devices (${formatMemoryBytes(totalVram)} total)`;
   }, [effectiveHardware]);
 
   const otherAppsVramBytes = result
     ? Math.max(0, result.budget.vramTotalBytes - result.budget.vramBudgetBytes)
+    : 0;
+  const otherAppsRamBytes = result
+    ? Math.max(0, result.budget.ramTotalBytes - result.budget.ramAvailableBytes)
     : 0;
 
   return (
@@ -575,7 +665,7 @@ export function HardwareOptimizationModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="hardware-optimization-title"
-      className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
+      className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/70 animate-in fade-in duration-200">
       <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded-2xl w-full max-w-2xl shadow-2xl overflow-hidden flex flex-col animate-in zoom-in-95 duration-200">
         {/* Header */}
         <div className="px-6 py-4 border-b border-[var(--color-border)] flex items-center justify-between gap-3 bg-[var(--color-surface-elevated)]">
@@ -640,11 +730,20 @@ export function HardwareOptimizationModal({
                     setTargetContextSize(val === "auto" ? "auto" : Number.parseInt(val, 10));
                   }}
                   className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded-lg px-2 py-1 text-xs font-mono text-[var(--color-text-primary)]">
-                  {TARGET_CONTEXT_OPTIONS.map((opt) => (
-                    <option key={String(opt.value)} value={String(opt.value)}>
-                      {opt.label}
-                    </option>
-                  ))}
+                  {TARGET_CONTEXT_OPTIONS.map((opt) => {
+                    const exceedsNative =
+                      typeof opt.value === "number" &&
+                      effectiveNativeContext !== undefined &&
+                      opt.value > effectiveNativeContext;
+                    return (
+                      <option
+                        key={String(opt.value)}
+                        value={String(opt.value)}
+                        disabled={exceedsNative}>
+                        {exceedsNative ? `${opt.label} (> native)` : opt.label}
+                      </option>
+                    );
+                  })}
                 </select>
               </label>
 
@@ -790,10 +889,17 @@ export function HardwareOptimizationModal({
                     <MemoryBudgetBar
                       title="Host RAM"
                       subtitle={`${formatMemoryBytes(
-                        result.budget.ramWeightsBytes + result.budget.ramKvCacheBytes,
-                      )} model + KV / ${formatMemoryBytes(result.budget.ramAvailableBytes)} available (${formatMemoryBytes(result.budget.ramTotalBytes)} total)`}
+                        result.budget.ramWeightsBytes +
+                          result.budget.ramKvCacheBytes +
+                          (result.budget.ramCompanionBytes ?? 0),
+                      )} planned / ${formatMemoryBytes(result.budget.ramAvailableBytes)} available (${formatMemoryBytes(result.budget.ramTotalBytes)} total)`}
                       totalBytes={result.budget.ramTotalBytes}
                       segments={[
+                        {
+                          label: "OS / Other Apps",
+                          bytes: otherAppsRamBytes,
+                          colorClass: "bg-zinc-500/70",
+                        },
                         {
                           label: "CPU Weights",
                           bytes: result.budget.ramWeightsBytes,
@@ -803,6 +909,11 @@ export function HardwareOptimizationModal({
                           label: "CPU KV",
                           bytes: result.budget.ramKvCacheBytes,
                           colorClass: "bg-teal-500",
+                        },
+                        {
+                          label: "Companions",
+                          bytes: result.budget.ramCompanionBytes ?? 0,
+                          colorClass: "bg-purple-500",
                         },
                         {
                           label: "Prompt Cache Cap",

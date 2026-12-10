@@ -436,6 +436,17 @@ const FORCE_REFRESH_FRESHNESS_MS = 2_500;
 const CLI_MISS_TTL_MS = 5 * 60_000;
 
 /**
+ * Invalidates the cached live memory/GPU snapshot (preserving static CPU/WMI/CLI
+ * discovery caches) after model load/unload transitions so the next hardware probe
+ * immediately observes updated free VRAM and available RAM.
+ *
+ * @returns No return value.
+ */
+export function invalidateHardwareCache(): void {
+  hardwareCache = null;
+}
+
+/**
  * Resets cached hardware probe snapshots and static discovery caches.
  *
  * @returns No return value.

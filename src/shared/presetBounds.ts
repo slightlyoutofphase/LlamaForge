@@ -41,7 +41,7 @@ export const LOAD_PRESET_BOUNDS = {
   cacheRamMib: { integer: true, min: -1, max: 1_048_576 },
   contextCheckpoints: { integer: true, min: 0, max: 4096 },
   mainGpu: { integer: true, min: 0, max: 256 },
-  logLevel: { integer: true, min: 0, max: 10 },
+  logLevel: { integer: true, min: 0, max: 5 },
   seedOverride: { integer: true, min: -1, max: 2_147_483_647 },
   imageMaxTokens: { integer: true, min: 1, max: 1_048_576 },
   imageMinTokens: { integer: true, min: 1, max: 1_048_576 },

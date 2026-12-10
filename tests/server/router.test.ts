@@ -2309,4 +2309,44 @@ describe("router", () => {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("omits production static chunks from debug API access logs while keeping API routes logged", async () => {
+    const previousNodeEnv = Bun.env.NODE_ENV;
+    Bun.env.NODE_ENV = "production";
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "llamaforge-static-log-"));
+    const loggerModule = await import("../../src/server/logger.ts");
+    const debugSpy = spyOn(console, "debug").mockImplementation(() => {});
+    try {
+      await Bun.write(path.join(tempDir, "chunk-abc12345.js"), "export const x = 1;");
+      const router = createRouter({ staticRoot: tempDir });
+
+      loggerModule.setSilent(false);
+      loggerModule.setConfiguredLogLevel("debug");
+
+      const chunkRes = await router.fetch(
+        new Request("http://localhost/chunk-abc12345.js"),
+        noUpgradeServer,
+      );
+      expect(chunkRes?.status).toBe(200);
+      expect(debugSpy).not.toHaveBeenCalled();
+
+      const healthRes = await router.fetch(new Request("http://localhost/health"), noUpgradeServer);
+      expect(healthRes?.status).toBe(200);
+      expect(debugSpy).toHaveBeenCalledWith("API Request: GET /health");
+
+      loggerModule.setConfiguredLogLevel("verbose");
+      const verboseChunkRes = await router.fetch(
+        new Request("http://localhost/chunk-abc12345.js"),
+        noUpgradeServer,
+      );
+      expect(verboseChunkRes?.status).toBe(200);
+      expect(debugSpy).toHaveBeenCalledWith("Static Asset: GET /chunk-abc12345.js");
+    } finally {
+      loggerModule.setSilent(true);
+      loggerModule.setConfiguredLogLevel("off");
+      debugSpy.mockRestore();
+      setBunEnv("NODE_ENV", previousNodeEnv);
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });

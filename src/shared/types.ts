@@ -259,6 +259,8 @@ export interface GgufTensorBreakdown {
   moeExpertBytes: number;
   /** Optional per-block breakdown ordered `[0..blockCount-1]` for exact prefix offload math. */
   perLayer?: GgufLayerTensorBytes[] | undefined;
+  /** Number of GGUF shards aggregated into this breakdown (`1` for standalone GGUFs). */
+  shardCount?: number | undefined;
 }
 
 /**
@@ -1212,6 +1214,8 @@ export interface OptimizationMemoryBudget {
   ramWeightsBytes: number;
   /** Estimated host RAM used by KV cache (when CPU-only or `--no-kv-offload`). */
   ramKvCacheBytes: number;
+  /** Estimated host RAM used by companions (mmproj, LoRAs, draft) when running CPU-only. */
+  ramCompanionBytes?: number | undefined;
   /** Effective `--cache-ram` allocation in bytes. */
   ramPromptCacheBytes: number;
 }
@@ -1260,6 +1264,13 @@ export interface HardwareOptimizationResult {
   usedExactTensorLayout: boolean;
   /** Optional tradeoff hint when disabling `--mmproj` significantly improves VRAM headroom. */
   mmprojTradeoff?: OptimizationMmprojTradeoff | undefined;
+  /**
+   * Optional preset config fields currently holding stale non-default values that
+   * should be cleared back to unset/llama-server defaults when applied.
+   */
+  clearFields?: Array<keyof ModelLoadConfig> | undefined;
+  /** Native context ceiling reported by the target model's GGUF metadata, when known. */
+  modelContextLength?: number | undefined;
 }
 
 /**

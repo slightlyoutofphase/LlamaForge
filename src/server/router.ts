@@ -9,7 +9,7 @@
 import path from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { getHardwareInfo } from "./hardwareProbe";
-import { logAccess } from "./logger";
+import { logAccess, logVerbose } from "./logger";
 import {
   createModelRefreshCoordinator,
   type ModelRefreshCoordinator,
@@ -270,9 +270,8 @@ export function createRouter(options: CreateRouterOptions = {}) {
         return jsonResponse({ error: "Forbidden host." }, 403);
       }
 
-      logAccess(`API Request: ${req.method} ${url.pathname}`);
-
       if (url.pathname === "/ws") {
+        logAccess(`API Request: ${req.method} ${url.pathname}`);
         if (!isAllowedWebSocketOrigin(req, url)) {
           return jsonResponse({ error: "Forbidden origin." }, 403);
         }
@@ -282,14 +281,17 @@ export function createRouter(options: CreateRouterOptions = {}) {
         return new Response("Upgrade failed", { status: 400 });
       }
 
+      if (isProd && !url.pathname.startsWith("/api/") && !url.pathname.startsWith("/health")) {
+        logVerbose(`Static Asset: ${req.method} ${url.pathname}`);
+        return serveProductionStaticAsset(req, url, resolvedStaticRoot);
+      }
+
+      logAccess(`API Request: ${req.method} ${url.pathname}`);
+
       if (isMutatingMethod(req.method) && url.pathname.startsWith("/api/")) {
         if (!isAllowedMutationOrigin(req, url)) {
           return jsonResponse({ error: "Forbidden origin." }, 403);
         }
-      }
-
-      if (isProd && !url.pathname.startsWith("/api/") && !url.pathname.startsWith("/health")) {
-        return serveProductionStaticAsset(req, url, resolvedStaticRoot);
       }
 
       try {

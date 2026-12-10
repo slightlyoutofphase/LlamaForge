@@ -1261,9 +1261,16 @@ export function shouldSkipLiveProcessSample(
 /**
  * Samples RAM and VRAM currently consumed by LlamaForge processes.
  *
+ * Invalidates the short-lived cache immediately whenever the active `llama-server`
+ * PID changes or `forceRefresh` is requested, preventing stale zero-VRAM snapshots
+ * from corrupting optimizer VRAM-reclaim calculations right after a model load.
+ *
+ * @param options - Optional cache-bypass controls.
  * @returns App-scoped process usage snapshot.
  */
-export async function getAppProcessUsage(): Promise<AppProcessUsage> {
+export async function getAppProcessUsage(options?: {
+  forceRefresh?: boolean | undefined;
+}): Promise<AppProcessUsage> {
   const modelIsLoading = getServerStatus().status === "loading";
   if (modelIsLoading) {
     return (
@@ -1274,7 +1281,12 @@ export async function getAppProcessUsage(): Promise<AppProcessUsage> {
       }
     );
   }
+  const currentPid = getActiveServerPid();
+  const cacheMatchesActivePid =
+    lastProcessUsage !== null && lastProcessUsage.llamaServerPid === currentPid;
   if (
+    !options?.forceRefresh &&
+    cacheMatchesActivePid &&
     lastProcessUsage &&
     (Date.now() - processUsageCachedAt < PROCESS_USAGE_CACHE_MS ||
       shouldSkipLiveProcessSample(hasActiveGenerations() ? 1 : 0, true))

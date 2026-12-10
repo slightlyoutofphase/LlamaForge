@@ -255,6 +255,7 @@ export async function handleServerRoutes(
         curSettings.llamaPortRangeMin,
         curSettings.llamaPortRangeMax,
         thinkingTagOverride,
+        curSettings.logLevel,
       );
       return jsonResponse({ port });
     } catch (err: unknown) {
@@ -402,20 +403,21 @@ export async function handleServerRoutes(
       const enabledLoras = currentConfig
         ? resolveEnabledLoraAdapters(currentConfig as ModelLoadConfig)
         : [];
-      const draftPath =
+      const explicitDraftPath =
         currentConfig?.specType &&
         currentConfig.specType !== "off" &&
-        typeof currentConfig.specDraftModelPath === "string"
-          ? currentConfig.specDraftModelPath
+        typeof currentConfig.specDraftModelPath === "string" &&
+        currentConfig.specDraftModelPath.trim().length > 0
+          ? currentConfig.specDraftModelPath.trim()
           : undefined;
 
       // Run live hardware probe, active-process memory measurement, GGUF metadata enrichment,
       // and known companion file sizing concurrently.
-      const [rawHw, appUsage, metadata, explicitMmprojBytes, draftBytes, ...loraSizes] =
+      const [rawHw, appUsage, rawMetadata, explicitMmprojBytes, explicitDraftBytes, ...loraSizes] =
         await Promise.all([
           probe({ forceRefresh: true }),
           getActiveServerPid() !== null
-            ? getAppProcessUsage().catch(() => null)
+            ? getAppProcessUsage({ forceRefresh: true }).catch(() => null)
             : Promise.resolve(null),
           (async () => {
             const cached = await getMetadataForPath(modelPath);
@@ -424,7 +426,8 @@ export async function handleServerRoutes(
             }
             try {
               if (await Bun.file(modelPath).exists()) {
-                return await parseGgufMetadata(modelPath);
+                const parsed = await parseGgufMetadata(modelPath);
+                return await enrichMetadataForOptimization(modelPath, parsed);
               }
             } catch {
               return null;
@@ -432,12 +435,13 @@ export async function handleServerRoutes(
             return null;
           })(),
           safeFileSizeBytes(explicitMmProjPath),
-          safeFileSizeBytes(draftPath),
+          safeFileSizeBytes(explicitDraftPath),
           ...enabledLoras.map((adapter) => safeFileSizeBytes(adapter.path)),
         ]);
 
-      if (!metadata) return jsonResponse({ error: "Model metadata not found" }, 404);
+      if (!rawMetadata) return jsonResponse({ error: "Model metadata not found" }, 404);
 
+      let metadata = rawMetadata;
       let hw = rawHw;
       if (appUsage && appUsage.llamaServerPid !== null) {
         const reclaimRam = Math.max(0, appUsage.ramBytes - process.memoryUsage().rss);
@@ -445,18 +449,48 @@ export async function handleServerRoutes(
       }
 
       let mmprojBytes = explicitMmprojBytes;
-      if (!explicitMmProjPath && (metadata.hasVisionEncoder || metadata.hasAudioEncoder)) {
+      let draftBytes = explicitDraftBytes;
+      const needsAutoDraftLookup =
+        Boolean(currentConfig?.specType && currentConfig.specType !== "off") && !explicitDraftPath;
+      if (!explicitMmProjPath || needsAutoDraftLookup) {
         try {
           const settings = await loadSettings();
           if (settings.modelsPath) {
             const models = await deps.modelCoordinator.getModelsSnapshot(settings.modelsPath);
             const matched = models.find((entry) => modelPathsMatch(entry.primaryPath, modelPath));
-            if (matched?.mmProjPath) {
-              mmprojBytes = await safeFileSizeBytes(matched.mmProjPath);
+            if (matched) {
+              if (
+                (!metadata.hasVisionEncoder && matched.metadata?.hasVisionEncoder) ||
+                (!metadata.hasAudioEncoder && matched.metadata?.hasAudioEncoder)
+              ) {
+                metadata = {
+                  ...metadata,
+                  hasVisionEncoder:
+                    metadata.hasVisionEncoder || Boolean(matched.metadata?.hasVisionEncoder),
+                  hasAudioEncoder:
+                    metadata.hasAudioEncoder || Boolean(matched.metadata?.hasAudioEncoder),
+                };
+              }
+              const autoDraftPath = needsAutoDraftLookup
+                ? resolveSpecDraftModelPath(
+                    currentConfig?.specType,
+                    currentConfig?.specDraftModelPath,
+                    matched.draftModelPath,
+                    matched.draftSpecType,
+                  )
+                : undefined;
+              const [scannedMmprojBytes, scannedDraftBytes] = await Promise.all([
+                !explicitMmProjPath && matched.mmProjPath
+                  ? safeFileSizeBytes(matched.mmProjPath)
+                  : Promise.resolve(0),
+                autoDraftPath ? safeFileSizeBytes(autoDraftPath) : Promise.resolve(0),
+              ]);
+              if (scannedMmprojBytes > 0) mmprojBytes = scannedMmprojBytes;
+              if (scannedDraftBytes > 0) draftBytes = scannedDraftBytes;
             }
           }
         } catch {
-          // Non-fatal: proceed without scanned mmproj path.
+          // Non-fatal: proceed without scanned companion paths.
         }
       }
 
@@ -477,6 +511,7 @@ export async function handleServerRoutes(
         ...(loraBytes > 0 ? { loraBytes } : {}),
         ...(draftBytes > 0 ? { draftBytes } : {}),
         ...(currentConfig?.swaFull === true ? { swaFull: true } : {}),
+        ...(currentConfig ? { currentConfig } : {}),
       });
       return jsonResponse(optimized);
     } catch (err: unknown) {

@@ -155,7 +155,6 @@ export function createDefaultLoadConfig(modelPath: string = ""): ModelLoadConfig
     imageMaxTokens: DEFAULT_IMAGE_MAX_TOKENS,
     imageMinTokens: DEFAULT_IMAGE_MIN_TOKENS,
     videoFps: DEFAULT_VIDEO_FPS,
-    logLevel: 3,
     seedOverride: -1,
     specType: "off",
     specDraftNMax: 8,
